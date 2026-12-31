@@ -88,21 +88,29 @@ fn edge_key(a: u32, b: u32) -> (u32, u32) {
     if a < b { (a, b) } else { (b, a) }
 }
 
-/// Record one use of the undirected edge (a, b): bump its count if already present,
-/// otherwise append it. Returns the updated Vec so the caller can reassign.
-fn push_edge_counts(mut edges: Vec<(u32, u32, u64)>, a: u32, b: u32) -> Vec<(u32, u32, u64)> {
+/// Index of the entry for undirected edge (a, b), or `edges.len()` when absent.
+fn find_edge(edges: Vec<(u32, u32, u64)>, a: u32, b: u32) -> u64 {
     let key = edge_key(a, b)
-    let found = false
     let i: u64 = 0
     while i < edges.len() {
         let e = edges[i]
-        if e.0 == key.0 && e.1 == key.1 && !found {
-            edges[i] = (e.0, e.1, e.2 + 1)
-            found = true
+        if e.0 == key.0 && e.1 == key.1 {
+            return i
         }
         i += 1
     }
-    if !found {
+    edges.len()
+}
+
+/// Record one use of the undirected edge (a, b): bump its count if already present,
+/// otherwise append it. Returns the updated Vec so the caller can reassign.
+fn push_edge_counts(move edges: Vec<(u32, u32, u64)>, a: u32, b: u32) -> Vec<(u32, u32, u64)> {
+    let at = find_edge(edges, a, b)
+    if at < edges.len() {
+        let e = edges[at]
+        edges[at] = (e.0, e.1, e.2 + 1)
+    } else {
+        let key = edge_key(a, b)
         let _ = edges.push(move (key.0, key.1, 1))
     }
     edges
@@ -112,9 +120,9 @@ fn edge_counts(m: IndexedMesh) -> Vec<(u32, u32, u64)> {
     let edges = Vec.new<(u32, u32, u64)>()
     for i in 0..m.triangles.len() {
         let t = m.triangles[i]
-        edges = push_edge_counts(edges, t.a, t.b)
-        edges = push_edge_counts(edges, t.b, t.c)
-        edges = push_edge_counts(edges, t.c, t.a)
+        edges = push_edge_counts(move edges, t.a, t.b)
+        edges = push_edge_counts(move edges, t.b, t.c)
+        edges = push_edge_counts(move edges, t.c, t.a)
     }
     edges
 }
@@ -226,9 +234,9 @@ fn midpoint_uv(a: Vec3, b: Vec3) -> Vec3 {
 /// Return the shared midpoint index for an undirected edge, creating it on first
 /// use. Lookup is keyed by the sorted pair; output order remains triangle order.
 fn midpoint_index(
-    mut out: IndexedMesh
+    move out: IndexedMesh
     source: IndexedMesh
-    mut cache: Map<(u32, u32), u32>
+    move cache: Map<(u32, u32), u32>
     a: u32
     b: u32
 ) -> (IndexedMesh, Map<(u32, u32), u32>, u32) {
@@ -259,15 +267,15 @@ fn subdivide_once(source: IndexedMesh) -> IndexedMesh {
     let cache = Map.new<(u32, u32), u32>()
     for i in 0..source.triangles.len() {
         let t = source.triangles[i]
-        let first = midpoint_index(mut out, source, mut cache, t.a, t.b)
+        let first = midpoint_index(move out, source, move cache, t.a, t.b)
         out = first.0
         cache = first.1
         let ab = first.2
-        let second = midpoint_index(mut out, source, mut cache, t.b, t.c)
+        let second = midpoint_index(move out, source, move cache, t.b, t.c)
         out = second.0
         cache = second.1
         let bc = second.2
-        let third = midpoint_index(mut out, source, mut cache, t.c, t.a)
+        let third = midpoint_index(move out, source, move cache, t.c, t.a)
         out = third.0
         cache = third.1
         let ca = third.2

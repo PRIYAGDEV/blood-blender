@@ -1,0 +1,131 @@
+namespace blender
+
+// Tests for the exact mesh operations in ops.blood.
+
+fn assert_valid_ops(m: IndexedMesh) {
+    try {
+        m.validate()?
+        m.check_budget(DEFAULT_MAX_TRIS)?
+    } catch {
+        _ => { assert false },
+    }
+}
+
+/// Count how many times each undirected edge is used, using a Vec so the result
+/// is reproducible. Returns the number of edges whose count is not exactly two.
+fn non_watertight_edges(m: IndexedMesh) -> u64 {
+    let edges = edge_counts(m)
+    let bad: u64 = 0
+    let i: u64 = 0
+    while i < edges.len() {
+        if edges[i].2 != 2 {
+            bad += 1
+        }
+        i += 1
+    }
+    bad
+}
+
+test "transform translates every vertex by the offset" {
+    let base = cube(2.0)?
+    let moved = transform(base, Vec3 { x: 5.0, y: -3.0, z: 2.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    assert moved.positions.len() == base.positions.len()
+    assert moved.triangles.len() == base.triangles.len()
+    let box = moved.aabb()
+    assert_approx("max x", box.max.x, 6.0, 0.000000001)
+    assert_approx("min x", box.min.x, 4.0, 0.000000001)
+    assert_approx("max y", box.max.y, -2.0, 0.000000001)
+    assert_approx("min y", box.min.y, -4.0, 0.000000001)
+    assert_approx("max z", box.max.z, 3.0, 0.000000001)
+    assert_approx("min z", box.min.z, 1.0, 0.000000001)
+    assert_valid_ops(moved)
+}
+
+test "transform with uniform scale multiplies the extent" {
+    let base = cube(2.0)?
+    let scaled = transform(base, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 3.0, y: 3.0, z: 3.0 })
+    let box = scaled.aabb()
+    assert_approx("max x", box.max.x, 3.0, 0.000000001)
+    assert_approx("min x", box.min.x, -3.0, 0.000000001)
+    assert_valid_ops(scaled)
+}
+
+test "transform is deterministic" {
+    let base = cube(2.0)?
+    let a = transform(base, Vec3 { x: 1.0, y: 2.0, z: 3.0 }, Vec3 { x: 0.0, y: 45.0, z: 0.0 }, Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    let b = transform(base, Vec3 { x: 1.0, y: 2.0, z: 3.0 }, Vec3 { x: 0.0, y: 45.0, z: 0.0 }, Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    assert mesh_hash(a) == mesh_hash(b)
+}
+
+test "subdivide one level multiplies triangles by four and stays watertight" {
+    let base = cube(2.0)?
+    let sub = subdivide(base, 1u32)?
+    assert sub.triangles.len() == base.triangles.len() * 4
+    assert_valid_ops(sub)
+    assert non_watertight_edges(sub) == 0
+}
+
+test "subdivide two levels multiplies triangles by sixteen" {
+    let base = cube(2.0)?
+    let sub = subdivide(base, 2u32)?
+    assert sub.triangles.len() == base.triangles.len() * 16
+    assert_valid_ops(sub)
+    assert non_watertight_edges(sub) == 0
+}
+
+test "subdivide rejects a request over the triangle budget before allocating" {
+    let base = cube(2.0)?
+    let rejected = false
+    try {
+        let _ = subdivide(base, 8u32)?
+    } catch {
+        MeshError.BudgetExceeded { wanted, cap } => {
+            rejected = true
+            assert wanted > DEFAULT_MAX_TRIS
+            assert cap == DEFAULT_MAX_TRIS
+        },
+        _ => { assert false },
+    }
+    assert rejected
+}
+
+test "subdivide is deterministic" {
+    let base = cube(2.0)?
+    let a = subdivide(base, 1u32)?
+    let b = subdivide(base, 1u32)?
+    assert mesh_hash(a) == mesh_hash(b)
+}
+
+test "subdivide keeps every vertex finite" {
+    let base = sphere(1.0, 12u32, 6u32)?
+    let sub = subdivide(base, 1u32)?
+    let i: u64 = 0
+    while i < sub.positions.len() {
+        assert sub.positions[i].is_finite()
+        i += 1
+    }
+    assert_valid_ops(sub)
+}
+
+test "extrude adds geometry and keeps the mesh valid" {
+    let base = plane(2.0, 1u32)?
+    let before = base.triangles.len()
+    let ext = extrude(base, 0.5)?
+    assert ext.triangles.len() > before
+    assert_valid_ops(ext)
+}
+
+test "extrude is deterministic" {
+    let base = plane(2.0, 1u32)?
+    let a = extrude(base, 0.5)?
+    let b = extrude(base, 0.5)?
+    assert mesh_hash(a) == mesh_hash(b)
+}
+
+test "bevel keeps the mesh valid and deterministic" {
+    let base = cube(2.0)?
+    let a = bevel(base, 0.1)?
+    assert_valid_ops(a)
+    let b = bevel(base, 0.1)?
+    assert mesh_hash(a) == mesh_hash(b)
+}
