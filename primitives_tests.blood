@@ -1,0 +1,584 @@
+namespace blender
+
+// Tests for the deterministic primitives in primitives.blood.
+//
+// Watertight proof: for a closed, consistently wound surface every undirected
+// edge is shared by exactly two triangles, every directed edge appears once, and
+// every triangle corner is a distinct index. All three are checked by counting
+// integer keys in a Vec, never a Map, so a failure is reproducible.
+
+// Assert a mesh passes validate() and check_budget(DEFAULT_MAX_TRIS). A failure
+// reports the raw MeshError rather than a bare false, because the catch only runs
+// when validate or check_budget raised.
+fn assert_valid(m: IndexedMesh) {
+    try {
+        m.validate()?
+        m.check_budget(DEFAULT_MAX_TRIS)?
+    } catch {
+        MeshError.IndexOutOfRange { .. } | MeshError.DegenerateTriangle { .. } | MeshError.NonFiniteVertex { .. } | MeshError.BudgetExceeded { .. } => {
+            assert false
+        },
+    }
+}
+
+fn assert_approx(name: str, got: f64, want: f64, eps: f64) {
+    let ok = approx(got, want, eps)
+    if !ok {
+        // Print both numbers: a bare assertion hides which one moved.
+        let _ = dbg(name.clone())
+        let _ = dbg(format_f64(got))
+        let _ = dbg(format_f64(want))
+        assert ok
+    }
+}
+
+// Bounds accessors, reading through a local so each value is named in failures.
+fn aabb_max_x(m: IndexedMesh) -> f64 {
+    let box = m.aabb()
+    let p = box.max
+    p.x
+}
+
+fn aabb_max_y(m: IndexedMesh) -> f64 {
+    let box = m.aabb()
+    let p = box.max
+    p.y
+}
+
+fn aabb_max_z(m: IndexedMesh) -> f64 {
+    let box = m.aabb()
+    let p = box.max
+    p.z
+}
+
+fn aabb_min_x(m: IndexedMesh) -> f64 {
+    let box = m.aabb()
+    let p = box.min
+    p.x
+}
+
+fn aabb_min_y(m: IndexedMesh) -> f64 {
+    let box = m.aabb()
+    let p = box.min
+    p.y
+}
+
+fn aabb_min_z(m: IndexedMesh) -> f64 {
+    let box = m.aabb()
+    let p = box.min
+    p.z
+}
+
+// Undirected edge key, smaller index high, packed into one u64.
+fn test_edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    lo.to_u64() * 4_294_967_296 + hi.to_u64()
+}
+
+// Directed edge key a -> b: a half-edge used twice the same way is a winding flip.
+fn test_half_edge_key(a: u32, b: u32) -> u64 {
+    a.to_u64() * 4_294_967_296 + b.to_u64()
+}
+
+fn keys_count(keys: Vec<u64>, k: u64) -> u64 {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < keys.len() {
+        if keys[i] == k {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+fn all_count(keys: Vec<u64>, want: u64) -> bool {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys_count(keys, keys[i]) != want {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// The three undirected edges of every triangle, one push per loop iteration.
+fn undirected_edges(m: IndexedMesh) -> Vec<u64> {
+    let keys = Vec.new<u64>()
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let _ = keys.push(move test_edge_key(t.a, t.b))
+    }
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let _ = keys.push(move test_edge_key(t.b, t.c))
+    }
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let _ = keys.push(move test_edge_key(t.c, t.a))
+    }
+    assert keys.len() == m.triangles.len() * 3
+    keys
+}
+
+fn directed_edges(m: IndexedMesh) -> Vec<u64> {
+    let keys = Vec.new<u64>()
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let _ = keys.push(move test_half_edge_key(t.a, t.b))
+    }
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let _ = keys.push(move test_half_edge_key(t.b, t.c))
+    }
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let _ = keys.push(move test_half_edge_key(t.c, t.a))
+    }
+    assert keys.len() == m.triangles.len() * 3
+    keys
+}
+
+// Every undirected edge exactly twice (closed) and every directed edge exactly
+// once (consistent winding). Returns the undirected edge count.
+fn check_watertight(m: IndexedMesh) -> u64 {
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        assert t.a != t.b && t.b != t.c && t.a != t.c
+    }
+    let undirected = undirected_edges(m)
+    assert all_count(undirected, 2)
+    assert all_count(directed_edges(m), 1)
+    undirected.len() / 2
+}
+
+// Boundary (used exactly once) edge count: 0 for a closed solid.
+fn boundary_edges(m: IndexedMesh) -> u64 {
+    let edges = undirected_edges(m)
+    let boundary: u64 = 0
+    let i: u64 = 0
+    while i < edges.len() {
+        if keys_count(edges, edges[i]) == 1 {
+            boundary += 1
+        }
+        i += 1
+    }
+    boundary
+}
+
+// One UV and one unit-length normal per position, all finite: what makes the
+// exporter's `f a/t/n` indices valid for every corner.
+fn check_channels(m: IndexedMesh) {
+    assert m.uvs.len() == m.positions.len()
+    assert m.normals.len() == m.positions.len()
+    for i in 0..m.uvs.len() {
+        let uv = m.uvs[i]
+        assert uv.is_finite()
+    }
+    for i in 0..m.normals.len() {
+        let n = m.normals[i]
+        assert n.is_finite()
+        assert approx(n.length(), 1.0, 0.000001)
+    }
+}
+
+// The face normal of triangle i (unnormalized).
+fn face_normal(m: IndexedMesh, i: u64) -> Vec3 {
+    let t = m.triangles[i]
+    let a = m.positions[t.a.to_u64()]
+    let b = m.positions[t.b.to_u64()]
+    let c = m.positions[t.c.to_u64()]
+    b.sub(a).cross(c.sub(a))
+}
+
+fn face_centre(m: IndexedMesh, i: u64) -> Vec3 {
+    let t = m.triangles[i]
+    let a = m.positions[t.a.to_u64()]
+    let b = m.positions[t.b.to_u64()]
+    let c = m.positions[t.c.to_u64()]
+    a.add(b).add(c).scale(1.0 / 3.0)
+}
+
+// Every triangle of a surface built around the origin must face away from it.
+fn check_outward(m: IndexedMesh) {
+    let i: u64 = 0
+    while i < m.triangles.len() {
+        assert face_normal(m, i).dot(face_centre(m, i)) > 0.0
+        i += 1
+    }
+}
+
+test "cube has 8 positions, 12 triangles and an exact aabb" {
+    let m = cube(2.0)?
+    assert m.positions.len() == 8
+    assert m.triangles.len() == 12
+    assert m.uvs.len() == 8
+    assert m.normals.len() == 8
+    assert_valid(m)
+    check_channels(m)
+    let box = m.aabb()
+    assert_approx("cube min x", box.min.x, -1.0, 0.0)
+    assert_approx("cube min y", box.min.y, -1.0, 0.0)
+    assert_approx("cube min z", box.min.z, -1.0, 0.0)
+    assert_approx("cube max x", box.max.x, 1.0, 0.0)
+    assert_approx("cube max y", box.max.y, 1.0, 0.0)
+    assert_approx("cube max z", box.max.z, 1.0, 0.0)
+    assert box.is_valid()
+    // The half extent tracks size/2 exactly for a size that is not a power of two.
+    let big = cube(5.5)?
+    assert_approx("cube 5.5 max", big.aabb().max.y, 2.75, 0.0)
+    assert_approx("cube 5.5 min", big.aabb().min.z, -2.75, 0.0)
+    assert big.positions.len() == 8
+    assert big.triangles.len() == 12
+}
+
+test "cube is watertight: every undirected edge appears exactly twice" {
+    let m = cube(2.0)?
+    let edges = check_watertight(m)
+    // 8 corners, 12 triangles: E = 18, and V - E + F = 8 - 18 + 12 = 2.
+    assert edges == 18
+    assert (m.positions.len() + m.triangles.len()) == edges + 2
+    assert boundary_edges(m) == 0
+}
+
+test "cube normals are the outward corner directions" {
+    let m = cube(3.0)?
+    // Every corner has three incident faces, so its area-weighted normal is the
+    // unit vector with one +-1 per axis, i.e. (sign(x), sign(y), sign(z)) / sqrt 3.
+    let axis = 0.5773502691896258
+    let i: u64 = 0
+    while i < m.positions.len() {
+        let p = m.positions[i]
+        let n = m.normals[i]
+        assert_approx("cube normal x", n.x, std.f64.signum(p.x) * axis, 0.000000001)
+        assert_approx("cube normal y", n.y, std.f64.signum(p.y) * axis, 0.000000001)
+        assert_approx("cube normal z", n.z, std.f64.signum(p.z) * axis, 0.000000001)
+        i += 1
+    }
+}
+
+test "cube faces are wound outward" {
+    let m = cube(2.0)?
+    // The six faces and their outward normals, in the order the generator emits
+    // them (-x, +x, -y, +y, -z, +z), two triangles each.
+    let faces = [
+        Vec3 { x: -1.0, y: 0.0, z: 0.0 }
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    ]
+    let k: u64 = 0
+    while k < 12 {
+        let want = faces[k / 2]
+        let n = face_normal(m, k)
+        assert n.normalized().dot(want) > 0.999
+        // And the triangle sits on that side of the origin.
+        assert face_centre(m, k).dot(want) > 0.9
+        k += 1
+    }
+}
+
+test "cube uvs are the four corners of a unit square" {
+    let m = cube(2.0)?
+    let corners = Vec.new<u64>()
+    for i in 0..m.uvs.len() {
+        let uv = m.uvs[i]
+        assert (uv.x == 0.0 || uv.x == 1.0)
+        assert (uv.y == 0.0 || uv.y == 1.0)
+        let _ = corners.push(move uv.x.to_u64() * 2 + uv.y.to_u64())
+    }
+    assert corners.len() == 8
+    // A full unit square per face: each of the four corners is used twice.
+    for k in 0..4 {
+        assert keys_count(corners, k) == 2
+    }
+}
+
+test "cube rejects a non-positive or non-finite size" {
+    let zero = try { cube(0.0)? }
+    assert zero.is_err()
+    match (zero.err() ?? .IndexOutOfRange { at: 0 }) {
+        .BudgetExceeded { wanted, cap } => {
+            assert wanted == 0
+            assert cap == DEFAULT_MAX_TRIS
+        },
+        _ => assert false,
+    }
+    let negative = try { cube(-2.0)? }
+    assert negative.is_err()
+    let nan = try { cube(std.f64.NAN)? }
+    assert nan.is_err()
+    match (nan.err() ?? .IndexOutOfRange { at: 0 }) {
+        .NonFiniteVertex { at } => assert at == 0,
+        _ => assert false,
+    }
+    let inf = try { cube(std.f64.INFINITY)? }
+    assert inf.is_err()
+}
+
+test "sphere validates, is watertight and stays within budget" {
+    let m = sphere(1.0, 8u32, 4u32)?
+    // Two shared pole vertices plus rings 1..rings-1 at 8 vertices each.
+    assert m.positions.len() == 26
+    // 2*segments per cap plus 2*segments per body band: 2*8*4.
+    assert m.triangles.len() == 48
+    assert_valid(m)
+    check_channels(m)
+    check_outward(m)
+    let edges = check_watertight(m)
+    assert boundary_edges(m) == 0
+    // Closed triangulation: 3F = 2E, and V - E + F = 2 for a sphere.
+    assert m.triangles.len() * 3 == edges * 2
+    assert (m.positions.len() + m.triangles.len()) == edges + 2
+}
+
+test "sphere poles are single shared vertices on the axis" {
+    let m = sphere(2.0, 12u32, 6u32)?
+    assert_approx("sphere top pole y", m.positions[0].y, 2.0, 0.0)
+    assert_approx("sphere top pole x", m.positions[0].x, 0.0, 0.0)
+    assert_approx("sphere top pole z", m.positions[0].z, 0.0, 0.0)
+    assert_approx("sphere bottom pole y", m.positions[1].y, -2.0, 0.0)
+    // Rings between the poles are chords of the sphere, so they sit inside it.
+    for i in 2..m.positions.len() {
+        let p = m.positions[i]
+        assert p.length() <= 2.0
+        assert p.length() > 1.99
+    }
+    // UVs: v runs 1 at the top pole to 0 at the bottom pole.
+    assert m.uvs[0].y == 1.0
+    assert m.uvs[1].y == 0.0
+    // Pole normals are near +-Y but not exact: mesh.recompute_normals weights raw
+    // cross products, so a pole's ragged fan outvotes its neighbours slightly.
+    assert m.normals[0].y > 0.5
+    assert m.normals[1].y < -0.5
+}
+
+test "sphere rejects bad counts and an over-budget request" {
+    let too_few_segments = try { sphere(1.0, 2u32, 4u32)? }
+    assert too_few_segments.is_err()
+    let too_few_rings = try { sphere(1.0, 8u32, 1u32)? }
+    assert too_few_rings.is_err()
+    let flat_radius = try { sphere(0.0, 8u32, 4u32)? }
+    assert flat_radius.is_err()
+    // 400_000 * 3 * 2 = 2_400_000 triangles, far over DEFAULT_MAX_TRIS, and the
+    // guard must fire before anything is allocated.
+    let huge = try { sphere(1.0, 400_000u32, 3u32)? }
+    assert huge.is_err()
+    match (huge.err() ?? .IndexOutOfRange { at: 0 }) {
+        .BudgetExceeded { wanted, cap } => {
+            assert cap == DEFAULT_MAX_TRIS
+            assert wanted > DEFAULT_MAX_TRIS
+            assert wanted == 400_000 * 3 * 2
+        },
+        _ => assert false,
+    }
+    // A request just under the cap is accepted and still validates.
+    let big = sphere(1.0, 1000u32, 90u32)?
+    assert big.triangles.len() == 1000 * 90 * 2 - 1000 * 2
+    assert big.triangles.len() <= DEFAULT_MAX_TRIS
+    assert_valid(big)
+}
+
+test "cylinder validates, is watertight and is within budget" {
+    let m = cylinder(1.0, 2.0, 12u32, true)?
+    // Two rims plus the two cap centres: a fan apex cannot be a rim vertex or the
+    // first triangle of each fan would use one vertex twice and have no area.
+    assert m.positions.len() == 26
+    assert m.triangles.len() == 48
+    assert_valid(m)
+    check_channels(m)
+    check_outward(m)
+    let edges = check_watertight(m)
+    assert boundary_edges(m) == 0
+    assert m.triangles.len() * 3 == edges * 2
+    assert (m.positions.len() + m.triangles.len()) == edges + 2
+    let box = m.aabb()
+    assert_approx("cylinder max y", box.max.y, 1.0, 0.0)
+    assert_approx("cylinder min y", box.min.y, -1.0, 0.0)
+    assert_approx("cylinder max z", box.max.z, 1.0, 0.0)
+    assert_approx("cylinder min z", box.min.z, -1.0, 0.0)
+}
+
+test "cylinder capped has at least 2*segments more triangles than uncapped" {
+    let segments = 12u32
+    let open = cylinder(1.0, 2.0, segments, false)?
+    let closed = cylinder(1.0, 2.0, segments, true)?
+    assert_valid(open)
+    assert_valid(closed)
+    check_channels(open)
+    assert open.triangles.len() == segments.to_u64() * 2
+    assert closed.triangles.len() == segments.to_u64() * 4
+    assert closed.triangles.len() >= open.triangles.len() + 2 * segments.to_u64()
+    // The caps reuse the rim vertices, so capping adds no positions at all.
+    // Capping adds exactly the two fan apexes; the rim vertices are shared.
+    // Capping adds exactly the two fan apexes; the rim vertices are shared.
+    assert closed.positions.len() == open.positions.len() + 2
+    assert boundary_edges(open) == segments.to_u64() * 2
+    assert boundary_edges(closed) == 0
+}
+
+test "plane with 2 divisions has 8 triangles and an up normal" {
+    let m = plane(4.0, 2u32)?
+    assert m.triangles.len() == 8
+    assert m.positions.len() == 9
+    assert_valid(m)
+    check_channels(m)
+    let i: u64 = 0
+    while i < m.normals.len() {
+        let n = m.normals[i]
+        assert_approx("plane normal y", n.y, 1.0, 0.000000001)
+        i += 1
+    }
+    // Every triangle winds up: its face normal has a positive Y component.
+    let k: u64 = 0
+    while k < m.triangles.len() {
+        assert face_normal(m, k).y > 0.0
+        k += 1
+    }
+    let box = m.aabb()
+    assert_approx("plane max x", box.max.x, 2.0, 0.0)
+    assert_approx("plane min x", box.min.x, -2.0, 0.0)
+    assert_approx("plane max z", box.max.z, 2.0, 0.0)
+    assert_approx("plane min z", box.min.z, -2.0, 0.0)
+    assert_approx("plane y max", box.max.y, 0.0, 0.0)
+    assert_approx("plane y min", box.min.y, 0.0, 0.0)
+    // A sheet is open: a 2x2 grid has 4 sides of 2 cells each, 8 boundary edges.
+    assert boundary_edges(m) == 8
+}
+
+test "plane grid is evenly spaced with unit uv range" {
+    let m = plane(2.0, 4u32)?
+    assert m.positions.len() == 25
+    assert m.triangles.len() == 32
+    // Row-major: row r, column c sits at (-1 + 0.5c, 0, -1 + 0.5r) for a 2-unit
+    // grid with 4 divisions: cell = size / divisions = 2 / 4 = 0.5, so five
+    // vertices span -1 .. +1 inclusive.
+    let r: u64 = 0
+    while r < 5 {
+        let c: u64 = 0
+        while c < 5 {
+            assert_approx("plane x", m.positions[r * 5 + c].x, -1.0 + 0.5 * c.to_f64(), 0.000000001)
+            let idx: u64 = r * 5 + c
+            let p = m.positions[idx]
+            assert_approx("plane z", p.z, -1.0 + 0.5 * r.to_f64(), 0.000000001)
+            assert_approx("plane y", p.y, 0.0, 0.0)
+            let uv = m.uvs[idx]
+            assert_approx("plane u", uv.x, c.to_f64() / 4.0, 0.000000001)
+            assert_approx("plane v", uv.y, r.to_f64() / 4.0, 0.000000001)
+            c += 1
+        }
+        r += 1
+    }
+}
+
+test "plane rejects zero divisions and non-positive size" {
+    let zero = try { plane(1.0, 0u32)? }
+    assert zero.is_err()
+    let negative = try { plane(-1.0, 1u32)? }
+    assert negative.is_err()
+    let huge = try { plane(1.0, 100_000u32)? }
+    assert huge.is_err()
+    match (huge.err() ?? .IndexOutOfRange { at: 0 }) {
+        .BudgetExceeded { wanted, cap } => {
+            assert cap == DEFAULT_MAX_TRIS
+            assert wanted == 100_000 * 100_000 * 2
+        },
+        _ => assert false,
+    }
+}
+
+test "generators are deterministic: identical mesh_hash on repeat calls" {
+    let cube_a = mesh_hash(cube(2.0)?)
+    let cube_b = mesh_hash(cube(2.0)?)
+    assert cube_a == cube_b
+    let sphere_a = mesh_hash(sphere(1.5, 16u32, 8u32)?)
+    let sphere_b = mesh_hash(sphere(1.5, 16u32, 8u32)?)
+    assert sphere_a == sphere_b
+    let cyl_a = mesh_hash(cylinder(0.75, 3.0, 9u32, true)?)
+    let cyl_b = mesh_hash(cylinder(0.75, 3.0, 9u32, true)?)
+    assert cyl_a == cyl_b
+    let plane_a = mesh_hash(plane(2.0, 5u32)?)
+    let plane_b = mesh_hash(plane(2.0, 5u32)?)
+    assert plane_a == plane_b
+    // Different arguments differ, including capped against uncapped.
+    assert cube_a != sphere_a
+    assert sphere_a != cyl_a
+    assert plane_a != cube_a
+    assert mesh_hash(cylinder(1.0, 2.0, 8u32, true)?) != mesh_hash(cylinder(1.0, 2.0, 8u32, false)?)
+    assert mesh_hash(cube(2.0)?) != mesh_hash(cube(3.0)?)
+    // Bit-identical positions, normals and UVs, not merely equal hashes.
+    let first = sphere(1.0, 6u32, 4u32)?
+    let second = sphere(1.0, 6u32, 4u32)?
+    let i: u64 = 0
+    while i < first.positions.len() {
+        assert first.positions[i].x.to_bits() == second.positions[i].x.to_bits()
+        assert first.positions[i].y.to_bits() == second.positions[i].y.to_bits()
+        assert first.positions[i].z.to_bits() == second.positions[i].z.to_bits()
+        assert first.normals[i].x.to_bits() == second.normals[i].x.to_bits()
+        assert first.uvs[i].x.to_bits() == second.uvs[i].x.to_bits()
+        assert first.uvs[i].y.to_bits() == second.uvs[i].y.to_bits()
+        i += 1
+    }
+}
+
+test "every generator emits uvs and deduplicated positions" {
+    let meshes = [
+        cube(1.0)?
+        sphere(1.0, 6u32, 3u32)?
+        cylinder(1.0, 1.0, 5u32, true)?
+        plane(1.0, 3u32)?
+    ]
+    for m in meshes {
+        check_channels(m)
+        for i in 0..m.uvs.len() {
+            let uv = m.uvs[i]
+            assert uv.x >= 0.0 && uv.x <= 1.0
+            assert uv.y >= 0.0 && uv.y <= 1.0
+            assert uv.z == 0.0
+        }
+        // One position per distinct point: no two vertices coincide, which is what
+        // makes the shared-edge (watertight) counts meaningful.
+        for i in 0..m.positions.len() {
+            for j in i + 1..m.positions.len() {
+                let a = m.positions[i]
+                let b = m.positions[j]
+                assert a.sub(b).length() > 0.0
+            }
+        }
+    }
+}
+
+test "cylinder stays valid at extreme sizes" {
+    // A very small RADIUS is widened by ring_radius so cap triangles keep area
+    // (cap area scales with radius squared), and the result stays valid.
+    let thin = cylinder(1e-12, 1.0, 6u32, true)?
+    assert thin.positions.len() == 14
+    assert thin.triangles.len() == 24
+    assert_valid(thin)
+    // A very small HEIGHT is different: side-wall area scales with height, so a
+    // 1e-12-tall cylinder genuinely has degenerate side triangles. The kernel must
+    // report that honestly as DegenerateTriangle rather than emit NaN vertices or
+    // out-of-range indices. Every emitted vertex must still be finite.
+    let flat = cylinder(1.0, 1e-12, 6u32, true)?
+    assert flat.triangles.len() == 24
+    let degenerate = false
+    try {
+        flat.validate()?
+    } catch {
+        MeshError.DegenerateTriangle { .. } => { degenerate = true },
+        _ => { assert false },
+    }
+    assert degenerate
+    let vi: u64 = 0
+    while vi < flat.positions.len() {
+        assert flat.positions[vi].is_finite()
+        vi += 1
+    }
+    // Large sizes stay valid and finite.
+    let huge = cylinder(1e6, 1e6, 64u32, true)?
+    assert_valid(huge)
+}

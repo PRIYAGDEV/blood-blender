@@ -1,0 +1,123 @@
+namespace blender
+
+fn assert_vec_close(actual: Vec3, expected: Vec3) {
+    assert approx(actual.x, expected.x, 0.000000001)
+    assert approx(actual.y, expected.y, 0.000000001)
+    assert approx(actual.z, expected.z, 0.000000001)
+}
+
+fn assert_mat_close(actual: Mat4, expected: Mat4) {
+    for i in 0..16 {
+        assert approx(actual.m[i], expected.m[i], 0.000000001)
+    }
+}
+
+test "vec3 arithmetic and products" {
+    let a = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+    let b = Vec3 { x: 4.0, y: 5.0, z: 6.0 }
+    assert_vec_close(a.add(b), Vec3 { x: 5.0, y: 7.0, z: 9.0 })
+    assert_vec_close(b.sub(a), Vec3 { x: 3.0, y: 3.0, z: 3.0 })
+    assert_vec_close(a.scale(2.0), Vec3 { x: 2.0, y: 4.0, z: 6.0 })
+    assert a.dot(b) == 32.0
+    assert_vec_close(a.cross(b), Vec3 { x: -3.0, y: 6.0, z: -3.0 })
+    assert approx(Vec3 { x: 2.0, y: 3.0, z: 6.0 }.length(), 7.0, 0.000000001)
+}
+
+test "vec3 normalization handles unit and zero vectors" {
+    let n = Vec3 { x: 3.0, y: 0.0, z: 4.0 }.normalized()
+    assert_vec_close(n, Vec3 { x: 0.6, y: 0.0, z: 0.8 })
+    assert approx(n.length(), 1.0, 0.000000001)
+    let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    assert_vec_close(zero.normalized(), zero)
+}
+
+test "vec3 finite checks reject nan and infinity" {
+    assert Vec3 { x: 1.0, y: -2.0, z: 3.0 }.is_finite()
+    assert !Vec3 { x: std.f64.NAN, y: 0.0, z: 0.0 }.is_finite()
+    assert !Vec3 { x: 0.0, y: std.f64.INFINITY, z: 0.0 }.is_finite()
+    assert !Vec3 { x: 0.0, y: 0.0, z: std.f64.NEG_INFINITY }.is_finite()
+}
+
+test "approx uses the inclusive absolute tolerance" {
+    assert approx(1.0, 1.0, 0.0)
+    assert approx(1.0, 1.25, 0.25)
+    assert !approx(1.0, 1.25, 0.24)
+    assert !approx(std.f64.NAN, std.f64.NAN, 1.0)
+}
+
+test "aabb union contains and overlaps include boundaries" {
+    let a = Aabb { min: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, max: Vec3 { x: 2.0, y: 2.0, z: 2.0 } }
+    let b = Aabb { min: Vec3 { x: 2.0, y: -1.0, z: 1.0 }, max: Vec3 { x: 4.0, y: 1.0, z: 3.0 } }
+    let u = a.union(b)
+    assert_vec_close(u.min, Vec3 { x: 0.0, y: -1.0, z: 0.0 })
+    assert_vec_close(u.max, Vec3 { x: 4.0, y: 2.0, z: 3.0 })
+    assert a.overlaps(b)
+    assert a.contains(Vec3 { x: 0.0, y: 2.0, z: 1.0 })
+    assert !a.contains(Vec3 { x: 2.1, y: 2.0, z: 1.0 })
+    assert !a.overlaps(Aabb { min: Vec3 { x: 3.0, y: 3.0, z: 3.0 }, max: Vec3 { x: 4.0, y: 4.0, z: 4.0 } })
+}
+
+test "aabb validity rejects reversed and nan bounds" {
+    assert Aabb { min: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, max: Vec3 { x: 0.0, y: 1.0, z: 2.0 } }.is_valid()
+    assert !Aabb { min: Vec3 { x: 2.0, y: 0.0, z: 0.0 }, max: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }.is_valid()
+    assert !Aabb { min: Vec3 { x: std.f64.NAN, y: 0.0, z: 0.0 }, max: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }.is_valid()
+}
+
+test "mat4 identity preserves points and matrices" {
+    let identity = Mat4.identity()
+    let p = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+    assert_vec_close(identity.transform_point(p), p)
+    let t = Mat4.from_trs(Transform { pos: Vec3 { x: 4.0, y: 5.0, z: 6.0 }, rot_deg: Vec3 { x: 10.0, y: 20.0, z: 30.0 }, scale: Vec3 { x: 2.0, y: 3.0, z: 4.0 } })
+    assert_mat_close(identity.mul(t), t)
+    assert_mat_close(t.mul(identity), t)
+}
+
+test "mat4 from trs applies scale rotation then translation" {
+    let t = Transform { pos: Vec3 { x: 10.0, y: 20.0, z: 30.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 90.0 }, scale: Vec3 { x: 2.0, y: 3.0, z: 4.0 } }
+    let p = Mat4.from_trs(t).transform_point(Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    assert_vec_close(p, Vec3 { x: 10.0, y: 22.0, z: 30.0 })
+}
+
+test "mat4 euler rotations are y up and right handed" {
+    let rx = Mat4.from_trs(Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 90.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } })
+    let ry = Mat4.from_trs(Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 90.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } })
+    let rz = Mat4.from_trs(Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 90.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } })
+    assert_vec_close(rx.transform_point(Vec3 { x: 0.0, y: 1.0, z: 0.0 }), Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    assert_vec_close(ry.transform_point(Vec3 { x: 0.0, y: 0.0, z: 1.0 }), Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    assert_vec_close(rz.transform_point(Vec3 { x: 1.0, y: 0.0, z: 0.0 }), Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+}
+
+test "mat4 multiplication composes right to left" {
+    let translate = Mat4.from_trs(Transform { pos: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } })
+    let scale = Mat4.from_trs(Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 2.0, y: 2.0, z: 2.0 } })
+    let p = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    assert_vec_close(translate.mul(scale).transform_point(p), Vec3 { x: 3.0, y: 0.0, z: 0.0 })
+    assert_vec_close(scale.mul(translate).transform_point(p), Vec3 { x: 4.0, y: 0.0, z: 0.0 })
+}
+
+test "format f64 is fixed trimmed and json compatible" {
+    assert format_f64(1.0) == "1"
+    assert format_f64(1.23) == "1.23"
+    assert format_f64(1.23456789) == "1.234568"
+    assert format_f64(100.0) == "100"
+    assert format_f64(0.0000001) == "0"
+    assert format_f64(-0.0000001) == "0"
+    assert format_f64(-0.0) == "0"
+    assert format_f64(-12.340000) == "-12.34"
+    assert format_f64(std.f64.NAN) == "null"
+    assert format_f64(std.f64.INFINITY) == "null"
+    assert format_f64(std.f64.NEG_INFINITY) == "null"
+}
+
+test "math results are deterministic and finite" {
+    let t = Transform { pos: Vec3 { x: 1.25, y: -2.5, z: 3.75 }, rot_deg: Vec3 { x: 15.0, y: 30.0, z: 45.0 }, scale: Vec3 { x: 2.0, y: 3.0, z: 4.0 } }
+    let a = Mat4.from_trs(t)
+    let b = Mat4.from_trs(t)
+    for i in 0..16 {
+        assert a.m[i].to_bits() == b.m[i].to_bits()
+        assert std.f64.is_finite(a.m[i])
+    }
+    let p = Vec3 { x: 0.25, y: 0.5, z: 0.75 }
+    assert_vec_close(a.transform_point(p), b.transform_point(p))
+    assert format_f64(a.m[0]) == format_f64(b.m[0])
+}

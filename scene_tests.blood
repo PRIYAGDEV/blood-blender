@@ -1,0 +1,158 @@
+namespace blender
+
+fn test_transform(x: f64, y: f64, z: f64) -> Transform {
+    Transform {
+        pos: Vec3 { x, y, z }
+        rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    }
+}
+
+fn test_node(name: str, parent: Option<str>, transform: Transform, mesh: IndexedMesh) -> Node {
+    Node { name: name.clone(), parent: parent.clone(), transform, mesh: mesh.clone() }
+}
+
+fn basic_scene() -> Scene fails { MeshError } {
+    let s = Scene.new(100)
+    s.add(test_node("cube", .None, test_transform(0.0, 0.0, 0.0), cube(2.0)?))?
+    s.add(test_node("cylinder", .None, test_transform(0.0, 0.0, 0.0), cylinder(0.8, 3.0, 12u32, true)?))?
+    s
+}
+
+fn assert_budget_error(result: Result<(), MeshError>, wanted: u64, cap: u64) {
+    match result {
+        .Ok(()) => assert false,
+        .Err(.BudgetExceeded { wanted: actual_wanted, cap: actual_cap }) => {
+            assert actual_wanted == wanted
+            assert actual_cap == cap
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "scene counts cube and cylinder triangles" {
+    let s = basic_scene()?
+    assert s.units == "m"
+    assert s.nodes.len() == 2
+    assert s.total_tris() == 60
+    s.check_budget()?
+    assert s.find("cube") == .Some(0)
+    assert s.find("cylinder") == .Some(1)
+    assert s.find("missing") == .None
+}
+
+test "scene addition rejects overflow before insertion" {
+    let s = Scene.new(60)
+    s.add(test_node("cube", .None, test_transform(0.0, 0.0, 0.0), cube(2.0)?))?
+    s.add(test_node("cylinder", .None, test_transform(0.0, 0.0, 0.0), cylinder(0.8, 3.0, 12u32, true)?))?
+    let before = s.nodes.len()
+    let result = try { s.add(test_node("extra", .None, test_transform(0.0, 0.0, 0.0), cube(2.0)?))? }
+    assert_budget_error(result, 72, 60)
+    assert s.nodes.len() == before
+    assert s.total_tris() == 60
+    assert s.find("extra") == .None
+}
+
+test "scene addition rejects duplicate names without changing the scene" {
+    let s = basic_scene()?
+    let result = try { s.add(test_node("cube", .None, test_transform(9.0, 0.0, 0.0), cube(2.0)?))? }
+    assert result.is_err()
+    assert s.nodes.len() == 2
+    assert s.total_tris() == 60
+    assert s.nodes[0].transform.pos.x == 0.0
+}
+
+test "scene world transform composes parent then child" {
+    let s = Scene.new(100)
+    s.add(test_node("parent", .None, test_transform(10.0, 2.0, -3.0), IndexedMesh.empty()))?
+    s.add(test_node("child", .Some("parent"), test_transform(1.0, 4.0, 5.0), cube(2.0)?))?
+    let world = s.world_transform("child")?
+    let p = world.transform_point(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    assert approx(p.x, 11.0, 0.000000001)
+    assert approx(p.y, 6.0, 0.000000001)
+    assert approx(p.z, 2.0, 0.000000001)
+    let box = s.world_aabb("child")?
+    assert approx(box.min.x, 10.0, 0.000000001)
+    assert approx(box.max.x, 12.0, 0.000000001)
+    assert approx(box.min.y, 5.0, 0.000000001)
+    assert approx(box.max.y, 7.0, 0.000000001)
+    assert approx(box.min.z, 1.0, 0.000000001)
+    assert approx(box.max.z, 3.0, 0.000000001)
+}
+
+test "scene world aabb transforms all eight corners" {
+    let s = Scene.new(100)
+    let transform = Transform {
+        pos: Vec3 { x: 3.0, y: 4.0, z: 5.0 }
+        rot_deg: Vec3 { x: 0.0, y: 0.0, z: 90.0 }
+        scale: Vec3 { x: 2.0, y: 3.0, z: 4.0 }
+    }
+    s.add(test_node("cube", .None, transform, cube(2.0)?))?
+    let box = s.world_aabb("cube")?
+    assert approx(box.min.x, 0.0, 0.000000001)
+    assert approx(box.max.x, 6.0, 0.000000001)
+    assert approx(box.min.y, 2.0, 0.000000001)
+    assert approx(box.max.y, 6.0, 0.000000001)
+    assert approx(box.min.z, 1.0, 0.000000001)
+    assert approx(box.max.z, 9.0, 0.000000001)
+}
+
+test "scene parent cycle fails cleanly" {
+    let s = Scene.new(100)
+    s.add(test_node("a", .Some("b"), test_transform(0.0, 0.0, 0.0), IndexedMesh.empty()))?
+    s.add(test_node("b", .Some("a"), test_transform(0.0, 0.0, 0.0), IndexedMesh.empty()))?
+    let result = try { s.world_transform("a")? }
+    assert result.is_err()
+    let bounds = try { s.world_aabb("a")? }
+    assert bounds.is_err()
+}
+
+test "scene missing node and parent fail cleanly" {
+    let s = Scene.new(100)
+    assert (try { s.world_transform("missing")? }).is_err()
+    s.add(test_node("orphan", .Some("missing"), test_transform(0.0, 0.0, 0.0), IndexedMesh.empty()))?
+    assert (try { s.world_transform("orphan")? }).is_err()
+}
+
+test "scene overlaps include touching x intervals" {
+    let s = Scene.new(100)
+    s.add(test_node("cube", .None, test_transform(1.0, 0.0, 0.0), cube(2.0)?))?
+    s.add(test_node("cylinder", .None, test_transform(0.0, 0.0, 0.0), cylinder(0.8, 3.0, 12u32, true)?))?
+    let pairs = s.overlaps()
+    assert pairs.len() == 1
+    assert pairs[0].0 == "cube"
+    assert pairs[0].1 == "cylinder"
+    let cube_box = s.world_aabb("cube")?
+    let cylinder_box = s.world_aabb("cylinder")?
+    assert approx(cube_box.min.x, 0.0, 0.000000001)
+    assert approx(cube_box.max.x, 2.0, 0.000000001)
+    assert approx(cylinder_box.min.x, -0.8, 0.000000001)
+    assert approx(cylinder_box.max.x, 0.8, 0.000000001)
+}
+
+test "scene overlaps omit disjoint objects" {
+    let s = Scene.new(100)
+    s.add(test_node("cube", .None, test_transform(0.0, 0.0, 0.0), cube(2.0)?))?
+    s.add(test_node("cylinder", .None, test_transform(10.0, 0.0, 0.0), cylinder(0.8, 3.0, 12u32, true)?))?
+    assert s.overlaps().is_empty()
+}
+
+test "scene overlap order is stable across repeated calls" {
+    let s = Scene.new(200)
+    s.add(test_node("first", .None, test_transform(0.0, 0.0, 0.0), cube(2.0)?))?
+    s.add(test_node("second", .None, test_transform(0.0, 0.0, 0.0), cube(2.0)?))?
+    s.add(test_node("third", .None, test_transform(0.0, 0.0, 0.0), cube(2.0)?))?
+    s.add(test_node("apart", .None, test_transform(20.0, 0.0, 0.0), cube(2.0)?))?
+    let expected = Vec.new<(str, str)>()
+    let _ = expected.push(move ("first", "second"))
+    let _ = expected.push(move ("first", "third"))
+    let _ = expected.push(move ("second", "third"))
+    for _ in 0..5 {
+        let actual = s.overlaps()
+        assert actual.len() == expected.len()
+        for i in 0..actual.len() {
+            assert actual[i].0 == expected[i].0
+            assert actual[i].1 == expected[i].1
+        }
+    }
+}

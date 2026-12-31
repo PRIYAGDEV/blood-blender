@@ -1,0 +1,277 @@
+namespace blender
+
+/// A single triangle, three indices into an IndexedMesh's vertex arrays.
+@derive(Copy) pub struct Triangle {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+/// Triangle soup with indexed vertices. uvs.x/y hold u,v; uv z is unused.
+/// material_id is a stable handle the exporter resolves, never a Map.
+pub struct IndexedMesh {
+    pub positions: Vec<Vec3>
+    pub normals: Vec<Vec3>
+    pub uvs: Vec<Vec3>
+    pub triangles: Vec<Triangle>
+    pub material_id: u32
+}
+
+/// Default triangle budget for one mesh.
+pub const DEFAULT_MAX_TRIS: u64 = 200_000
+
+/// Largest |cross product component| still treated as a zero-area triangle.
+pub const AREA_EPSILON: f64 = 1e-12
+
+@derive(Copy) pub enum MeshError {
+    /// A triangle index was not < positions.len().
+    IndexOutOfRange { at: u64 }
+    /// Triangle `at` has zero area (repeated or collinear vertices).
+    DegenerateTriangle { at: u64 }
+    /// A position or normal component was NaN or infinite.
+    NonFiniteVertex { at: u64 }
+    /// The mesh holds more triangles than the budget allows.
+    BudgetExceeded { wanted: u64, cap: u64 }
+}
+
+/// Zero-area test for one triangle of `m`: no area exactly when the two edge
+/// vectors are parallel, so every cross-product component is <= AREA_EPSILON.
+/// Comparing the largest component avoids a square root, which underflows on
+/// tiny floats (a sliver with 1e-6 height would otherwise round to zero).
+fn triangle_degenerate(m: IndexedMesh, t: Triangle) -> bool {
+    let pa = m.positions[t.a.to_u64()]
+    let pb = m.positions[t.b.to_u64()]
+    let pc = m.positions[t.c.to_u64()]
+    let cross = pb.sub(pa).cross(pc.sub(pa))
+    let ax = std.f64.abs(cross.x)
+    let ay = std.f64.abs(cross.y)
+    let az = std.f64.abs(cross.z)
+    !(std.f64.max(std.f64.max(ax, ay), az) > AREA_EPSILON)
+}
+
+/// Every triangle index must address a position and a normal.
+fn mesh_validate_range(m: IndexedMesh) -> () fails { MeshError } {
+    let vertex_count = m.positions.len()
+    let normal_count = m.normals.len()
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let ia = t.a.to_u64()
+        let ib = t.b.to_u64()
+        let ic = t.c.to_u64()
+        if !(ia < vertex_count) { fail .IndexOutOfRange { at: i } }
+        if !(ib < vertex_count) { fail .IndexOutOfRange { at: i } }
+        if !(ic < vertex_count) { fail .IndexOutOfRange { at: i } }
+        if !(ia < normal_count) { fail .IndexOutOfRange { at: i } }
+        if !(ib < normal_count) { fail .IndexOutOfRange { at: i } }
+        if !(ic < normal_count) { fail .IndexOutOfRange { at: i } }
+    }
+}
+
+/// Every position and every normal must be finite.
+fn mesh_validate_finite(m: IndexedMesh) -> () fails { MeshError } {
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        if !p.is_finite() { fail .NonFiniteVertex { at: i } }
+    }
+    for i in 0..m.normals.len() {
+        let n = m.normals[i]
+        if !n.is_finite() { fail .NonFiniteVertex { at: i } }
+    }
+}
+
+/// No triangle may have zero area.
+fn mesh_validate_areas(m: IndexedMesh) -> () fails { MeshError } {
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        if triangle_degenerate(m, t) {
+            fail .DegenerateTriangle { at: i }
+        }
+    }
+}
+
+/// First error in a fixed order (index, then finiteness, then area), so the same
+/// broken mesh always reports the same error.
+fn mesh_first_error(m: IndexedMesh) -> Option<MeshError> {
+    let range_error = try { mesh_validate_range(m)? }
+    if range_error.is_err() {
+        return .Some((range_error.err() ?? .IndexOutOfRange { at: 0 }))
+    }
+    let finite_error = try { mesh_validate_finite(m)? }
+    if finite_error.is_err() {
+        return .Some((finite_error.err() ?? .NonFiniteVertex { at: 0 }))
+    }
+    let area_error = try { mesh_validate_areas(m)? }
+    if area_error.is_err() {
+        return .Some((area_error.err() ?? .DegenerateTriangle { at: 0 }))
+    }
+    .None
+}
+
+pub fn IndexedMesh.empty() -> IndexedMesh {
+    IndexedMesh {
+        positions: Vec.new<Vec3>()
+        normals: Vec.new<Vec3>()
+        uvs: Vec.new<Vec3>()
+        triangles: Vec.new<Triangle>()
+        material_id: 0
+    }
+}
+
+pub fn IndexedMesh.triangle_count(m: IndexedMesh) -> u64 {
+    m.triangles.len()
+}
+
+pub fn IndexedMesh.vertex_count(m: IndexedMesh) -> u64 {
+    m.positions.len()
+}
+
+/// Structural check: indices in range, every position and normal finite, no zero-area
+/// triangles. Reports the first error in validate's fixed order.
+pub fn IndexedMesh.validate(m: IndexedMesh) -> () fails { MeshError } {
+    match mesh_first_error(m) {
+        .Some(e) => fail e,
+        .None => (),
+    }
+}
+
+/// Structural index/finite check only; tolerates zero-area triangles.
+pub fn IndexedMesh.validate_topology(m: IndexedMesh) -> () fails { MeshError } {
+    mesh_validate_range(m)?
+    mesh_validate_finite(m)?
+}
+
+/// Recomputes vertex normals as the area-weighted sum of incident face normals
+/// (so vertex normals on a cube come out axis aligned), then normalizes.
+/// A vertex whose incident faces cancel out gets (0,0,0), never NaN.
+pub fn IndexedMesh.recompute_normals(mut m: IndexedMesh) -> () {
+    m.normals = Vec.new<Vec3>()
+    let _ = m.normals.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let vertex_count = m.positions.len()
+    for _ in 1..vertex_count {
+        let _ = m.normals.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    }
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let ia = t.a.to_u64()
+        let ib = t.b.to_u64()
+        let ic = t.c.to_u64()
+        let pa = m.positions[ia]
+        let pb = m.positions[ib]
+        let pc = m.positions[ic]
+        // Cross product length is twice the triangle area, so summing raw
+        // cross products is already area weighting.
+        let face = pb.sub(pa).cross(pc.sub(pa))
+        let na = m.normals[ia].add(face)
+        m.normals[ia] = na
+        let nb = m.normals[ib].add(face)
+        m.normals[ib] = nb
+        let nc = m.normals[ic].add(face)
+        m.normals[ic] = nc
+    }
+    for i in 0..m.normals.len() {
+        let n = m.normals[i]
+        let len = n.length()
+        let unit = if len > 0.0 && std.f64.is_finite(len) {
+            n.scale(1.0 / len)
+        } else {
+            Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        }
+        m.normals[i] = unit
+    }
+}
+
+/// Axis-aligned bounds of every position. An empty mesh yields a zero box at the origin.
+pub fn IndexedMesh.aabb(m: IndexedMesh) -> Aabb {
+    if m.positions.len() == 0 {
+        return Aabb {
+            min: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            max: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        }
+    }
+    let first = m.positions[0]
+    let lo = first
+    let hi = first
+    for i in 1..m.positions.len() {
+        let p = m.positions[i]
+        lo = Vec3 {
+            x: std.f64.min(lo.x, p.x)
+            y: std.f64.min(lo.y, p.y)
+            z: std.f64.min(lo.z, p.z)
+        }
+        hi = Vec3 {
+            x: std.f64.max(hi.x, p.x)
+            y: std.f64.max(hi.y, p.y)
+            z: std.f64.max(hi.z, p.z)
+        }
+    }
+    Aabb { min: lo, max: hi }
+}
+
+pub fn IndexedMesh.check_budget(m: IndexedMesh, cap: u64) -> () fails { MeshError } {
+    let wanted = m.triangles.len()
+    if wanted > cap {
+        fail .BudgetExceeded { wanted, cap }
+    }
+}
+
+const FNV_OFFSET_BASIS: u64 = 14695981039346656037
+const FNV_PRIME: u64 = 1099511628211
+
+@overflow(wrap)
+fn fnv_u64(h: u64, v: u64) -> u64 {
+    let acc = h
+    for shift in 0..8 {
+        let byte = (v >> (shift * 8)) & 255
+        acc = (acc ^ byte) * FNV_PRIME
+    }
+    acc
+}
+
+fn fnv_f64(h: u64, v: f64) -> u64 {
+    fnv_u64(h, v.to_bits())
+}
+
+fn fnv_vec3(h: u64, v: Vec3) -> u64 {
+    let a = fnv_f64(h, v.x)
+    let b = fnv_f64(a, v.y)
+    fnv_f64(b, v.z)
+}
+
+fn fnv_triangle(h: u64, t: Triangle) -> u64 {
+    let a = fnv_u64(h, t.a.to_u64())
+    let b = fnv_u64(a, t.b.to_u64())
+    fnv_u64(b, t.c.to_u64())
+}
+
+/// Stable FNV-1a 64-bit digest over lengths, positions, triangles and material id.
+/// Only Vec order is walked, never a Map, so equal meshes always hash equal.
+pub fn mesh_hash(m: IndexedMesh) -> u64 {
+    let h = FNV_OFFSET_BASIS
+    h = fnv_u64(h, m.positions.len())
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        h = fnv_vec3(h, p)
+    }
+    h = fnv_u64(h, m.triangles.len())
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        h = fnv_triangle(h, t)
+    }
+    h = fnv_u64(h, m.uvs.len())
+    for i in 0..m.uvs.len() {
+        let uv = m.uvs[i]
+        h = fnv_vec3(h, uv)
+    }
+    fnv_u64(h, m.material_id.to_u64())
+}
+
+/// Deterministic mesh hash of a mesh whose normals vary or matter: includes normals too.
+pub fn mesh_hash_with_normals(m: IndexedMesh) -> u64 {
+    let h = mesh_hash(m)
+    h = fnv_u64(h, m.normals.len())
+    for i in 0..m.normals.len() {
+        let n = m.normals[i]
+        h = fnv_vec3(h, n)
+    }
+    h
+}

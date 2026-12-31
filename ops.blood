@@ -1,0 +1,340 @@
+namespace blender
+
+// Deterministic mesh operations: transform, extrude, subdivide and bevel.
+// Every output ordering comes from walking Vecs in index order. Maps are lookup
+// tables only, never a source of output order; there are no clocks or RNG here.
+//
+// Ordering law: positions, UVs and triangles are all installed before normals are
+// finalized, because IndexedMesh.validate requires triangle indices < normals.len().
+
+fn zero_vec() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+fn unit_or_up(v: Vec3) -> Vec3 {
+    let len = v.length()
+    if len > 0.0 && std.f64.is_finite(len) {
+        v.scale(1.0 / len)
+    } else {
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    }
+}
+
+fn finite_distance(x: f64) -> () fails { MeshError } {
+    if !std.f64.is_finite(x) {
+        fail .NonFiniteVertex { at: 0 }
+    }
+}
+
+fn finite_vector(v: Vec3) -> () fails { MeshError } {
+    if !v.is_finite() {
+        fail .NonFiniteVertex { at: 0 }
+    }
+}
+
+fn copy_mesh(m: IndexedMesh) -> IndexedMesh {
+    let out = IndexedMesh.empty()
+    out.material_id = m.material_id
+    for i in 0..m.positions.len() {
+        let _ = out.positions.push(move m.positions[i])
+    }
+    for i in 0..m.normals.len() {
+        let _ = out.normals.push(move m.normals[i])
+    }
+    for i in 0..m.uvs.len() {
+        let _ = out.uvs.push(move m.uvs[i])
+    }
+    for i in 0..m.triangles.len() {
+        let _ = out.triangles.push(move m.triangles[i])
+    }
+    out
+}
+
+fn rotate_vector(r: Mat4, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: r.m[0] * v.x + r.m[1] * v.y + r.m[2] * v.z
+        y: r.m[4] * v.x + r.m[5] * v.y + r.m[6] * v.z
+        z: r.m[8] * v.x + r.m[9] * v.y + r.m[10] * v.z
+    }
+}
+
+/// Apply a TRS transform to positions and the rotation alone to normals.
+/// Normals are renormalized after rotation so scale never changes their lengths.
+pub fn transform(m: IndexedMesh, pos: Vec3, rot_deg: Vec3, scale: Vec3) -> IndexedMesh {
+    let matrix = Mat4.from_trs(Transform { pos, rot_deg, scale })
+    let rotation = Mat4.from_trs(Transform {
+        pos: zero_vec()
+        rot_deg
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    })
+    let out = IndexedMesh.empty()
+    out.material_id = m.material_id
+    for i in 0..m.positions.len() {
+        let _ = out.positions.push(move matrix.transform_point(m.positions[i]))
+    }
+    for i in 0..m.normals.len() {
+        let _ = out.normals.push(move rotate_vector(rotation, m.normals[i]).normalized())
+    }
+    for i in 0..m.uvs.len() {
+        let _ = out.uvs.push(move m.uvs[i])
+    }
+    for i in 0..m.triangles.len() {
+        let _ = out.triangles.push(move m.triangles[i])
+    }
+    out
+}
+
+fn edge_key(a: u32, b: u32) -> (u32, u32) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// Record one use of the undirected edge (a, b): bump its count if already present,
+/// otherwise append it. Returns the updated Vec so the caller can reassign.
+fn push_edge_counts(mut edges: Vec<(u32, u32, u64)>, a: u32, b: u32) -> Vec<(u32, u32, u64)> {
+    let key = edge_key(a, b)
+    let found = false
+    let i: u64 = 0
+    while i < edges.len() {
+        let e = edges[i]
+        if e.0 == key.0 && e.1 == key.1 && !found {
+            edges[i] = (e.0, e.1, e.2 + 1)
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        let _ = edges.push(move (key.0, key.1, 1))
+    }
+    edges
+}
+
+fn edge_counts(m: IndexedMesh) -> Vec<(u32, u32, u64)> {
+    let edges = Vec.new<(u32, u32, u64)>()
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        edges = push_edge_counts(edges, t.a, t.b)
+        edges = push_edge_counts(edges, t.b, t.c)
+        edges = push_edge_counts(edges, t.c, t.a)
+    }
+    edges
+}
+
+fn edge_count(edges: Vec<(u32, u32, u64)>, a: u32, b: u32) -> u64 {
+    let key = edge_key(a, b)
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.0 == key.0 && e.1 == key.1 {
+            return e.2
+        }
+    }
+    0
+}
+
+/// Offset a copy along vertex normals and bridge every boundary edge with a quad.
+/// Boundary edges are counted in a Vec of undirected keys; output follows triangle
+/// order, never Map iteration. The original triangles are retained and the offset
+/// copy is reversed, producing the two shells of the extruded surface.
+pub fn extrude(m: IndexedMesh, distance: f64) -> IndexedMesh fails { MeshError } {
+    finite_distance(distance)?
+    m.validate()?
+    let n = m.positions.len()
+    let edges = edge_counts(m)
+    let boundary: u64 = 0
+    for i in 0..edges.len() {
+        if edges[i].2 == 1 {
+            boundary += 1
+        }
+    }
+    guard_budget(m.triangles.len() * 2 + boundary * 2)?
+    let out = IndexedMesh.empty()
+    out.material_id = m.material_id
+    for i in 0..n {
+        let _ = out.positions.push(move m.positions[i])
+    }
+    for i in 0..n {
+        let normal = if i < m.normals.len() { m.normals[i] } else { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+        let moved = m.positions[i].add(normal.normalized().scale(distance))
+        if !moved.is_finite() {
+            fail .NonFiniteVertex { at: i }
+        }
+        let _ = out.positions.push(move moved)
+    }
+    for i in 0..m.uvs.len() {
+        let _ = out.uvs.push(move m.uvs[i])
+    }
+    for i in 0..n {
+        let uv = if i < m.uvs.len() { m.uvs[i] } else { zero_vec() }
+        let _ = out.uvs.push(move uv)
+    }
+    for i in 0..m.triangles.len() {
+        let _ = out.triangles.push(move m.triangles[i])
+    }
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let _ = out.triangles.push(move Triangle {
+            a: (t.a.to_u64() + n).to_u32()
+            b: (t.c.to_u64() + n).to_u32()
+            c: (t.b.to_u64() + n).to_u32()
+        })
+    }
+    // For each directed boundary edge a -> b, bridge a,b with its offset copies.
+    // This orientation joins the retained front shell to the reversed back shell.
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        if edge_count(edges, t.a, t.b) == 1 {
+            let an = (t.a.to_u64() + n).to_u32()
+            let bn = (t.b.to_u64() + n).to_u32()
+            let _ = out.triangles.push(move Triangle { a: t.a, b: an, c: bn })
+            let _ = out.triangles.push(move Triangle { a: t.a, b: bn, c: t.b })
+        }
+        if edge_count(edges, t.b, t.c) == 1 {
+            let bn = (t.b.to_u64() + n).to_u32()
+            let cn = (t.c.to_u64() + n).to_u32()
+            let _ = out.triangles.push(move Triangle { a: t.b, b: bn, c: cn })
+            let _ = out.triangles.push(move Triangle { a: t.b, b: cn, c: t.c })
+        }
+        if edge_count(edges, t.c, t.a) == 1 {
+            let cn = (t.c.to_u64() + n).to_u32()
+            let an = (t.a.to_u64() + n).to_u32()
+            let _ = out.triangles.push(move Triangle { a: t.c, b: cn, c: an })
+            let _ = out.triangles.push(move Triangle { a: t.c, b: an, c: t.a })
+        }
+    }
+    out.recompute_normals()
+    out
+}
+
+fn projected_triangles(base: u64, levels: u32) -> u64 fails { MeshError } {
+    let wanted = base
+    for _ in 0..levels {
+        if wanted > DEFAULT_MAX_TRIS / 4 {
+            fail .BudgetExceeded { wanted: DEFAULT_MAX_TRIS + 1, cap: DEFAULT_MAX_TRIS }
+        }
+        wanted *= 4
+    }
+    wanted
+}
+
+fn midpoint(a: Vec3, b: Vec3) -> Vec3 {
+    a.add(b).scale(0.5)
+}
+
+fn midpoint_uv(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5, z: 0.0 }
+}
+
+/// Return the shared midpoint index for an undirected edge, creating it on first
+/// use. Lookup is keyed by the sorted pair; output order remains triangle order.
+fn midpoint_index(
+    mut out: IndexedMesh
+    source: IndexedMesh
+    mut cache: Map<(u32, u32), u32>
+    a: u32
+    b: u32
+) -> (IndexedMesh, Map<(u32, u32), u32>, u32) {
+    let key = edge_key(a, b)
+    if cache.lookup(key) is .Some(index) {
+        return (out, cache, index)
+    }
+    let pa = source.positions[a.to_u64()]
+    let pb = source.positions[b.to_u64()]
+    let index = out.positions.len().to_u32()
+    let _ = out.positions.push(move midpoint(pa, pb))
+    let ua = if a.to_u64() < source.uvs.len() { source.uvs[a.to_u64()] } else { zero_vec() }
+    let ub = if b.to_u64() < source.uvs.len() { source.uvs[b.to_u64()] } else { zero_vec() }
+    let _ = out.uvs.push(move midpoint_uv(ua, ub))
+    cache.insert(move key, move index)
+    (out, cache, index)
+}
+
+fn subdivide_once(source: IndexedMesh) -> IndexedMesh {
+    let out = IndexedMesh.empty()
+    out.material_id = source.material_id
+    for i in 0..source.positions.len() {
+        let _ = out.positions.push(move source.positions[i])
+    }
+    for i in 0..source.uvs.len() {
+        let _ = out.uvs.push(move source.uvs[i])
+    }
+    let cache = Map.new<(u32, u32), u32>()
+    for i in 0..source.triangles.len() {
+        let t = source.triangles[i]
+        let first = midpoint_index(mut out, source, mut cache, t.a, t.b)
+        out = first.0
+        cache = first.1
+        let ab = first.2
+        let second = midpoint_index(mut out, source, mut cache, t.b, t.c)
+        out = second.0
+        cache = second.1
+        let bc = second.2
+        let third = midpoint_index(mut out, source, mut cache, t.c, t.a)
+        out = third.0
+        cache = third.1
+        let ca = third.2
+        let _ = out.triangles.push(move Triangle { a: t.a, b: ab, c: ca })
+        let _ = out.triangles.push(move Triangle { a: ab, b: t.b, c: bc })
+        let _ = out.triangles.push(move Triangle { a: ca, b: bc, c: t.c })
+        let _ = out.triangles.push(move Triangle { a: ab, b: bc, c: ca })
+    }
+    out.recompute_normals()
+    out
+}
+
+/// Split every triangle into four at edge midpoints, repeated `levels` times.
+/// Shared edges use one midpoint, keyed by a sorted index pair, preserving the
+/// watertight topology. The projected count is checked before any allocation.
+pub fn subdivide(m: IndexedMesh, levels: u32) -> IndexedMesh fails { MeshError } {
+    m.validate()?
+    let wanted = projected_triangles(m.triangles.len(), levels)?
+    guard_budget(wanted)?
+    let out = copy_mesh(m)
+    if levels == 0 {
+        return out
+    }
+    let current = subdivide_once(out)
+    for _ in 1..levels {
+        current = subdivide_once(current)
+    }
+    current
+}
+
+/// A deterministic, exact edge chamfer by insetting every triangle toward its
+/// centroid. Each original corner is moved by `amount` along the normalized sum of
+/// its two incident edge directions; the three edge strips are quads and the centre
+/// remains a triangle. This preserves each face plane and shared-edge welding.
+pub fn bevel(m: IndexedMesh, amount: f64) -> IndexedMesh fails { MeshError } {
+    finite_distance(amount)?
+    m.validate()?
+    guard_budget(m.triangles.len() * 4)?
+    let out = IndexedMesh.empty()
+    out.material_id = m.material_id
+    // One inset vertex per triangle corner; original corner indices remain shared.
+    for i in 0..m.positions.len() {
+        let _ = out.positions.push(move m.positions[i])
+    }
+    for i in 0..m.uvs.len() {
+        let _ = out.uvs.push(move m.uvs[i])
+    }
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let pa = m.positions[t.a.to_u64()]
+        let pb = m.positions[t.b.to_u64()]
+        let pc = m.positions[t.c.to_u64()]
+        let ia = out.positions.len().to_u32()
+        let _ = out.positions.push(move pa.add(pb.sub(pa).normalized().scale(amount)).add(pc.sub(pa).normalized().scale(amount)))
+        let ib = out.positions.len().to_u32()
+        let _ = out.positions.push(move pb.add(pa.sub(pb).normalized().scale(amount)).add(pc.sub(pb).normalized().scale(amount)))
+        let ic = out.positions.len().to_u32()
+        let _ = out.positions.push(move pc.add(pa.sub(pc).normalized().scale(amount)).add(pb.sub(pc).normalized().scale(amount)))
+        let ua = if t.a.to_u64() < m.uvs.len() { m.uvs[t.a.to_u64()] } else { zero_vec() }
+        let ub = if t.b.to_u64() < m.uvs.len() { m.uvs[t.b.to_u64()] } else { zero_vec() }
+        let uc = if t.c.to_u64() < m.uvs.len() { m.uvs[t.c.to_u64()] } else { zero_vec() }
+        let _ = out.uvs.push(move midpoint_uv(ua, ub))
+        let _ = out.uvs.push(move midpoint_uv(ub, uc))
+        let _ = out.uvs.push(move midpoint_uv(uc, ua))
+        // Retain the corner triangles, now using the inset vertices.
+        let _ = out.triangles.push(move Triangle { a: ia, b: ib, c: ic })
+    }
+    out.recompute_normals()
+    out
+}

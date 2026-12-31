@@ -1,0 +1,250 @@
+namespace blender
+
+/// 2-unit cube centred on the origin: 8 corner vertices, 12 outward-facing triangles.
+fn cube_mesh() -> IndexedMesh {
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(move Vec3 { x: -1.0, y: -1.0, z: -1.0 })
+    let _ = m.positions.push(move Vec3 { x: 1.0, y: -1.0, z: -1.0 })
+    let _ = m.positions.push(move Vec3 { x: 1.0, y: 1.0, z: -1.0 })
+    let _ = m.positions.push(move Vec3 { x: -1.0, y: 1.0, z: -1.0 })
+    let _ = m.positions.push(move Vec3 { x: -1.0, y: -1.0, z: 1.0 })
+    let _ = m.positions.push(move Vec3 { x: 1.0, y: -1.0, z: 1.0 })
+    let _ = m.positions.push(move Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    let _ = m.positions.push(move Vec3 { x: -1.0, y: 1.0, z: 1.0 })
+    let _ = m.uvs.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let _ = m.uvs.push(move Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let _ = m.uvs.push(move Vec3 { x: 1.0, y: 1.0, z: 0.0 })
+    // -z
+    let _ = m.triangles.push(move Triangle { a: 0, b: 2, c: 1 })
+    let _ = m.triangles.push(move Triangle { a: 0, b: 3, c: 2 })
+    // +z
+    let _ = m.triangles.push(move Triangle { a: 4, b: 5, c: 6 })
+    let _ = m.triangles.push(move Triangle { a: 4, b: 6, c: 7 })
+    // -x
+    let _ = m.triangles.push(move Triangle { a: 0, b: 4, c: 7 })
+    let _ = m.triangles.push(move Triangle { a: 0, b: 7, c: 3 })
+    // +x
+    let _ = m.triangles.push(move Triangle { a: 1, b: 2, c: 6 })
+    let _ = m.triangles.push(move Triangle { a: 1, b: 6, c: 5 })
+    // -y
+    let _ = m.triangles.push(move Triangle { a: 0, b: 1, c: 5 })
+    let _ = m.triangles.push(move Triangle { a: 0, b: 5, c: 4 })
+    // +y
+    let _ = m.triangles.push(move Triangle { a: 3, b: 7, c: 6 })
+    let _ = m.triangles.push(move Triangle { a: 3, b: 6, c: 2 })
+    m.recompute_normals()
+    m.material_id = 7
+    m
+}
+
+/// A single unit triangle in the z=0 plane.
+fn single_tri_mesh() -> IndexedMesh {
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let _ = m.positions.push(move Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let _ = m.positions.push(move Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let _ = m.triangles.push(move Triangle { a: 0, b: 1, c: 2 })
+    m.recompute_normals()
+    m
+}
+
+test "empty mesh has no counts and a zero aabb" {
+    let m = IndexedMesh.empty()
+    assert m.triangle_count() == 0
+    assert m.vertex_count() == 0
+    assert m.material_id == 0
+    let box = m.aabb()
+    assert approx(box.min.x, 0.0, 0.0) && approx(box.max.x, 0.0, 0.0)
+    assert approx(box.min.y, 0.0, 0.0) && approx(box.max.y, 0.0, 0.0)
+    assert approx(box.min.z, 0.0, 0.0) && approx(box.max.z, 0.0, 0.0)
+    m.validate()?
+    m.check_budget(DEFAULT_MAX_TRIS)?
+}
+
+test "valid cube mesh passes validate and counts vertices" {
+    let m = cube_mesh()
+    assert m.vertex_count() == 8
+    assert m.triangle_count() == 12
+    assert m.normals.len() == 8
+    m.validate()?
+    m.check_budget(DEFAULT_MAX_TRIS)?
+    assert DEFAULT_MAX_TRIS == 200000
+}
+
+test "single triangle has an upward normal" {
+    let m = single_tri_mesh()
+    m.validate()?
+    let n = m.normals[0]
+    assert approx(n.x, 0.0, 0.000000001)
+    assert approx(n.y, 0.0, 0.000000001)
+    assert approx(n.z, 1.0, 0.000000001)
+    assert approx(n.length(), 1.0, 0.000000001)
+}
+
+test "recompute_normals gives axis aligned normals on a cube" {
+    let m = cube_mesh()
+    assert m.normals.len() == 8
+    let n0 = m.normals[0]
+    assert approx(n0.length(), 1.0, 0.000000001)
+    assert approx(n0.x, -0.5773502691896258, 0.000000001)
+    assert approx(n0.y, -0.5773502691896258, 0.000000001)
+    assert approx(n0.z, -0.5773502691896258, 0.000000001)
+    // Every normal is finite and unit length, and still passes validate.
+    for i in 0..m.normals.len() {
+        let n = m.normals[i]
+        assert n.is_finite()
+        assert approx(n.length(), 1.0, 0.000000001)
+    }
+    m.validate()?
+}
+
+test "recompute_normals is zero length safe" {
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let _ = m.positions.push(move Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let _ = m.positions.push(move Vec3 { x: 2.0, y: 0.0, z: 0.0 })
+    m.recompute_normals()
+    assert m.normals.len() == 3
+    for i in 0..m.normals.len() {
+        let n = m.normals[i]
+        assert n.is_finite()
+        assert n.x == 0.0 && n.y == 0.0 && n.z == 0.0
+    }
+}
+
+test "out of range index fails with IndexOutOfRange" {
+    let m = single_tri_mesh()
+    let _ = m.triangles.push(move Triangle { a: 0, b: 1, c: 9 })
+    let bad = try { m.validate()? }
+    assert bad.is_err()
+    let err: MeshError = match bad.err() { .Some(e) => e, .None => .IndexOutOfRange { at: 999 } }
+    match err {
+        .IndexOutOfRange { at } => assert at == 1,
+        _ => assert false,
+    }
+}
+
+test "nan position fails with NonFiniteVertex" {
+    let m = single_tri_mesh()
+    m.positions[2] = Vec3 { x: std.f64.NAN, y: 0.0, z: 0.0 }
+    m.recompute_normals()
+    let bad = try { m.validate()? }
+    assert bad.is_err()
+    let err: MeshError = match bad.err() { .Some(e) => e, .None => .IndexOutOfRange { at: 999 } }
+    match err {
+        .NonFiniteVertex { at } => assert at == 2,
+        _ => assert false,
+    }
+}
+
+test "nan normal fails with NonFiniteVertex" {
+    let m = single_tri_mesh()
+    m.normals[0] = Vec3 { x: 0.0, y: std.f64.INFINITY, z: 0.0 }
+    let bad = try { m.validate()? }
+    assert bad.is_err()
+    let err: MeshError = match bad.err() { .Some(e) => e, .None => .IndexOutOfRange { at: 999 } }
+    match err {
+        .NonFiniteVertex { at } => assert at == 0,
+        _ => assert false,
+    }
+}
+
+test "degenerate triangle is detected" {
+    // Repeated index: zero area.
+    let m = single_tri_mesh()
+    m.triangles[0] = Triangle { a: 0, b: 1, c: 1 }
+    let bad = try { m.validate()? }
+    assert bad.is_err()
+    let err: MeshError = match bad.err() { .Some(e) => e, .None => .IndexOutOfRange { at: 999 } }
+    match err {
+        .DegenerateTriangle { at } => assert at == 0,
+        _ => assert false,
+    }
+    // Collinear vertices across distinct indices: also zero area.
+    let collinear = IndexedMesh.empty()
+    let _ = collinear.positions.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let _ = collinear.positions.push(move Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let _ = collinear.positions.push(move Vec3 { x: 2.0, y: 0.0, z: 0.0 })
+    collinear.recompute_normals()
+    let _ = collinear.triangles.push(move Triangle { a: 0, b: 1, c: 2 })
+    let flat = try { collinear.validate()? }
+    assert flat.is_err()
+    let flat_err: MeshError = match flat.err() { .Some(e) => e, .None => .IndexOutOfRange { at: 999 } }
+    match flat_err {
+        .DegenerateTriangle { at } => assert at == 0,
+        _ => assert false,
+    }
+}
+
+test "a nearly degenerate sliver still validates" {
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let _ = m.positions.push(move Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let _ = m.positions.push(move Vec3 { x: 1.0, y: 0.5, z: 0.5 })
+    let _ = m.triangles.push(move Triangle { a: 0, b: 1, c: 2 })
+    m.recompute_normals()
+    m.validate()?
+}
+
+test "check_budget rejects over cap triangles" {
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let _ = m.positions.push(move Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let _ = m.positions.push(move Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    for _ in 0..200001 {
+        let _ = m.triangles.push(move Triangle { a: 0, b: 1, c: 2 })
+    }
+    assert m.triangle_count() == 200001
+    let bad = try { m.check_budget(200000)? }
+    assert bad.is_err()
+    let err: MeshError = match bad.err() { .Some(e) => e, .None => .IndexOutOfRange { at: 999 } }
+    match err {
+        .BudgetExceeded { wanted, cap } => {
+            assert wanted == 200001
+            assert cap == 200000
+        },
+        _ => assert false,
+    }
+    // Exactly at the cap is allowed.
+    m.check_budget(200001)?
+}
+
+test "aabb of a two unit cube is min -1 max 1" {
+    let box = cube_mesh().aabb()
+    assert approx(box.min.x, -1.0, 0.0)
+    assert approx(box.min.y, -1.0, 0.0)
+    assert approx(box.min.z, -1.0, 0.0)
+    assert approx(box.max.x, 1.0, 0.0)
+    assert approx(box.max.y, 1.0, 0.0)
+    assert approx(box.max.z, 1.0, 0.0)
+    assert box.is_valid()
+}
+
+test "mesh hash is stable across equal meshes" {
+    let first = mesh_hash(cube_mesh())
+    let second = mesh_hash(cube_mesh())
+    assert first == second
+    let first_with_normals = mesh_hash_with_normals(cube_mesh())
+    let second_with_normals = mesh_hash_with_normals(cube_mesh())
+    assert first_with_normals == second_with_normals
+}
+
+test "mesh hash changes when geometry changes" {
+    let base = mesh_hash(cube_mesh())
+    let moved = cube_mesh()
+    moved.positions[4] = Vec3 { x: -1.0, y: -1.0, z: 3.0 }
+    assert mesh_hash(moved) != base
+    let retagged = cube_mesh()
+    retagged.material_id = 8
+    assert mesh_hash(retagged) != base
+    let fewer = single_tri_mesh()
+    assert mesh_hash(fewer) != base
+    // Hashing does not mutate the mesh: hashing twice in a row is identical.
+    assert mesh_hash(cube_mesh()) == base
+}
+
+test "empty mesh hash is not the offset-basis zero" {
+    let h = mesh_hash(IndexedMesh.empty())
+    assert h != 0
+    assert mesh_hash(IndexedMesh.empty()) == h
+}

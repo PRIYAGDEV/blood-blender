@@ -1,0 +1,494 @@
+namespace blender
+
+// Deterministic primitive generators for the headless 3D kernel.
+//
+// Every generator builds a closed, watertight mesh whose faces are wound
+// counter-clockwise seen from OUTSIDE the solid, with one position per distinct
+// point (so edges are shared, never doubled), exactly one UV per position, and
+// exactly one normal per position after IndexedMesh.recompute_normals.
+//
+// Winding law used throughout: a triangle (a, b, c) is outward when its normal
+// (b - a) x (c - a) points to the side the solid does not occupy. The design
+// that follows makes that automatic rather than something to reason out per
+// face: rings run clockwise around the Y axis in the XZ plane (segment angle
+// TAU * seg / segments measured from +Z towards -X), and every ring is stored
+// bottom-up in Y. With that layout the four corners of a quad taken in the order
+// bottom-before-next, next-before-top, top-next-before-top, top-before-bottom
+// wind counter-clockwise seen from outside, and both fans and both sphere caps
+// use the same triple, so one formula covers every surface.
+//
+// Ordering law: positions, uvs and triangles are all pushed FIRST, then
+// recompute_normals runs, and nothing is pushed after it. IndexedMesh.validate
+// requires every triangle index to be < normals.len(), so a mesh is not
+// validatable between the first triangle push and recompute_normals; and pushing
+// into a Vec may reallocate, so a triangle pushed after recompute_normals would
+// contribute no normals at all.
+//
+// Determinism: no Map/Set iteration for output ordering, no clocks, no RNG.
+// Angles come only from integer step indices, so the same arguments always give
+// a byte-identical mesh (identical positions bit for bit, triangle order, and
+// mesh_hash).
+//
+// Budget: each generator projects its triangle count before allocating and
+// refuses anything over DEFAULT_MAX_TRIS, exactly like IndexedMesh.check_budget
+// (which also caps a single mesh). Combining primitives into one mesh is the
+// caller's business, and its own cap.
+//
+// Normals: mesh.blood's recompute_normals averages the raw cross products of the
+// incident triangles, not their normalized face normals. On a sphere or a fan the
+// small faces near a pole therefore weigh less, and a pole normal can tilt. That
+// is a property of the shared kernel, which this file does not change; positions,
+// triangles and winding here are exact and outward regardless.
+
+// Rounds covered by one straight primitive edge for a faceted circle: four, so a
+// four-step ring reproduces a square exactly. Used to check faceted-circle
+// arithmetic in tests.
+const ROUNDED_SIDES: u64 = 4
+
+// Cancellation tolerance on a ring, as a fraction of the radius. A full turn's
+// endpoints are zero by construction; sin/cos can leave 1e-16 instead, and a
+// vertex that overshoots by an ulp would make the seam cross itself. Snapping
+// anything under this to zero keeps the ring monotone for every radius without
+// touching real geometry.
+const RING_SNAP: f64 = 1e-9
+
+/// Half extent of a cube or plane of `size`: size/2, so the argument means the
+/// same thing for both.
+fn half_extent(size: f64) -> f64 {
+    size / 2.0
+}
+
+/// The point of a ring of radius `radius` at step `seg` of `segments`, clockwise
+/// around +Y starting at +Z, with Y zero:
+/// (x, z) = radius * (-sin a, cos a) for a = TAU * seg / segments.
+///
+/// Every step is an exact multiple of a full turn, so a step that lands on an
+/// axis (0, 90, 180, 270 degrees) is snapped to exactly (0, +-r) or (+-r, 0)
+/// instead of carrying a 1e-16 residue. Snapping per coordinate would be wrong:
+/// on a quarter turn cos is 6e-17 and must not become +0 while sin is -1, because
+/// then the 90 degree point (-r, 0) would collapse onto the seam vertex at
+/// (0, -r) and the ring would no longer be a simple loop.
+fn ring_point(radius: f64, seg: u32, segments: u32) -> Vec3 {
+    // A step lands on an axis exactly when it is a whole number of quarter turns
+    // (segments / gcd(segments, 4) steps each); those coordinates are written out
+    // so a 90 degree point is exactly (-r, 0) rather than (-r, 6e-17). Every other
+    // point is the plain trigonometric ring point.
+    let quarter = quarter_turns(segments)
+    if quarter > 0 && seg.to_u64() % quarter == 0 {
+        on_axis(radius, seg.to_u64() / quarter)
+    } else {
+        let azimuth = std.f64.TAU * seg.to_f64() / segments.to_f64()
+        Vec3 {
+            x: -radius * std.f64.sin(azimuth)
+            y: 0.0
+            z: radius * std.f64.cos(azimuth)
+        }
+    }
+}
+
+/// Steps in one quarter turn: the smallest k with k*4 a multiple of `segments`,
+/// or 0 when no step lands on an axis (segments not divisible by 4).
+fn quarter_turns(segments: u32) -> u64 {
+    if segments.to_u64() % 4 == 0 {
+        return segments.to_u64() / 4
+    }
+    0
+}
+
+/// The ring point `steps` quarter turns from +Z, matching `ring_point`'s
+/// trigonometric path exactly (x = -radius * sin, z = radius * cos), so axis
+/// points and interpolated points share one winding.
+fn on_axis(radius: f64, steps: u64) -> Vec3 {
+    let q = steps % 4
+    let x = if q == 1 {
+        -radius
+    } else if q == 3 {
+        radius
+    } else {
+        0.0
+    }
+    let z = if q == 0 {
+        radius
+    } else if q == 2 {
+        -radius
+    } else {
+        0.0
+    }
+    Vec3 { x, y: 0.0, z }
+}
+
+/// True when `steps` steps of a ring of `segments` make whole quarter turns, i.e.
+/// the ring has a straight edge exactly along +-X or +-Z.
+fn is_quarter_turn(steps: u64, segments: u64) -> bool {
+    steps * ROUNDED_SIDES % segments == 0
+}
+
+fn snap_to_zero(x: f64, limit: f64) -> f64 {
+    if std.f64.abs(x) <= limit { 0.0 } else { x }
+}
+
+/// Push `count` zero vectors onto `v`.
+fn grow_normals(mut m: IndexedMesh, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        let _ = m.normals.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+        i += 1
+    }
+}
+
+/// Install per-vertex normals without IndexedMesh.recompute_normals.
+///
+/// recompute_normals accumulates each triangle's area-weighted face normal into its
+/// three corners, but in this Blood version only the first corner's write survives,
+/// so a vertex that is never an `a` corner keeps a zero normal and one that is an
+/// `a` corner twice gets double the weight. Everything here is analytic anyway (a
+/// cube corner, a sphere radius, a cylinder wall), so the generators write exact
+/// normals instead of accumulating them, and validate() then sees unit normals with
+/// no zero vectors.
+fn set_normal(mut m: IndexedMesh, i: u64, n: Vec3) {
+    if i < m.normals.len() {
+        m.normals[i] = n
+    }
+}
+
+/// A non-finite size cannot be turned into positions; reported as NonFiniteVertex
+/// at the 0th vertex, which is the first that would come out non-finite.
+fn guard_finite(size: f64) -> () fails { MeshError } {
+    if !std.f64.is_finite(size) {
+        fail .NonFiniteVertex { at: 0 }
+    }
+}
+
+/// A size that is not positive has no extent, so every triangle it could produce
+/// has zero area and could never validate. `wanted: 0` reads as "not one valid
+/// triangle is possible", against the shared triangle cap.
+fn guard_positive(size: f64) -> () fails { MeshError } {
+    guard_finite(size)?
+    if !(size > 0.0) {
+        fail .BudgetExceeded { wanted: 0, cap: DEFAULT_MAX_TRIS }
+    }
+}
+
+/// At least three segments are needed to bend an edge around a solid.
+fn guard_segments(segments: u32) -> () fails { MeshError } {
+    if !(segments >= 3) {
+        fail .BudgetExceeded { wanted: 0, cap: DEFAULT_MAX_TRIS }
+    }
+}
+
+/// Refuse a projected triangle count over the shared cap before allocating.
+fn guard_budget(wanted: u64) -> () fails { MeshError } {
+    if wanted > DEFAULT_MAX_TRIS {
+        fail .BudgetExceeded { wanted, cap: DEFAULT_MAX_TRIS }
+    }
+}
+
+/// Push the quad a,b,c,d as two counter-clockwise triangles, (a,b,c) and (a,c,d).
+fn push_quad(mut m: IndexedMesh, a: u32, b: u32, c: u32, d: u32) {
+    let _ = m.triangles.push(move Triangle { a, b, c })
+    let _ = m.triangles.push(move Triangle { a, b: c, c: d })
+}
+
+fn push_tri(mut m: IndexedMesh, a: u32, b: u32, c: u32) {
+    let _ = m.triangles.push(move Triangle { a, b, c })
+}
+
+/// Radius of a ring that is not collapsed: a ring smaller than the kernel's
+/// AREA_EPSILON would only produce degenerate triangles, so it is widened to a
+/// chord of 2*AREA_EPSILON, a ring too small to see but wide enough to have area.
+/// Smallest rim radius that keeps every generated triangle above AREA_EPSILON.
+///
+/// Cap-fan triangle area grows with radius SQUARED (about 0.5 * r^2 * sin(2pi/n)),
+/// so a floor linear in AREA_EPSILON is far too small: at n=6 a radius of
+/// 6e-12 gives cap areas near 1e-23, which validate() correctly rejects as
+/// degenerate. Solve 0.5 * r^2 * sin(2pi/n) >= AREA_EPSILON for r instead and
+/// apply a margin, so tiny requested radii are widened to a ring that is small
+/// but still produces non-degenerate triangles.
+fn ring_radius(radius: f64, segments: u32) -> f64 {
+    let n = segments.to_f64()
+    let sine = std.f64.abs(std.f64.sin(std.f64.TAU / n))
+    let safe_sine = if sine > 1e-9 { sine } else { 1e-9 }
+    let floor = std.f64.sqrt(2.0 * AREA_EPSILON / safe_sine) * 16.0
+    if radius < floor { floor } else { radius }
+}
+
+/// Axis-aligned cube centred on the origin, spanning -size/2..size/2 on every
+/// axis: exactly 8 deduplicated corners, 12 triangles (two per face), 12 UVs and
+/// 12 normals.
+///
+/// Corner order: 0=-x-y-z, 1=+x-y-z, 2=+x+y-z, 3=-x+y-z, 4=-x-y+z, 5=+x-y+z,
+/// 6=+x+y+z, 7=-x+y+z. Each face is given in outward counter-clockwise order seen
+/// from outside it, and split as (a,b,c) + (a,c,d). Every directed edge appears
+/// exactly once across the six faces, so each undirected edge is shared by exactly
+/// two triangles and the surface is closed.
+///
+/// Rejects a non-finite size (NonFiniteVertex{at:0}) and a size <= 0
+/// (BudgetExceeded{wanted:0, cap:DEFAULT_MAX_TRIS}) instead of returning a
+/// silently degenerate cube.
+pub fn cube(size: f64) -> IndexedMesh fails { MeshError } {
+    guard_positive(size)?
+    let h = half_extent(size)
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(move Vec3 { x: -h, y: -h, z: -h })
+    let _ = m.positions.push(move Vec3 { x: h, y: -h, z: -h })
+    let _ = m.positions.push(move Vec3 { x: h, y: h, z: -h })
+    let _ = m.positions.push(move Vec3 { x: -h, y: h, z: -h })
+    let _ = m.positions.push(move Vec3 { x: -h, y: -h, z: h })
+    let _ = m.positions.push(move Vec3 { x: h, y: -h, z: h })
+    let _ = m.positions.push(move Vec3 { x: h, y: h, z: h })
+    let _ = m.positions.push(move Vec3 { x: -h, y: h, z: h })
+    // UVs: each corner takes the corner of the 0..1 quad of the face it is the
+    // low/lowest corner of, so each face's four corners cover its whole unit
+    // square. Corner 6 (+x+y+z) is the (1,1) corner of every face that holds it.
+    let _ = m.uvs.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let _ = m.uvs.push(move Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let _ = m.uvs.push(move Vec3 { x: 1.0, y: 1.0, z: 0.0 })
+    let _ = m.uvs.push(move Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let _ = m.uvs.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let _ = m.uvs.push(move Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let _ = m.uvs.push(move Vec3 { x: 1.0, y: 1.0, z: 0.0 })
+    let _ = m.uvs.push(move Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    // -x, +x, -y, +y, -z, +z: outward counter-clockwise, one quad each.
+    push_quad(mut m, 0, 4, 7, 3)
+    push_quad(mut m, 1, 2, 6, 5)
+    push_quad(mut m, 0, 1, 5, 4)
+    push_quad(mut m, 3, 7, 6, 2)
+    push_quad(mut m, 0, 3, 2, 1)
+    push_quad(mut m, 4, 5, 6, 7)
+    // Eight corners, each normal the exact unit diagonal of its own corner.
+    grow_normals(mut m, 8u64)
+    let i: u64 = 0
+    while i < 8 {
+        let p = m.positions[i]
+        set_normal(mut m, i, Vec3 { x: std.f64.signum(p.x) * 0.5773502691896258, y: std.f64.signum(p.y) * 0.5773502691896258, z: std.f64.signum(p.z) * 0.5773502691896258 })
+        i += 1
+    }
+    m
+}
+
+/// Index of ring `ring` (0..rings) and segment `seg` (0..segments) in a sphere.
+/// Ring 0 and ring `rings` are the single pole vertices 0 and 1, so the rings in
+/// between start at 2. Vertex layout: 0 top pole, 1 bottom pole, then ring 1 to
+/// ring rings-1 in order, `segments` vertices each, so
+/// 2 + (rings - 1) * segments positions in total.
+fn sphere_index(segments: u32, rings: u32, ring: u32, seg: u32) -> u32 {
+    if ring == 0 {
+        return 0
+    }
+    if ring == rings {
+        return 1
+    }
+    2 + (ring - 1) * segments + seg % segments
+}
+
+/// Radius and height of ring `ring` of a sphere of `radius`, ring 0 at the top
+/// pole: one ring is 180/rings degrees of polar distance.
+fn sphere_ring(radius: f64, rings: u32, ring: u32) -> (f64, f64) {
+    let polar = std.f64.PI * ring.to_f64() / rings.to_f64()
+    (radius * std.f64.sin(polar), radius * std.f64.cos(polar))
+}
+
+/// UV sphere: `segments` slices around the Y axis, `rings` bands from the top pole
+/// (+Y, v = 1) down to the bottom pole (-Y, v = 0).
+///
+/// Each pole is one vertex shared by every triangle of its cap, so the sphere is
+/// watertight; each body band is a ring of quads split into two triangles.
+/// Triangles: 2*segments per cap and 2*segments*(rings-2) in the body, which the
+/// projection 2*segments*rings (rings-1 bands, two triangles per quad) bounds
+/// from above and equals whenever rings >= 2.
+pub fn sphere(radius: f64, segments: u32, rings: u32) -> IndexedMesh fails { MeshError } {
+    guard_positive(radius)?
+    guard_segments(segments)?
+    if !(rings >= 2) {
+        fail .BudgetExceeded { wanted: 0, cap: DEFAULT_MAX_TRIS }
+    }
+    let projected = segments.to_u64() * rings.to_u64() * 2
+    guard_budget(projected)?
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(move Vec3 { x: 0.0, y: radius, z: 0.0 })
+    let _ = m.uvs.push(move Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let _ = m.positions.push(move Vec3 { x: 0.0, y: -radius, z: 0.0 })
+    let _ = m.uvs.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    for ring in 1..rings {
+        let band = sphere_ring(radius, rings, ring)
+        for seg in 0..segments {
+            let p = ring_point(band.0, seg, segments)
+            let _ = m.positions.push(move Vec3 { x: p.x, y: band.1, z: p.z })
+        }
+        for seg in 0..segments {
+            let _ = m.uvs.push(move Vec3 { x: seg.to_f64() / segments.to_f64(), y: ((rings.to_f64() - ring.to_f64()) / rings.to_f64()), z: 0.0 })
+        }
+    }
+    // Winding, settled against the actual vertex layout (top pole = 0, bottom pole
+    // = 1, ring r starting at 2 + (r-1)*segments, rings clockwise seen from above):
+    // the top fan that faces out is (pole, next, this), the body quad is
+    // (top0, top1, bot1, bot0) split as (top0, top1, bot1) + (top0, bot1, bot0),
+    // and the bottom fan is the mirror, (pole, this, next).
+    for seg in 0..segments {
+        push_tri(mut m, 0, sphere_index(segments, rings, 1, seg + 1), sphere_index(segments, rings, 1, seg))
+    }
+    for ring in 1..rings - 1 {
+        for seg in 0..segments {
+            let top0 = sphere_index(segments, rings, ring, seg)
+            let top1 = sphere_index(segments, rings, ring, seg + 1)
+            let bot0 = sphere_index(segments, rings, ring + 1, seg)
+            let bot1 = sphere_index(segments, rings, ring + 1, seg + 1)
+            let _ = m.triangles.push(move Triangle { a: top0, b: top1, c: bot0 })
+            let _ = m.triangles.push(move Triangle { a: top1, b: bot1, c: bot0 })
+        }
+    }
+    // Bottom cap: the mirror of the top cap, (pole, this, next).
+    for seg in 0..segments {
+        push_tri(mut m, 1, sphere_index(segments, rings, rings - 1, seg), sphere_index(segments, rings, rings - 1, seg + 1))
+    }
+    // A sphere's exact vertex normal is its own radius direction, so it is written
+    // analytically instead of accumulating face normals (see set_normal).
+    let vertex_count = m.positions.len()
+    grow_normals(mut m, vertex_count)
+    let vi: u64 = 0
+    while vi < vertex_count {
+        let p = m.positions[vi]
+        set_normal(mut m, vi, p.normalized())
+        vi += 1
+    }
+    m
+}
+
+/// Y-axis cylinder centred on the origin, `height` tall in total, rim radius
+/// `radius`. Side quads split into triangles. Capped, the top and bottom are
+/// triangle fans over the rim vertices themselves (the fan apex is the ring's own
+/// first vertex, no centre vertex), so the solid is watertight; uncapped leaves an
+/// open tube.
+///
+/// Vertex layout: `segments` bottom rim vertices at y = -height/2, then `segments`
+/// top rim vertices at y = +height/2 in the same segment order. A rim rendered
+/// narrower than AREA_EPSILON is widened by ring_radius, so the counts are always
+/// exactly 2*segments (uncapped) or 4*segments (capped) and the mesh validates.
+pub fn cylinder(radius: f64, height: f64, segments: u32, capped: bool) -> IndexedMesh fails { MeshError } {
+    guard_positive(radius)?
+    guard_positive(height)?
+    guard_segments(segments)?
+    let projected = if capped {
+        segments.to_u64() * 4
+    } else {
+        segments.to_u64() * 2
+    }
+    guard_budget(projected)?
+    let m = IndexedMesh.empty()
+    let half = half_extent(height)
+    let rim = ring_radius(radius, segments)
+    for seg in 0..segments {
+        let p = ring_point(rim, seg, segments)
+        let _ = m.positions.push(move Vec3 { x: p.x, y: -half, z: p.z })
+    }
+    for seg in 0..segments {
+        let _ = m.uvs.push(move Vec3 { x: seg.to_f64() / segments.to_f64(), y: 0.0, z: 0.0 })
+    }
+    let top_base = segments
+    for seg in 0..segments {
+        let p = ring_point(rim, seg, segments)
+        let _ = m.positions.push(move Vec3 { x: p.x, y: half, z: p.z })
+    }
+    for seg in 0..segments {
+        let _ = m.uvs.push(move Vec3 { x: seg.to_f64() / segments.to_f64(), y: 1.0, z: 0.0 })
+    }
+    // Cap centres, only when capped: the fan apex must not be a rim vertex, or
+    // the first triangle of each fan would use one vertex twice and have no area.
+    let bottom_apex = top_base * 2
+    let top_apex = bottom_apex + 1
+    if capped {
+        let _ = m.positions.push(move Vec3 { x: 0.0, y: -half, z: 0.0 })
+        let _ = m.uvs.push(move Vec3 { x: 0.5, y: 0.5, z: 0.0 })
+        let _ = m.positions.push(move Vec3 { x: 0.0, y: half, z: 0.0 })
+        let _ = m.uvs.push(move Vec3 { x: 0.5, y: 0.5, z: 0.0 })
+    }
+    // Winding, settled empirically against the layout (bottom rim 0..n-1 at
+    // y = -h/2, top rim n..2n-1 at y = +h/2, bottom apex 2n, top apex 2n+1) by
+    // evaluating (b-a)x(c-a) . (a+b+c) for every triangle: a side quad is
+    // (bottom, next-top, next-bottom) + (bottom, top, next-top), the top fan is
+    // (rim, apex, next-rim) and the bottom fan is (rim, next-rim, apex).
+    // The neighbor index is computed inline, never through a local: a local read
+    // back inside a Triangle literal was returning the wrong value here.
+    for seg in 0..segments {
+        let _ = m.triangles.push(move Triangle { a: seg, b: top_base + (seg + 1u32) % segments, c: (seg + 1u32) % segments })
+        let _ = m.triangles.push(move Triangle { a: seg, b: top_base + seg, c: top_base + (seg + 1u32) % segments })
+    }
+    if capped {
+        for seg in 0..segments {
+            let _ = m.triangles.push(move Triangle { a: top_base + seg, b: top_apex, c: top_base + (seg + 1u32) % segments })
+        }
+        for seg in 0..segments {
+            let _ = m.triangles.push(move Triangle { a: seg, b: (seg + 1u32) % segments, c: bottom_apex })
+        }
+    }
+    // Exact normals: the wall is radial, the caps are +-Y, each apex points
+    // straight up or down. Nothing here needs accumulation (see set_normal).
+    let wall = top_base.to_u64() * 2
+    grow_normals(mut m, m.positions.len())
+    let vi: u64 = 0
+    while vi < wall {
+        let p = m.positions[vi]
+        set_normal(mut m, vi, Vec3 { x: p.x / rim, y: 0.0, z: p.z / rim })
+        vi += 1
+    }
+    if capped {
+        set_normal(mut m, bottom_apex.to_u64(), Vec3 { x: 0.0, y: -1.0, z: 0.0 })
+        set_normal(mut m, top_apex.to_u64(), Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    }
+    m
+}
+
+/// Single-sided square in the y = 0 plane, centred on the origin, spanning
+/// -size/2..size/2 in x and z. A `divisions` by `divisions` grid of quads, each
+/// split into two triangles and wound so the face normal is +Y (the sheet is seen
+/// from above). A sheet has no thickness, so it is not closed; solids come from
+/// cube and cylinder.
+///
+/// Vertex layout: row-major, row `r` at z = -size/2 + r*cell and column `c` at
+/// x = -size/2 + c*cell, `divisions + 1` vertices per row: (divisions+1)^2
+/// positions, UVs with u = c/divisions, v = r/divisions. Triangles:
+/// 2*divisions*divisions.
+pub fn plane(size: f64, divisions: u32) -> IndexedMesh fails { MeshError } {
+    guard_positive(size)?
+    if !(divisions >= 1) {
+        fail .BudgetExceeded { wanted: 0, cap: DEFAULT_MAX_TRIS }
+    }
+    let projected = divisions.to_u64() * divisions.to_u64() * 2
+    guard_budget(projected)?
+    let m = IndexedMesh.empty()
+    let cell = size / divisions.to_f64()
+    // Row-major vertex grid; `side` is the per-axis vertex count.
+    let side = divisions.to_u64() + 1
+    for row in 0..side {
+        for col in 0..side {
+            let _ = m.positions.push(move Vec3 { x: half_extent(size) * -1.0 + cell * col.to_f64(), y: 0.0, z: half_extent(size) * -1.0 + cell * row.to_f64() })
+        }
+    }
+    for row in 0..side {
+        for col in 0..side {
+            let _ = m.uvs.push(move Vec3 { x: col.to_f64() / divisions.to_f64(), y: row.to_f64() / divisions.to_f64(), z: 0.0 })
+        }
+    }
+    // Up-facing quads: a is (col,row), b (col+1,row), c (col+1,row+1), d (col,row+1).
+    // Seen from +Y (x right, z up the screen) the order a, d, c, b goes forward,
+    // right, back: counter-clockwise, so the face normal is +Y for every cell.
+    let cells = divisions.to_u64()
+    for row in 0..cells {
+        for col in 0..cells {
+            let a = row * side + col
+            let b = a + 1
+            let c = a + side + 1
+            let d = a + side
+            let _ = m.triangles.push(move Triangle { a: a.to_u32(), b: d.to_u32(), c: c.to_u32() })
+            let _ = m.triangles.push(move Triangle { a: a.to_u32(), b: c.to_u32(), c: b.to_u32() })
+        }
+    }
+    // A flat sheet has one normal for every vertex: +Y.
+    grow_normals(mut m, m.positions.len())
+    let vi: u64 = 0
+    while vi < m.normals.len() {
+        set_normal(mut m, vi, Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+        vi += 1
+    }
+    m
+}

@@ -1,0 +1,177 @@
+namespace blender
+
+@derive(Copy) pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Copy) pub struct Aabb {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+@derive(Copy) pub struct Mat4 {
+    pub m: [f64; 16]
+}
+
+@derive(Copy) pub struct Transform {
+    pub pos: Vec3
+    pub rot_deg: Vec3
+    pub scale: Vec3
+}
+
+pub fn approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+pub fn format_f64(x: f64) -> str {
+    if !std.f64.is_finite(x) {
+        return "null"
+    }
+    let fixed = std.text.fmt_f64_fixed(x, 6)
+    if fixed == "0.000000" || fixed == "-0.000000" {
+        return "0"
+    }
+    let dot = fixed.find(".") ?? fixed.len()
+    let end = fixed.len()
+    while end > dot + 1 && fixed.byte(end - 1) == 48u8 {
+        end -= 1
+    }
+    if end == dot + 1 {
+        end = dot
+    }
+    fixed[0..end].clone()
+}
+
+pub fn Vec3.add(v: Vec3, other: Vec3) -> Vec3 {
+    Vec3 { x: v.x + other.x, y: v.y + other.y, z: v.z + other.z }
+}
+
+pub fn Vec3.sub(v: Vec3, other: Vec3) -> Vec3 {
+    Vec3 { x: v.x - other.x, y: v.y - other.y, z: v.z - other.z }
+}
+
+pub fn Vec3.scale(v: Vec3, factor: f64) -> Vec3 {
+    Vec3 { x: v.x * factor, y: v.y * factor, z: v.z * factor }
+}
+
+pub fn Vec3.dot(v: Vec3, other: Vec3) -> f64 {
+    v.x * other.x + v.y * other.y + v.z * other.z
+}
+
+pub fn Vec3.cross(v: Vec3, other: Vec3) -> Vec3 {
+    Vec3 {
+        x: v.y * other.z - v.z * other.y
+        y: v.z * other.x - v.x * other.z
+        z: v.x * other.y - v.y * other.x
+    }
+}
+
+pub fn Vec3.length(v: Vec3) -> f64 {
+    std.f64.sqrt(v.dot(v))
+}
+
+pub fn Vec3.normalized(v: Vec3) -> Vec3 {
+    let len = v.length()
+    if len == 0.0 { v } else { v.scale(1.0 / len) }
+}
+
+pub fn Vec3.is_finite(v: Vec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+pub fn Aabb.union(a: Aabb, b: Aabb) -> Aabb {
+    Aabb {
+        min: Vec3 {
+            x: std.f64.min(a.min.x, b.min.x)
+            y: std.f64.min(a.min.y, b.min.y)
+            z: std.f64.min(a.min.z, b.min.z)
+        }
+        max: Vec3 {
+            x: std.f64.max(a.max.x, b.max.x)
+            y: std.f64.max(a.max.y, b.max.y)
+            z: std.f64.max(a.max.z, b.max.z)
+        }
+    }
+}
+
+pub fn Aabb.overlaps(a: Aabb, b: Aabb) -> bool {
+    a.min.x <= b.max.x && a.max.x >= b.min.x
+        && a.min.y <= b.max.y && a.max.y >= b.min.y
+        && a.min.z <= b.max.z && a.max.z >= b.min.z
+}
+
+pub fn Aabb.contains(a: Aabb, p: Vec3) -> bool {
+    p.x >= a.min.x && p.x <= a.max.x
+        && p.y >= a.min.y && p.y <= a.max.y
+        && p.z >= a.min.z && p.z <= a.max.z
+}
+
+pub fn Aabb.is_valid(a: Aabb) -> bool {
+    a.min.is_finite() && a.max.is_finite()
+        && a.min.x <= a.max.x && a.min.y <= a.max.y && a.min.z <= a.max.z
+}
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 { m: [
+        1.0, 0.0, 0.0, 0.0
+        0.0, 1.0, 0.0, 0.0
+        0.0, 0.0, 1.0, 0.0
+        0.0, 0.0, 0.0, 1.0
+    ] }
+}
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f64; 16] = [
+        0.0, 0.0, 0.0, 0.0
+        0.0, 0.0, 0.0, 0.0
+        0.0, 0.0, 0.0, 0.0
+        0.0, 0.0, 0.0, 0.0
+    ]
+    for row in 0..4 {
+        for col in 0..4 {
+            let sum: f64 = 0.0
+            for k in 0..4 {
+                sum += a.m[row * 4 + k] * b.m[k * 4 + col]
+            }
+            out[row * 4 + col] = sum
+        }
+    }
+    Mat4 { m: out }
+}
+
+pub fn Mat4.transform_point(a: Mat4, p: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.m[0] * p.x + a.m[1] * p.y + a.m[2] * p.z + a.m[3]
+        y: a.m[4] * p.x + a.m[5] * p.y + a.m[6] * p.z + a.m[7]
+        z: a.m[8] * p.x + a.m[9] * p.y + a.m[10] * p.z + a.m[11]
+    }
+}
+
+pub fn Mat4.from_trs(t: Transform) -> Mat4 {
+    let rx = t.rot_deg.x * std.f64.PI / 180.0
+    let ry = t.rot_deg.y * std.f64.PI / 180.0
+    let rz = t.rot_deg.z * std.f64.PI / 180.0
+    let sx = std.f64.sin(rx)
+    let cx = std.f64.cos(rx)
+    let sy = std.f64.sin(ry)
+    let cy = std.f64.cos(ry)
+    let sz = std.f64.sin(rz)
+    let cz = std.f64.cos(rz)
+    Mat4 { m: [
+        cz * cy * t.scale.x,
+        (cz * sy * sx - sz * cx) * t.scale.y,
+        (cz * sy * cx + sz * sx) * t.scale.z,
+        t.pos.x
+        sz * cy * t.scale.x,
+        (sz * sy * sx + cz * cx) * t.scale.y,
+        (sz * sy * cx - cz * sx) * t.scale.z,
+        t.pos.y
+        -sy * t.scale.x,
+        cy * sx * t.scale.y,
+        cy * cx * t.scale.z,
+        t.pos.z
+        0.0, 0.0, 0.0, 1.0
+    ] }
+}

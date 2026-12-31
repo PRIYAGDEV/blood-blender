@@ -1,0 +1,169 @@
+namespace blender
+
+/// One named object in a scene. Parent names refer to other nodes; transforms
+/// compose from the root down, with the node's own transform applied last.
+pub struct Node {
+    pub name: str
+    pub parent: Option<str>
+    pub transform: Transform
+    pub mesh: IndexedMesh
+}
+
+/// Nodes deliberately use a Vec: insertion order defines lookup, traversal and
+/// overlap output, so repeated runs produce byte-identical results.
+pub struct Scene {
+    pub nodes: Vec<Node>
+    pub max_tris: u64
+    pub units: str
+}
+
+const MAX_PARENT_DEPTH: u64 = 64
+
+pub fn Scene.new(max_tris: u64) -> Scene {
+    Scene {
+        nodes: Vec.new<Node>()
+        max_tris
+        units: "m"
+    }
+}
+
+pub fn Scene.total_tris(s: Scene) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.nodes.len() {
+        total += s.nodes[i].mesh.triangle_count()
+    }
+    total
+}
+
+pub fn Scene.check_budget(s: Scene) -> () fails { MeshError } {
+    let wanted = s.total_tris()
+    if wanted > s.max_tris {
+        fail .BudgetExceeded { wanted, cap: s.max_tris }
+    }
+}
+
+/// Linear lookup keeps name handling independent of hash iteration order.
+pub fn Scene.find(s: Scene, name: str) -> Option<u64> {
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// MeshError has no graph-specific variants. Invalid graph input uses the same
+/// zero-wanted invalid-input convention as the primitive generators; genuine
+/// budget overflows report the actual wanted and cap values.
+fn invalid_scene_input(cap: u64) -> MeshError {
+    .BudgetExceeded { wanted: 0, cap }
+}
+
+pub fn Scene.add(mut s: Scene, move node: Node) -> () fails { MeshError } {
+    if s.find(node.name).is_some() {
+        fail invalid_scene_input(s.max_tris)
+    }
+    let wanted = s.total_tris() + node.mesh.triangle_count()
+    if wanted > s.max_tris {
+        fail .BudgetExceeded { wanted, cap: s.max_tris }
+    }
+    let _ = s.nodes.push(move node)
+}
+
+/// Compose root-to-leaf, so each parent transform is applied before its child's.
+/// A missing node, missing parent, or chain longer than 64 edges is rejected.
+/// The depth bound also terminates cycles without recursive traversal.
+pub fn Scene.world_transform(s: Scene, name: str) -> Mat4 fails { MeshError } {
+    let start = s.find(name) ?? {
+        fail invalid_scene_input(s.max_tris)
+    }
+    let local = Vec.new<Mat4>()
+    let current = start
+    let depth: u64 = 0
+    loop {
+        if depth > MAX_PARENT_DEPTH {
+            fail invalid_scene_input(s.max_tris)
+        }
+        let node = s.nodes[current]
+        let _ = local.push(move Mat4.from_trs(node.transform))
+        if node.parent is .Some(parent_name) {
+            let parent = s.find(parent_name) ?? {
+                fail invalid_scene_input(s.max_tris)
+            }
+            current = parent
+            depth += 1
+            continue
+        }
+        break
+    }
+    let world = Mat4.identity()
+    let i = local.len()
+    while i > 0 {
+        i -= 1
+        world = world.mul(local[i])
+    }
+    world
+}
+
+fn transformed_aabb(local: Aabb, world: Mat4) -> Aabb {
+    let first = world.transform_point(local.min)
+    let lo = first
+    let hi = first
+    for corner in 1..8 {
+        let p = Vec3 {
+            x: if corner & 1 == 0 { local.min.x } else { local.max.x }
+            y: if corner & 2 == 0 { local.min.y } else { local.max.y }
+            z: if corner & 4 == 0 { local.min.z } else { local.max.z }
+        }
+        let transformed = world.transform_point(p)
+        lo = Vec3 {
+            x: std.f64.min(lo.x, transformed.x)
+            y: std.f64.min(lo.y, transformed.y)
+            z: std.f64.min(lo.z, transformed.z)
+        }
+        hi = Vec3 {
+            x: std.f64.max(hi.x, transformed.x)
+            y: std.f64.max(hi.y, transformed.y)
+            z: std.f64.max(hi.z, transformed.z)
+        }
+    }
+    Aabb { min: lo, max: hi }
+}
+
+pub fn Scene.world_aabb(s: Scene, name: str) -> Aabb fails { MeshError } {
+    let index = s.find(name) ?? {
+        fail invalid_scene_input(s.max_tris)
+    }
+    let local = s.nodes[index].mesh.aabb()
+    transformed_aabb(local, s.world_transform(name)?)
+}
+
+/// Each unordered pair is considered once, with the earlier insertion index
+/// first. Nested Vec loops therefore already have the required stable order.
+/// Invalid graphs are skipped rather than making this warning-only query fail.
+pub fn Scene.overlaps(s: Scene) -> Vec<(str, str)> {
+    let pairs = Vec.new<(str, str)>()
+    let boxes = Vec.new<Aabb>()
+    let valid = Vec.new<bool>()
+    for i in 0..s.nodes.len() {
+        let box = try { s.world_aabb(s.nodes[i].name)? }
+        if box is .Ok(value) {
+            let _ = boxes.push(move value)
+            let _ = valid.push(move true)
+        } else {
+            let _ = boxes.push(move Aabb {
+                min: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                max: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            })
+            let _ = valid.push(move false)
+        }
+    }
+    for i in 0..s.nodes.len() {
+        for j in i + 1..s.nodes.len() {
+            if valid[i] && valid[j] && boxes[i].overlaps(boxes[j]) {
+                let _ = pairs.push(move (s.nodes[i].name.clone(), s.nodes[j].name.clone()))
+            }
+        }
+    }
+    pairs
+}
