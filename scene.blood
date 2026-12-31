@@ -35,7 +35,7 @@ pub fn Scene.total_tris(s: Scene) -> u64 {
     total
 }
 
-pub fn Scene.check_budget(s: Scene) -> () fails { MeshError } {
+pub fn Scene.check_budget(s: Scene) -> () fails { SceneError } {
     let wanted = s.total_tris()
     if wanted > s.max_tris {
         fail .BudgetExceeded { wanted, cap: s.max_tris }
@@ -52,16 +52,18 @@ pub fn Scene.find(s: Scene, name: str) -> Option<u64> {
     .None
 }
 
-/// MeshError has no graph-specific variants. Invalid graph input uses the same
-/// zero-wanted invalid-input convention as the primitive generators; genuine
-/// budget overflows report the actual wanted and cap values.
-fn invalid_scene_input(cap: u64) -> MeshError {
-    .BudgetExceeded { wanted: 0, cap }
+/// Graph-level failures. Kept separate from MeshError so a duplicate name or a
+/// parent cycle is never reported as a triangle-budget problem.
+@derive(Show) pub enum SceneError {
+    BudgetExceeded { wanted: u64, cap: u64 },
+    DuplicateName { name: str },
+    NotFound { name: str },
+    DepthExceeded { name: str },
 }
 
-pub fn Scene.add(mut s: Scene, move node: Node) -> () fails { MeshError } {
+pub fn Scene.add(mut s: Scene, move node: Node) -> () fails { SceneError } {
     if s.find(node.name).is_some() {
-        fail invalid_scene_input(s.max_tris)
+        fail .DuplicateName { name: node.name.clone() }
     }
     let wanted = s.total_tris() + node.mesh.triangle_count()
     if wanted > s.max_tris {
@@ -73,22 +75,22 @@ pub fn Scene.add(mut s: Scene, move node: Node) -> () fails { MeshError } {
 /// Compose root-to-leaf, so each parent transform is applied before its child's.
 /// A missing node, missing parent, or chain longer than 64 edges is rejected.
 /// The depth bound also terminates cycles without recursive traversal.
-pub fn Scene.world_transform(s: Scene, name: str) -> Mat4 fails { MeshError } {
+pub fn Scene.world_transform(s: Scene, name: str) -> Mat4 fails { SceneError } {
     let start = s.find(name) ?? {
-        fail invalid_scene_input(s.max_tris)
+        fail .NotFound { name: name.clone() }
     }
     let local = Vec.new<Mat4>()
     let current = start
     let depth: u64 = 0
     loop {
         if depth > MAX_PARENT_DEPTH {
-            fail invalid_scene_input(s.max_tris)
+            fail .DepthExceeded { name: name.clone() }
         }
         let node = s.nodes[current]
         let _ = local.push(move Mat4.from_trs(node.transform))
         if node.parent is .Some(parent_name) {
             let parent = s.find(parent_name) ?? {
-                fail invalid_scene_input(s.max_tris)
+                fail .NotFound { name: parent_name.clone() }
             }
             current = parent
             depth += 1
@@ -130,9 +132,9 @@ fn transformed_aabb(local: Aabb, world: Mat4) -> Aabb {
     Aabb { min: lo, max: hi }
 }
 
-pub fn Scene.world_aabb(s: Scene, name: str) -> Aabb fails { MeshError } {
+pub fn Scene.world_aabb(s: Scene, name: str) -> Aabb fails { SceneError } {
     let index = s.find(name) ?? {
-        fail invalid_scene_input(s.max_tris)
+        fail .NotFound { name: name.clone() }
     }
     let local = s.nodes[index].mesh.aabb()
     transformed_aabb(local, s.world_transform(name)?)

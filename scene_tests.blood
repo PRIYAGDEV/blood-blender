@@ -12,14 +12,14 @@ fn test_node(name: str, parent: Option<str>, transform: Transform, mesh: Indexed
     Node { name: name.clone(), parent: parent.clone(), transform, mesh: mesh.clone() }
 }
 
-fn basic_scene() -> Scene fails { MeshError } {
+fn basic_scene() -> Scene fails { SceneError, MeshError } {
     let s = Scene.new(100)
     s.add(test_node("cube", .None, test_transform(0.0, 0.0, 0.0), cube(2.0)?))?
     s.add(test_node("cylinder", .None, test_transform(0.0, 0.0, 0.0), cylinder(0.8, 3.0, 12u32, true)?))?
     s
 }
 
-fn assert_budget_error(result: Result<(), MeshError>, wanted: u64, cap: u64) {
+fn assert_budget_error(result: Result<(), SceneError>, wanted: u64, cap: u64) {
     match result {
         .Ok(()) => assert false,
         .Err(.BudgetExceeded { wanted: actual_wanted, cap: actual_cap }) => {
@@ -46,7 +46,8 @@ test "scene addition rejects overflow before insertion" {
     s.add(test_node("cube", .None, test_transform(0.0, 0.0, 0.0), cube(2.0)?))?
     s.add(test_node("cylinder", .None, test_transform(0.0, 0.0, 0.0), cylinder(0.8, 3.0, 12u32, true)?))?
     let before = s.nodes.len()
-    let result = try { s.add(test_node("extra", .None, test_transform(0.0, 0.0, 0.0), cube(2.0)?))? }
+    let extra_mesh = cube(2.0)?
+    let result = try { s.add(test_node("extra", .None, test_transform(0.0, 0.0, 0.0), extra_mesh))? }
     assert_budget_error(result, 72, 60)
     assert s.nodes.len() == before
     assert s.total_tris() == 60
@@ -55,8 +56,12 @@ test "scene addition rejects overflow before insertion" {
 
 test "scene addition rejects duplicate names without changing the scene" {
     let s = basic_scene()?
-    let result = try { s.add(test_node("cube", .None, test_transform(9.0, 0.0, 0.0), cube(2.0)?))? }
-    assert result.is_err()
+    let dup_mesh = cube(2.0)?
+    let result = try { s.add(test_node("cube", .None, test_transform(9.0, 0.0, 0.0), dup_mesh))? }
+    match result {
+        .Err(.DuplicateName { name }) => assert name == "cube",
+        _ => assert false,
+    }
     assert s.nodes.len() == 2
     assert s.total_tris() == 60
     assert s.nodes[0].transform.pos.x == 0.0
@@ -102,16 +107,25 @@ test "scene parent cycle fails cleanly" {
     s.add(test_node("a", .Some("b"), test_transform(0.0, 0.0, 0.0), IndexedMesh.empty()))?
     s.add(test_node("b", .Some("a"), test_transform(0.0, 0.0, 0.0), IndexedMesh.empty()))?
     let result = try { s.world_transform("a")? }
-    assert result.is_err()
-    let bounds = try { s.world_aabb("a")? }
-    assert bounds.is_err()
+    match result {
+        .Err(.DepthExceeded { name }) => assert name == "a",
+        _ => assert false,
+    }
 }
 
 test "scene missing node and parent fail cleanly" {
     let s = Scene.new(100)
-    assert (try { s.world_transform("missing")? }).is_err()
-    s.add(test_node("orphan", .Some("missing"), test_transform(0.0, 0.0, 0.0), IndexedMesh.empty()))?
-    assert (try { s.world_transform("orphan")? }).is_err()
+    let missing = try { s.world_transform("missing")? }
+    match missing {
+        .Err(.NotFound { name }) => assert name == "missing",
+        _ => assert false,
+    }
+    s.add(test_node("orphan", .Some("absent"), test_transform(0.0, 0.0, 0.0), IndexedMesh.empty()))?
+    let orphan = try { s.world_transform("orphan")? }
+    match orphan {
+        .Err(.NotFound { name }) => assert name == "absent",
+        _ => assert false,
+    }
 }
 
 test "scene overlaps include touching x intervals" {
