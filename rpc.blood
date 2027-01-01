@@ -112,6 +112,28 @@ fn rpc_options(params: std.json.Value) -> Options {
         let _ = keys.push(move "pos")
         let _ = values.push(move pos)
     }
+    let rot = rpc_param_str(params, "rot") ?? ""
+    if rot != "" {
+        let _ = keys.push(move "rot")
+        let _ = values.push(move rot)
+    }
+    let scale = rpc_param_str(params, "scale") ?? ""
+    if scale != "" {
+        let _ = keys.push(move "scale")
+        let _ = values.push(move scale)
+    }
+    let color = rpc_param_str(params, "color") ?? ""
+    if color != "" {
+        let _ = keys.push(move "color")
+        let _ = values.push(move color)
+    }
+    let mat_id = rpc_param_uint(params, "material_id", 0)
+    if mat_id != 0 {
+        let _ = keys.push(move "material_id")
+        let mat_text = ""
+        std.text.push_u64(mut mat_text, mat_id)
+        let _ = values.push(move mat_text)
+    }
     Options { keys, values }
 }
 
@@ -132,7 +154,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
     }
     if method == "add" {
         let kind = rpc_param_str(params, "kind") ?? rpc_param_str(params, "primitive") ?? "cube"
-        let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "plane"
+        let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane"
         if !known {
             return envelope_err(EnvelopeError { kind: .Usage, message: "unknown primitive '$kind'" }, "null")
         }

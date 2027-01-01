@@ -85,6 +85,17 @@ fn shaded_pixel(normal: Vec3, depth: f64, material_id: u32) -> (u8, u8, u8) {
     let diffuse = std.f64.max(normal.normalized().dot(light), 0.0)
     let brightness = std.f64.min(AMBIENT + (1.0 - AMBIENT) * diffuse, 1.0)
     let tint = 1.0 - DEPTH_TINT * (1.0 - depth)
+    if material_id >= 16777216u32 {
+        let rgb = material_id - 16777216u32
+        let br = ((rgb / 65536u32) % 256u32).to_f64()
+        let bg = ((rgb / 256u32) % 256u32).to_f64()
+        let bb = (rgb % 256u32).to_f64()
+        return (
+            byte_channel(br * brightness * tint),
+            byte_channel(bg * brightness * tint),
+            byte_channel(bb * brightness * tint)
+        )
+    }
     let base_r = 150.0 + material_id.to_f64() % 61.0
     let base_g = 174.0 + material_id.to_f64() % 47.0
     let base_b = 205.0 + material_id.to_f64() % 37.0

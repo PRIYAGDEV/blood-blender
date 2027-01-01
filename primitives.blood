@@ -492,3 +492,63 @@ pub fn plane(size: f64, divisions: u32) -> IndexedMesh fails { MeshError } {
     }
     m
 }
+
+/// Y-axis cone centred on the origin, `height` tall, base rim radius `radius`.
+/// Capped adds a flat bottom fan so the solid is watertight (2*segments tris).
+pub fn cone(radius: f64, height: f64, segments: u32, capped: bool) -> IndexedMesh fails { MeshError } {
+    guard_positive(radius)?
+    guard_positive(height)?
+    guard_segments(segments)?
+    let projected = if capped {
+        segments.to_u64() * 2
+    } else {
+        segments.to_u64()
+    }
+    guard_budget(projected)?
+    let m = IndexedMesh.empty()
+    let half = half_extent(height)
+    let rim = ring_radius(radius, segments)
+    for seg in 0..segments {
+        let p = ring_point(rim, seg, segments)
+        let _ = m.positions.push(move Vec3 { x: p.x, y: -half, z: p.z })
+        let _ = m.uvs.push(move Vec3 { x: seg.to_f64() / segments.to_f64(), y: 0.0, z: 0.0 })
+    }
+    let top_apex = segments
+    let _ = m.positions.push(move Vec3 { x: 0.0, y: half, z: 0.0 })
+    let _ = m.uvs.push(move Vec3 { x: 0.5, y: 1.0, z: 0.0 })
+    let bottom_apex = segments + 1
+    if capped {
+        let _ = m.positions.push(move Vec3 { x: 0.0, y: -half, z: 0.0 })
+        let _ = m.uvs.push(move Vec3 { x: 0.5, y: 0.5, z: 0.0 })
+    }
+    for seg in 0..segments {
+        let _ = m.triangles.push(move Triangle { a: seg, b: top_apex, c: (seg + 1u32) % segments })
+    }
+    if capped {
+        for seg in 0..segments {
+            let _ = m.triangles.push(move Triangle { a: seg, b: (seg + 1u32) % segments, c: bottom_apex })
+        }
+    }
+    grow_normals(mut m, m.positions.len())
+    let slope = rim / height
+    let norm_len = std.f64.sqrt(1.0 + slope * slope)
+    let ny = slope / norm_len
+    let nr = 1.0 / norm_len
+    let vi: u64 = 0
+    while vi < top_apex.to_u64() {
+        let p = m.positions[vi]
+        set_normal(mut m, vi, Vec3 { x: (p.x / rim) * nr, y: ny, z: (p.z / rim) * nr })
+        vi += 1
+    }
+    set_normal(mut m, top_apex.to_u64(), Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    if capped {
+        set_normal(mut m, bottom_apex.to_u64(), Vec3 { x: 0.0, y: -1.0, z: 0.0 })
+    }
+    m
+}
+
+/// Four-sided square pyramid centred on the origin, base width `size`, tall `height`.
+pub fn pyramid(size: f64, height: f64) -> IndexedMesh fails { MeshError } {
+    guard_positive(size)?
+    cone(size * 0.7071067811865476, height, 4u32, true)?
+}

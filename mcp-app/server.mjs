@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,6 +46,9 @@ class BlenderClient {
 
   ensureProcess(dir) {
     const resolved = resolve(dir);
+    if (!existsSync(resolved)) {
+      mkdirSync(resolved, { recursive: true });
+    }
     if (this.proc && !this.proc.killed && this.activeDir === resolved) {
       return;
     }
@@ -340,19 +343,21 @@ server.registerTool(
   "scene_add",
   {
     title: "Add 3D Primitive",
-    description: "Add a cube, sphere, cylinder, or plane to the Blood Blender scene and update the live viewport.",
+    description: "Add a cube, sphere, cylinder, cone, pyramid, or plane (with optional #rrggbb color) to the Blood Blender scene and update the live viewport.",
     inputSchema: {
-      kind: z.enum(["cube", "sphere", "cylinder", "plane"]),
+      kind: z.enum(["cube", "sphere", "cylinder", "cone", "pyramid", "plane"]),
       name: z.string().optional(),
       size: z.number().positive().optional(),
       radius: z.number().positive().optional(),
       height: z.number().positive().optional(),
       segments: z.number().int().min(3).optional(),
+      color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional().describe('Hex color as "#rrggbb"'),
+      material_id: z.number().int().min(0).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
   },
-  async ({ kind, name, size, radius, height, segments, dir }) => {
+  async ({ kind, name, size, radius, height, segments, color, material_id, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
     const params = { kind };
     if (name) params.name = name;
@@ -360,6 +365,8 @@ server.registerTool(
     if (radius !== undefined) params.radius = radius;
     if (height !== undefined) params.height = height;
     if (segments !== undefined) params.segments = segments;
+    if (color !== undefined) params.color = color;
+    if (material_id !== undefined) params.material_id = material_id;
     const res = await client.call(targetDir, "add", params);
     const label = name || kind;
     recordActivity("add", res?.ok ? `Added ${kind} "${label}"` : res?.error?.message || "failed", Boolean(res?.ok));
@@ -372,11 +379,15 @@ server.registerTool(
   "scene_op",
   {
     title: "Apply Mesh Operation",
-    description: "Apply transform, extrude, subdivide, or bevel to a named object and update the live viewport.",
+    description: "Apply transform (pos/rot/scale), extrude, subdivide, bevel, or material/color to a named object and update the live viewport.",
     inputSchema: {
       target: z.string(),
-      op: z.enum(["transform", "extrude", "subdivide", "bevel"]),
+      op: z.enum(["transform", "extrude", "subdivide", "bevel", "material", "color"]),
       pos: z.string().optional().describe('Translation as "x,y,z"'),
+      rot: z.string().optional().describe('Euler rotation in radians as "x,y,z"'),
+      scale: z.string().optional().describe('Scale as "x,y,z"'),
+      color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional().describe('Hex color as "#rrggbb"'),
+      material_id: z.number().int().min(0).optional(),
       levels: z.number().int().min(0).max(16).optional(),
       distance: z.number().optional(),
       amount: z.number().optional(),
@@ -384,10 +395,14 @@ server.registerTool(
     },
     _meta: INLINE_PANE_META,
   },
-  async ({ target, op, pos, levels, distance, amount, dir }) => {
+  async ({ target, op, pos, rot, scale, color, material_id, levels, distance, amount, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
     const params = { target, op };
     if (pos !== undefined) params.pos = pos;
+    if (rot !== undefined) params.rot = rot;
+    if (scale !== undefined) params.scale = scale;
+    if (color !== undefined) params.color = color;
+    if (material_id !== undefined) params.material_id = material_id;
     if (levels !== undefined) params.levels = levels;
     if (distance !== undefined) params.distance = distance;
     if (amount !== undefined) params.amount = amount;

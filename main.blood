@@ -213,28 +213,68 @@ fn ok_with(data: str, json: bool, summary: str) -> u8 needs { std.sys.Stdio } {
     if delivered { 0 } else { ErrorKind.exit_code(.Io) }
 }
 
+fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Parse "#rrggbb" or "rrggbb" into a packed truecolor material_id
+/// (`0x01000000 + r*65536 + g*256 + b`). Returns 0 if absent or malformed.
+fn parse_material_color(o: Options) -> u32 {
+    let raw = o.get("color") ?? ""
+    if raw == "" {
+        return o.uint("material_id", 0).to_u32()
+    }
+    let start: u64 = if raw.len() == 7 && raw.byte(0) == 35u8 { 1 } else { 0 }
+    if raw.len() - start != 6 {
+        return 0u32
+    }
+    let acc: u32 = 0u32
+    for i in 0..6 {
+        let nib = hex_nibble(raw.byte(start + i)) ?? { return 0u32 }
+        acc = acc * 16u32 + nib
+    }
+    16777216u32 + acc
+}
+
 fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError } {
-    if kind == "cube" {
+    let m = if kind == "cube" {
         cube(o.num("size", 2.0))?
     } else if kind == "sphere" {
         sphere(o.num("radius", 1.0), o.uint("segments", 24).to_u32(), o.uint("rings", 12).to_u32())?
     } else if kind == "cylinder" {
         cylinder(o.num("radius", 1.0), o.num("height", 2.0), o.uint("segments", 24).to_u32(), true)?
+    } else if kind == "cone" {
+        cone(o.num("radius", 1.0), o.num("height", 2.0), o.uint("segments", 24).to_u32(), true)?
+    } else if kind == "pyramid" {
+        pyramid(o.num("size", 2.0), o.num("height", 2.0))?
     } else if kind == "plane" {
         plane(o.num("size", 2.0), o.uint("divisions", 1).to_u32())?
     } else {
         fail .BudgetExceeded { wanted: 0, cap: 0 }
     }
+    let mat = parse_material_color(o)
+    if mat != 0u32 {
+        m.material_id = mat
+    }
+    m
 }
 
 fn run_add(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if cli.positional.len() < 2 {
-        return fail_with(.Usage, "add needs a primitive: add cube|sphere|cylinder|plane --name N", cli.json, "null")
+        return fail_with(.Usage, "add needs a primitive: add cube|sphere|cylinder|cone|pyramid|plane --name N", cli.json, "null")
     }
     let kind = cli.positional[1].clone()
-    let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "plane"
+    let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane"
     if !known {
-        return fail_with(.Usage, "unknown primitive '$kind'. expected cube, sphere, cylinder or plane", cli.json, "null")
+        return fail_with(.Usage, "unknown primitive '$kind'. expected cube, sphere, cylinder, cone, pyramid or plane", cli.json, "null")
     }
     let name = cli.opts.get("name") ?? kind.clone()
     let mesh = make_primitive(kind, cli.opts) catch {
@@ -328,6 +368,11 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
     let index = s.find(target) ?? {
         fail .NotFound { name: target.clone() }
     }
+    if op == "material" || op == "color" {
+        let next_mat = parse_material_color(o)
+        s.nodes[index].mesh.material_id = next_mat
+        return s
+    }
     let node = s.nodes[index]
     let local = node.mesh
     let updated = if op == "transform" {
@@ -371,9 +416,9 @@ fn run_op(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let target = cli.positional[1].clone()
     let op = cli.positional[2].clone()
-    let known = op == "transform" || op == "extrude" || op == "subdivide" || op == "bevel"
+    let known = op == "transform" || op == "extrude" || op == "subdivide" || op == "bevel" || op == "material" || op == "color"
     if !known {
-        return fail_with(.Usage, "unknown operation '$op'. expected transform, extrude, subdivide or bevel", cli.json, "null")
+        return fail_with(.Usage, "unknown operation '$op'. expected transform, extrude, subdivide, bevel, material or color", cli.json, "null")
     }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
