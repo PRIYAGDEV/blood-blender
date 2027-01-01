@@ -81,7 +81,7 @@ test "subdivide rejects a request over the triangle budget before allocating" {
     } catch {
         MeshError.BudgetExceeded { wanted, cap } => {
             rejected = true
-            assert wanted > DEFAULT_MAX_TRIS
+            assert wanted == 786_432
             assert cap == DEFAULT_MAX_TRIS
         },
         _ => { assert false },

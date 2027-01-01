@@ -212,13 +212,19 @@ pub fn extrude(m: IndexedMesh, distance: f64) -> IndexedMesh fails { MeshError }
     out
 }
 
-fn projected_triangles(base: u64, levels: u32) -> u64 fails { MeshError } {
+// Projected triangle count after `levels` midpoint subdivisions, saturated to
+// std.u64.MAX instead of overflowing. Saturation keeps the multiply safe without
+// @overflow(wrap) AND still reports the real projected count, so an agent can see
+// how far over budget a request was (the old `cap + 1` sentinel could not).
+fn projected_triangles(base: u64, levels: u32) -> u64 {
     let wanted = base
-    for _ in 0..levels {
-        if wanted > DEFAULT_MAX_TRIS / 4 {
-            fail .BudgetExceeded { wanted: DEFAULT_MAX_TRIS + 1, cap: DEFAULT_MAX_TRIS }
+    let i: u32 = 0
+    while i < levels {
+        if wanted > std.u64.MAX / 4 {
+            return std.u64.MAX
         }
         wanted *= 4
+        i += 1
     }
     wanted
 }
@@ -293,7 +299,7 @@ fn subdivide_once(source: IndexedMesh) -> IndexedMesh {
 /// watertight topology. The projected count is checked before any allocation.
 pub fn subdivide(m: IndexedMesh, levels: u32) -> IndexedMesh fails { MeshError } {
     m.validate()?
-    let wanted = projected_triangles(m.triangles.len(), levels)?
+    let wanted = projected_triangles(m.triangles.len(), levels)
     guard_budget(wanted)?
     let out = copy_mesh(m)
     if levels == 0 {

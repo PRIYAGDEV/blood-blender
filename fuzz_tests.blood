@@ -114,15 +114,8 @@ test "bevel keeps vertices finite and indices valid" (seed: u64, mut t: std.Tape
 // The budget is a hard cap: a request whose projected triangle count exceeds
 // DEFAULT_MAX_TRIS must fail before allocating, never return a truncated mesh.
 // A 12-triangle cube needs 8 levels to exceed 200000 (7 levels is 196608, just
-// under), so levels are drawn from 8 upward to guarantee the over-budget case.
-//
-// NOTE on the error payload: projected_triangles guards incrementally while
-// multiplying, which avoids u64 overflow for very large level counts. Once the
-// running total passes cap/4 it fails with wanted = DEFAULT_MAX_TRIS + 1 as a
-// sentinel rather than the full projected count. So `wanted` means "over the
-// cap", not "exactly this many triangles". An agent cannot tell how far over
-// budget a request was from this error alone. That is recorded as a known
-// limitation rather than asserted away here.
+// under), so levels are drawn from 8 upward. Levels 8..=15 keep `wanted` exact:
+// 12 * 4^15 = 12,884,901,888, far below std.u64.MAX, so no saturation occurs.
 test "subdivide over budget fails instead of truncating" (seed: u64, mut t: std.Tape) {
     let base = cube(random_size(mut t))?
     let levels = t.pick(8).to_u32() + 8
@@ -135,7 +128,7 @@ test "subdivide over budget fails instead of truncating" (seed: u64, mut t: std.
         MeshError.BudgetExceeded { wanted, cap } => {
             rejected = true
             assert cap == DEFAULT_MAX_TRIS
-            assert wanted > cap
+            assert wanted == projected
         },
         _ => { assert false },
     }
