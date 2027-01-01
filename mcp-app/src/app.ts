@@ -5,6 +5,8 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 
 type Vec3Arr = [number, number, number];
+type ViewMode = "front" | "side" | "top" | "iso";
+type TabMode = "outliner" | "props" | "snaps" | "log";
 
 interface AabbData {
   min: Vec3Arr;
@@ -50,7 +52,7 @@ interface ActivityItem {
 
 interface UiState {
   dir: string;
-  view: "front" | "side" | "top" | "iso";
+  view: ViewMode;
   size: number;
   ok: boolean;
   error: { code: string; message: string } | null;
@@ -69,11 +71,70 @@ const app = new App({ name: "Blood Blender", version: "0.1.0" }, {});
 
 let currentState: UiState | null = null;
 let selectedNode: string | null = null;
+let activeTab: TabMode = "outliner";
 let busy = false;
 
-function fmtVec(v: Vec3Arr | undefined | null): string {
-  if (!v) return "—";
-  return `[${v.join(", ")}]`;
+// Viewport pan/zoom state (pure client transform for crisp inspection).
+let zoom = 1;
+let panX = 0;
+let panY = 0;
+let dragging = false;
+let dragStartX = 0;
+let dragStartY = 0;
+let gridVisible = true;
+
+function applyStageTransform() {
+  $("vp-stage").style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+  $("vp-zoom").textContent = `${Math.round(zoom * 100)}%`;
+}
+
+function resetCamera() {
+  zoom = 1;
+  panX = 0;
+  panY = 0;
+  applyStageTransform();
+}
+
+// Render an accurate XYZ orientation gizmo matching the active camera view.
+function renderGizmo(view: ViewMode) {
+  const axes: Record<ViewMode, Array<{ label: string; x: number; y: number; color: string }>> = {
+    iso: [
+      { label: "X", x: 18, y: 10, color: "#f05a5a" },
+      { label: "Y", x: 0, y: -20, color: "#4dc96e" },
+      { label: "Z", x: -18, y: 10, color: "#4d9cff" },
+    ],
+    front: [
+      { label: "X", x: 20, y: 0, color: "#f05a5a" },
+      { label: "Y", x: 0, y: -20, color: "#4dc96e" },
+      { label: "Z", x: 0, y: 0, color: "#4d9cff" },
+    ],
+    side: [
+      { label: "Z", x: -20, y: 0, color: "#4d9cff" },
+      { label: "Y", x: 0, y: -20, color: "#4dc96e" },
+      { label: "X", x: 0, y: 0, color: "#f05a5a" },
+    ],
+    top: [
+      { label: "X", x: 20, y: 0, color: "#f05a5a" },
+      { label: "Z", x: 0, y: 20, color: "#4d9cff" },
+      { label: "Y", x: 0, y: 0, color: "#4dc96e" },
+    ],
+  };
+
+  const svg = $("vp-gizmo");
+  const list = axes[view] || axes.iso;
+  const parts: string[] = [
+    `<circle cx="0" cy="0" r="24" fill="rgba(18,20,26,0.55)" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>`,
+  ];
+  for (const a of list) {
+    if (a.x !== 0 || a.y !== 0) {
+      parts.push(`<line x1="0" y1="0" x2="${a.x}" y2="${a.y}" stroke="${a.color}" stroke-width="2" stroke-linecap="round"/>`);
+      parts.push(`<circle cx="${a.x}" cy="${a.y}" r="5.5" fill="${a.color}"/>`);
+      parts.push(`<text x="${a.x}" y="${a.y + 2.8}" font-size="6.8" font-weight="700" font-family="ui-monospace,Consolas,monospace" text-anchor="middle" fill="#0d0f12">${a.label}</text>`);
+    } else {
+      parts.push(`<circle cx="0" cy="0" r="4.2" fill="${a.color}" opacity="0.9"/>`);
+    }
+  }
+  svg.innerHTML = parts.join("");
 }
 
 function fmtCompact(n: number): string {
@@ -81,46 +142,201 @@ function fmtCompact(n: number): string {
   return String(n);
 }
 
+function fmtNum(n: number | undefined): string {
+  if (typeof n !== "number") return "—";
+  return Number.isInteger(n) ? String(n) : n.toFixed(3).replace(/\.?0+$/, "");
+}
+
 function setBusy(on: boolean, label?: string) {
   busy = on;
-  const refreshBtn = $<HTMLButtonElement>("btn-refresh");
-  refreshBtn.disabled = on;
-  const action = $("hud-action");
-  if (label) {
-    action.textContent = label;
-    action.classList.remove("hidden");
-  } else if (!on && !currentState?.lastAction) {
-    action.classList.add("hidden");
+  $<HTMLButtonElement>("btn-refresh").disabled = on;
+  const busyEl = $("vp-busy");
+  const led = $("status-led");
+  led.classList.toggle("busy", on);
+  if (on && label) {
+    busyEl.textContent = label;
+    busyEl.classList.remove("hidden");
+    $("status-text").textContent = label;
+  } else {
+    busyEl.classList.add("hidden");
+    if (currentState?.lastAction) {
+      $("status-text").textContent = currentState.lastAction;
+    } else {
+      $("status-text").textContent = "Ready";
+    }
   }
+}
+
+function setTab(tab: TabMode) {
+  activeTab = tab;
+  document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === tab);
+  });
+  $("pane-outliner").classList.toggle("hidden", tab !== "outliner");
+  $("pane-props").classList.toggle("hidden", tab !== "props");
+  $("pane-snaps").classList.toggle("hidden", tab !== "snaps");
+  $("pane-log").classList.toggle("hidden", tab !== "log");
+}
+
+function makeAxisRow(label: string, vec: Vec3Arr | undefined | null): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.style.marginBottom = "5px";
+  const k = document.createElement("div");
+  k.className = "prop-k";
+  k.style.fontSize = "10px";
+  k.textContent = label;
+  wrap.appendChild(k);
+
+  const row = document.createElement("div");
+  row.className = "axis-row";
+  const axes: Array<[string, string, number | undefined]> = [
+    ["X", "x", vec?.[0]],
+    ["Y", "y", vec?.[1]],
+    ["Z", "z", vec?.[2]],
+  ];
+  for (const [name, cls, val] of axes) {
+    const cell = document.createElement("div");
+    cell.className = "axis-cell";
+    const tag = document.createElement("span");
+    tag.className = `axis-tag ${cls}`;
+    tag.textContent = name;
+    const num = document.createElement("span");
+    num.textContent = fmtNum(val);
+    cell.append(tag, num);
+    row.appendChild(cell);
+  }
+  wrap.appendChild(row);
+  return wrap;
+}
+
+function renderPropsPane(state: UiState) {
+  const pane = $("pane-props");
+  pane.innerHTML = "";
+  const nodes = state.scene?.nodes ?? [];
+  const node = nodes.find((n) => n.name === selectedNode) || null;
+
+  if (node) {
+    const headGroup = document.createElement("div");
+    headGroup.className = "prop-group";
+    headGroup.style.marginBottom = "6px";
+    headGroup.innerHTML = `<div class="prop-title">Object</div>`;
+    const kv = document.createElement("div");
+    kv.className = "prop-kv";
+    for (const [k, v] of [
+      ["Name", node.name],
+      ["Parent", node.parent || "Scene Root"],
+      ["Triangles", String(node.flags.triangles)],
+      ["Vertices", String(node.flags.vertices)],
+      ["Edges", String(node.flags.edges)],
+      ["Boundary", String(node.flags.boundary_edges)],
+      ["Non-man", `${node.flags.non_manifold_edges}e / ${node.flags.non_manifold_vertices}v`],
+    ]) {
+      const ke = document.createElement("span");
+      ke.className = "prop-k";
+      ke.textContent = k;
+      const ve = document.createElement("span");
+      ve.className = "prop-v";
+      ve.textContent = v;
+      kv.append(ke, ve);
+    }
+    headGroup.appendChild(kv);
+    pane.appendChild(headGroup);
+
+    const boundsGroup = document.createElement("div");
+    boundsGroup.className = "prop-group";
+    boundsGroup.style.marginBottom = "6px";
+    boundsGroup.innerHTML = `<div class="prop-title">Bounding Box</div>`;
+    boundsGroup.append(
+      makeAxisRow("World Min", node.world_aabb?.min),
+      makeAxisRow("World Max", node.world_aabb?.max),
+    );
+    pane.appendChild(boundsGroup);
+
+    const flagGroup = document.createElement("div");
+    flagGroup.className = "prop-group";
+    flagGroup.innerHTML = `<div class="prop-title">Topology</div>`;
+    const fg = document.createElement("div");
+    fg.className = "flag-grid";
+    for (const [label, ok] of [
+      ["Watertight", node.flags.watertight],
+      ["Oriented", node.flags.oriented],
+      ["Manifold", node.flags.manifold],
+    ] as const) {
+      const pill = document.createElement("div");
+      pill.className = `flag-pill${ok ? "" : " bad"}`;
+      pill.textContent = ok ? label : `✗ ${label}`;
+      fg.appendChild(pill);
+    }
+    flagGroup.appendChild(fg);
+    pane.appendChild(flagGroup);
+    return;
+  }
+
+  // Scene-level properties when no object is selected.
+  const sceneGroup = document.createElement("div");
+  sceneGroup.className = "prop-group";
+  sceneGroup.innerHTML = `<div class="prop-title">Scene</div>`;
+  const kv = document.createElement("div");
+  kv.className = "prop-kv";
+  const tris = state.summary?.total_tris ?? state.scene?.total_tris ?? 0;
+  const maxTris = state.summary?.max_tris ?? state.scene?.max_tris ?? 200000;
+  for (const [k, v] of [
+    ["Objects", String(state.summary?.objects ?? nodes.length)],
+    ["Triangles", `${tris} / ${maxTris}`],
+    ["Units", state.scene?.units ?? "m"],
+    ["Overlaps", String(state.scene?.overlaps?.length ?? 0)],
+    ["Schema", state.scene?.schema ?? "—"],
+  ]) {
+    const ke = document.createElement("span");
+    ke.className = "prop-k";
+    ke.textContent = k;
+    const ve = document.createElement("span");
+    ve.className = "prop-v";
+    ve.textContent = v;
+    kv.append(ke, ve);
+  }
+  sceneGroup.appendChild(kv);
+  pane.appendChild(sceneGroup);
+
+  const hint = document.createElement("div");
+  hint.className = "empty-note";
+  hint.textContent = "Click any object in Outliner to inspect its bounds and topology.";
+  pane.appendChild(hint);
 }
 
 function renderState(state: UiState | null | undefined) {
   if (!state) return;
   currentState = state;
 
-  const dirPill = $("dir-pill");
-  const parts = state.dir.split(/[\\/]/);
-  dirPill.textContent = parts[parts.length - 1] || state.dir;
-  dirPill.title = state.dir;
+  // Keep selection valid across scene reloads.
+  const nodes = state.scene?.nodes ?? [];
+  if (selectedNode && !nodes.some((n) => n.name === selectedNode)) {
+    selectedNode = null;
+  }
 
-  const objs = state.summary?.objects ?? state.scene?.node_count ?? 0;
+  const dirParts = state.dir.split(/[\\/]/);
+  $("dir-chip").textContent = dirParts[dirParts.length - 1] || state.dir;
+  $("dir-chip").title = state.dir;
+
+  const objs = state.summary?.objects ?? nodes.length;
   const tris = state.summary?.total_tris ?? state.scene?.total_tris ?? 0;
   const maxTris = state.summary?.max_tris ?? state.scene?.max_tris ?? 200000;
   const pct = maxTris > 0 ? Math.min(100, (tris / maxTris) * 100) : 0;
 
   $("budget-text").textContent = `${fmtCompact(tris)} / ${fmtCompact(maxTris)}`;
-  $("budget-fill").style.width = `${pct}%`;
+  const fill = $("budget-fill");
+  fill.style.width = `${pct}%`;
+  fill.classList.toggle("warn", pct >= 70 && pct < 90);
+  fill.classList.toggle("crit", pct >= 90);
 
-  $("hud-view").textContent = `${state.view.toUpperCase()} · ${state.size}`;
+  $("hud-view").textContent = state.view.toUpperCase();
+  $("hud-res").textContent = `${state.size}px`;
   $("hud-counts").textContent = `${objs} obj · ${tris} tris`;
+  $("cnt-objs").textContent = String(objs);
+  $("cnt-snaps").textContent = String(state.snapshots.length);
+  $("status-text").textContent = state.lastAction || "Ready";
 
-  const actionEl = $("hud-action");
-  if (state.lastAction) {
-    actionEl.textContent = state.lastAction;
-    actionEl.classList.remove("hidden");
-  } else {
-    actionEl.classList.add("hidden");
-  }
+  renderGizmo(state.view);
 
   document.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.view === state.view);
@@ -139,7 +355,7 @@ function renderState(state: UiState | null | undefined) {
     img.classList.add("hidden");
     empty.classList.remove("hidden");
     if (state.previewError) {
-      empty.innerHTML = `<strong>Render unavailable</strong><span>${escapeHtml(state.previewError)}</span>`;
+      empty.innerHTML = `<strong>Render Unavailable</strong><span>${escapeHtml(state.previewError)}</span>`;
     }
   }
 
@@ -154,126 +370,94 @@ function renderState(state: UiState | null | undefined) {
   const overlaps = state.scene?.overlaps ?? [];
   const overlapBanner = $("overlap-banner");
   if (overlaps.length > 0) {
-    const label = overlaps.map((p) => `${p.a} ↔ ${p.b}`).join(", ");
-    overlapBanner.textContent = `Overlap warning: ${label}`;
+    overlapBanner.textContent = `AABB overlap: ${overlaps.map((o) => `${o.a} ↔ ${o.b}`).join(", ")}`;
     overlapBanner.classList.remove("hidden");
   } else {
     overlapBanner.classList.add("hidden");
   }
 
-  const nodes = state.scene?.nodes ?? [];
-  $("obj-count").textContent = String(nodes.length);
-  const objList = $("obj-list");
-  objList.innerHTML = "";
-
+  // Outliner pane
+  const outliner = $("pane-outliner");
+  outliner.innerHTML = "";
   if (nodes.length === 0) {
-    const el = document.createElement("div");
-    el.style.color = "var(--fg-2)";
-    el.textContent = "No objects in scene.";
-    objList.appendChild(el);
+    const emptyNote = document.createElement("div");
+    emptyNote.className = "empty-note";
+    emptyNote.textContent = "Scene is empty.";
+    outliner.appendChild(emptyNote);
   } else {
     for (const node of nodes) {
-      const card = document.createElement("div");
+      const row = document.createElement("div");
       const isSelected = selectedNode === node.name;
-      card.className = `obj-card${isSelected ? " selected" : ""}`;
-      card.addEventListener("click", () => {
-        selectedNode = isSelected ? null : node.name;
+      row.className = `tree-row${isSelected ? " selected" : ""}`;
+      row.innerHTML = `<svg viewBox="0 0 24 24"><path d="M12 2L21 7V17L12 22L3 17V7L12 2Z"/><path d="M12 22V12M12 12L21 7M12 12L3 7"/></svg>`;
+      const nameEl = document.createElement("span");
+      nameEl.className = "tree-name";
+      nameEl.textContent = node.name;
+      const metaEl = document.createElement("span");
+      metaEl.className = "tree-meta";
+      metaEl.textContent = `${node.flags.triangles}t`;
+      const dot = document.createElement("span");
+      const healthy = node.flags.watertight && node.flags.oriented && node.flags.manifold;
+      dot.className = `status-dot${healthy ? "" : " bad"}`;
+      dot.title = healthy ? "Watertight, oriented & manifold" : "Check topology in Properties";
+      row.append(nameEl, metaEl, dot);
+
+      row.addEventListener("click", () => {
+        selectedNode = node.name;
         renderState(currentState);
+        setTab("props");
       });
-
-      const head = document.createElement("div");
-      head.className = "obj-head";
-      const nm = document.createElement("span");
-      nm.textContent = node.name;
-      const tr = document.createElement("span");
-      tr.style.fontFamily = "var(--mono)";
-      tr.style.fontSize = "10px";
-      tr.style.color = "var(--fg-1)";
-      tr.textContent = `${node.flags.triangles} tris`;
-      head.append(nm, tr);
-      card.appendChild(head);
-
-      const stats = document.createElement("div");
-      stats.className = "obj-stats";
-      stats.textContent = `${node.flags.vertices}v · ${node.flags.edges}e${node.parent ? ` · parent: ${node.parent}` : ""}`;
-      card.appendChild(stats);
-
-      const badges = document.createElement("div");
-      badges.className = "badges";
-      for (const [label, ok] of [
-        ["watertight", node.flags.watertight],
-        ["oriented", node.flags.oriented],
-        ["manifold", node.flags.manifold],
-      ] as const) {
-        const b = document.createElement("span");
-        b.className = `badge${ok ? "" : " bad"}`;
-        b.textContent = ok ? label : `not ${label}`;
-        badges.appendChild(b);
-      }
-      card.appendChild(badges);
-
-      if (isSelected) {
-        const grid = document.createElement("div");
-        grid.className = "detail-grid";
-        const pairs: Array<[string, string]> = [
-          ["local min", fmtVec(node.aabb?.min)],
-          ["local max", fmtVec(node.aabb?.max)],
-          ["world min", fmtVec(node.world_aabb?.min)],
-          ["world max", fmtVec(node.world_aabb?.max)],
-          ["boundary", String(node.flags.boundary_edges)],
-          ["non-man e/v", `${node.flags.non_manifold_edges}/${node.flags.non_manifold_vertices}`],
-        ];
-        for (const [k, v] of pairs) {
-          const ke = document.createElement("span");
-          ke.textContent = k;
-          const ve = document.createElement("span");
-          ve.textContent = v;
-          grid.append(ke, ve);
-        }
-        card.appendChild(grid);
-      }
-
-      objList.appendChild(card);
+      outliner.appendChild(row);
     }
   }
 
+  renderPropsPane(state);
+
+  // Snapshots pane
   const snapList = $("snap-list");
   snapList.innerHTML = "";
   if (state.snapshots.length === 0) {
-    const emptySnap = document.createElement("span");
-    emptySnap.style.color = "var(--fg-2)";
-    emptySnap.style.fontSize = "10.5px";
-    emptySnap.textContent = "None saved yet.";
-    snapList.appendChild(emptySnap);
+    const el = document.createElement("div");
+    el.className = "empty-note";
+    el.textContent = "No snapshots saved yet.";
+    snapList.appendChild(el);
   } else {
     for (const snap of state.snapshots) {
+      const item = document.createElement("div");
+      item.className = "snap-item";
+      const nm = document.createElement("span");
+      nm.textContent = snap;
       const btn = document.createElement("button");
-      btn.textContent = `↺ ${snap}`;
-      btn.title = `Rollback to snapshot "${snap}"`;
+      btn.className = "snap-restore";
+      btn.textContent = "Restore";
       btn.addEventListener("click", () => void rollbackSnapshot(snap));
-      snapList.appendChild(btn);
+      item.append(nm, btn);
+      snapList.appendChild(item);
     }
   }
 
-  const actList = $("activity-list");
-  actList.innerHTML = "";
+  // Activity log pane
+  const logPane = $("pane-log");
+  logPane.innerHTML = "";
   const items = state.activity ?? [];
   if (items.length === 0) {
-    const none = document.createElement("span");
-    none.style.color = "var(--fg-2)";
-    none.textContent = "Waiting for tool calls...";
-    actList.appendChild(none);
+    const none = document.createElement("div");
+    none.className = "empty-note";
+    none.textContent = "Agent calls will appear here live.";
+    logPane.appendChild(none);
   } else {
-    for (const item of items.slice(0, 6)) {
+    for (const item of items) {
       const row = document.createElement("div");
-      row.className = "act-item";
+      row.className = "log-row";
       const tag = document.createElement("span");
-      tag.className = `act-tag${item.ok ? "" : " fail"}`;
+      tag.className = `log-tag${item.ok ? "" : " fail"}`;
       tag.textContent = item.action;
       const msg = document.createElement("span");
+      msg.className = "log-msg";
       msg.textContent = item.detail;
+      msg.title = item.detail;
       row.append(tag, msg);
-      actList.appendChild(row);
+      logPane.appendChild(row);
     }
   }
 }
@@ -311,11 +495,11 @@ function refresh(view?: string, size?: number) {
   );
 }
 
-function saveSnapshot() {
+function saveSnapshot(customName?: string) {
   const input = $<HTMLInputElement>("snap-name");
-  const name = input.value.trim();
+  const name = (customName ?? input.value).trim();
   if (!name) return;
-  input.value = "";
+  if (!customName) input.value = "";
   void callStateTool("app_snapshot", { name, dir: currentState?.dir }, `Saving ${name}...`);
 }
 
@@ -323,16 +507,69 @@ function rollbackSnapshot(name: string) {
   void callStateTool("app_rollback", { name, dir: currentState?.dir }, `Restoring ${name}...`);
 }
 
+// Tabs
+document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => setTab(btn.dataset.tab as TabMode));
+});
+
+// Camera view & resolution
 document.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((btn) => {
   btn.addEventListener("click", () => refresh(btn.dataset.view, currentState?.size));
 });
 document.querySelectorAll<HTMLButtonElement>("[data-size]").forEach((btn) => {
   btn.addEventListener("click", () => refresh(currentState?.view, Number(btn.dataset.size)));
 });
+
+// Header & rail actions
 $("btn-refresh").addEventListener("click", () => refresh());
+$("btn-grid").addEventListener("click", () => {
+  gridVisible = !gridVisible;
+  $("vp-grid").classList.toggle("off", !gridVisible);
+  $("btn-grid").classList.toggle("active", gridVisible);
+});
+$("btn-reset-cam").addEventListener("click", () => resetCamera());
+$("btn-quick-snap").addEventListener("click", () => {
+  const n = (currentState?.snapshots?.length ?? 0) + 1;
+  saveSnapshot(`snap-${n}`);
+  setTab("snaps");
+});
 $("btn-snap").addEventListener("click", () => saveSnapshot());
 $("snap-name").addEventListener("keydown", (e) => {
   if (e.key === "Enter") saveSnapshot();
+});
+
+// Pan & zoom inside viewport
+const vp = $("viewport");
+vp.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.12 : 0.89;
+  zoom = Math.max(0.4, Math.min(4, zoom * factor));
+  applyStageTransform();
+}, { passive: false });
+
+vp.addEventListener("pointerdown", (e) => {
+  if ((e.target as HTMLElement).closest("button")) return;
+  dragging = true;
+  dragStartX = e.clientX - panX;
+  dragStartY = e.clientY - panY;
+  vp.classList.add("panning");
+  vp.setPointerCapture(e.pointerId);
+});
+vp.addEventListener("pointermove", (e) => {
+  if (!dragging) return;
+  panX = e.clientX - dragStartX;
+  panY = e.clientY - dragStartY;
+  applyStageTransform();
+});
+const stopDrag = () => {
+  dragging = false;
+  vp.classList.remove("panning");
+};
+vp.addEventListener("pointerup", stopDrag);
+vp.addEventListener("pointercancel", stopDrag);
+vp.addEventListener("dblclick", (e) => {
+  if ((e.target as HTMLElement).closest("button")) return;
+  resetCamera();
 });
 
 $("btn-attach").addEventListener("click", async () => {
@@ -372,6 +609,9 @@ app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
+
+// Initial gizmo before data arrives
+renderGizmo("iso");
 
 async function init() {
   await app.connect();
