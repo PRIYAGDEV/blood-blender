@@ -451,6 +451,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_rollback(cli)
     } else if verb == "render" {
         run_render(cli)
+    } else if verb == "serve" {
+        serve(cli.dir, cli.max_tris)
     } else {
         fail_with(.Usage, "unknown verb '$verb'. verbs: $VERBS", cli.json, "null")
     }

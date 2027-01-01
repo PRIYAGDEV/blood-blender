@@ -1,0 +1,102 @@
+namespace blender
+
+// Tests for the newline-delimited JSON-RPC dispatcher. Filesystem access goes
+// through MemFs so no test touches the real disk.
+
+fn rpc_request(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "rpc inspect returns an envelope with ok true" {
+    provide { std.sys.MemFs } {
+        let line = rpc_request("1", "inspect", "{}")
+        let response = handle_line(line, ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"jsonrpc\":\"2.0\"")
+        assert response.contains("\"id\":1")
+        assert response.contains("\"result\":")
+        assert response.contains("\"ok\":true")
+    }
+}
+
+test "rpc add creates an object and reports it" {
+    provide { std.sys.MemFs } {
+        let line = rpc_request("7", "add", "{\"kind\":\"cube\",\"name\":\"box\",\"size\":2}")
+        let response = handle_line(line, ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"id\":7")
+        assert response.contains("\"ok\":true")
+        assert response.contains("box")
+        let inspect = handle_line(rpc_request("8", "inspect", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert inspect.contains("box")
+        assert inspect.contains("\"node_count\":1")
+    }
+}
+
+test "rpc unknown method returns method not found" {
+    provide { std.sys.MemFs } {
+        let response = handle_line(rpc_request("3", "teleport", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"code\":-32601")
+        assert response.contains("\"id\":3")
+    }
+}
+
+test "rpc malformed json returns a parse error" {
+    provide { std.sys.MemFs } {
+        let response = handle_line("{not json", ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"code\":-32700")
+        assert response.contains("\"id\":null")
+    }
+}
+
+test "rpc notification gets no response" {
+    provide { std.sys.MemFs } {
+        let line = "{\"jsonrpc\":\"2.0\",\"method\":\"inspect\",\"params\":{}}"
+        let response = handle_line(line, ".", DEFAULT_MAX_TRIS)
+        assert response == ""
+    }
+}
+
+test "rpc blank line is ignored" {
+    provide { std.sys.MemFs } {
+        assert handle_line("", ".", DEFAULT_MAX_TRIS) == ""
+        assert handle_line("   ", ".", DEFAULT_MAX_TRIS) == ""
+    }
+}
+
+test "rpc op moves an object and inspect shows the new bounds" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\",\"size\":2}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let moved = handle_line(rpc_request("2", "op", "{\"target\":\"c\",\"op\":\"transform\",\"pos\":\"1,0,0\"}"), ".", DEFAULT_MAX_TRIS)
+        assert moved.contains("\"ok\":true")
+        let report = handle_line(rpc_request("3", "inspect", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert report.contains("\"min\":[0,-1,-1]")
+        assert report.contains("\"max\":[2,1,1]")
+    }
+}
+
+test "rpc duplicate add reports duplicate_name" {
+    provide { std.sys.MemFs } {
+        let first = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), ".", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        let second = handle_line(rpc_request("2", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), ".", DEFAULT_MAX_TRIS)
+        assert second.contains("\"ok\":false")
+        assert second.contains("duplicate_name")
+    }
+}
+
+test "rpc op on a missing object reports not_found" {
+    provide { std.sys.MemFs } {
+        let response = handle_line(rpc_request("9", "op", "{\"target\":\"ghost\",\"op\":\"subdivide\"}"), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"ok\":false")
+        assert response.contains("not_found")
+    }
+}
+
+test "rpc responses are deterministic for the same request" {
+    provide { std.sys.MemFs } {
+        let line = rpc_request("5", "inspect", "{}")
+        let a = handle_line(line, ".", DEFAULT_MAX_TRIS)
+        let b = handle_line(line, ".", DEFAULT_MAX_TRIS)
+        assert a == b
+    }
+}

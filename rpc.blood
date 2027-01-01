@@ -1,0 +1,289 @@
+namespace blender
+
+// Newline-delimited JSON-RPC 2.0 over stdin/stdout.
+//
+// One request per line, one response per line. Methods mirror the CLI verbs so an
+// agent can switch between `blender add cube ...` and an RPC `add` call freely.
+// The result of every method is the same envelope the CLI prints, so `ok` means
+// the same thing in both transports.
+//
+// The dispatcher is hand-rolled over std.json.Value rather than using the jsonrpc
+// package's Handler trait: the trait's RequestView/ResultWriter ceremony buys
+// nothing here, and building responses directly keeps the field order explicit and
+// deterministic.
+
+pub const RPC_PARSE_ERROR: i64 = -32700
+pub const RPC_INVALID_REQUEST: i64 = -32600
+pub const RPC_METHOD_NOT_FOUND: i64 = -32601
+pub const RPC_INVALID_PARAMS: i64 = -32602
+pub const RPC_INTERNAL: i64 = -32603
+
+fn rpc_push_id(move out: str, id: std.json.Value) -> str {
+    out.push("\"id\":")
+    out.push(id.encode())
+    out
+}
+
+// `{"jsonrpc":"2.0","id":<id>,"result":<result>}`
+fn rpc_result(id: std.json.Value, result: str) -> str {
+    let out = "{\"jsonrpc\":\"2.0\","
+    let out = rpc_push_id(move out, id)
+    out.push(",\"result\":")
+    out.push(result)
+    out.push("}")
+    out
+}
+
+// `{"jsonrpc":"2.0","id":<id>,"error":{"code":N,"message":"..."}}`
+fn rpc_error(id: std.json.Value, code: i64, message: str) -> str {
+    let out = "{\"jsonrpc\":\"2.0\","
+    let out = rpc_push_id(move out, id)
+    out.push(",\"error\":{\"code\":$code,\"message\":")
+    let bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut bytes, message)
+    out.push(bytes.to_str() ?? "\"\"")
+    out.push("}}")
+    out
+}
+
+fn rpc_null_id() -> std.json.Value {
+    std.json.Value.Null
+}
+
+// Read a required string param, or fail with InvalidParams.
+fn rpc_param_str(params: std.json.Value, key: str) -> Option<str> {
+    let found = params.get_view(key)
+    if found is .Some(v) {
+        v.as_str()
+    } else {
+        .None
+    }
+}
+
+fn rpc_param_num(params: std.json.Value, key: str, fallback: f64) -> f64 {
+    let found = params.get_view(key)
+    if found is .Some(v) {
+        v.as_f64() ?? fallback
+    } else {
+        fallback
+    }
+}
+
+fn rpc_param_uint(params: std.json.Value, key: str, fallback: u64) -> u64 {
+    let found = params.get_view(key)
+    if found is .Some(v) {
+        v.as_u64() ?? fallback
+    } else {
+        fallback
+    }
+}
+
+fn rpc_options(params: std.json.Value) -> Options {
+    let o = Options.new()
+    let keys = o.keys
+    let values = o.values
+    let size = rpc_param_num(params, "size", 2.0)
+    let _ = keys.push(move "size")
+    let _ = values.push(move format_f64(size))
+    let radius = rpc_param_num(params, "radius", 1.0)
+    let _ = keys.push(move "radius")
+    let _ = values.push(move format_f64(radius))
+    let height = rpc_param_num(params, "height", 2.0)
+    let _ = keys.push(move "height")
+    let _ = values.push(move format_f64(height))
+    let segments = rpc_param_uint(params, "segments", 24)
+    let _ = keys.push(move "segments")
+    let seg_text = ""
+    std.text.push_u64(mut seg_text, segments)
+    let _ = values.push(move seg_text)
+    let levels = rpc_param_uint(params, "levels", 1)
+    let _ = keys.push(move "levels")
+    let lvl_text = ""
+    std.text.push_u64(mut lvl_text, levels)
+    let _ = values.push(move lvl_text)
+    let distance = rpc_param_num(params, "distance", 0.1)
+    let _ = keys.push(move "distance")
+    let _ = values.push(move format_f64(distance))
+    let amount = rpc_param_num(params, "amount", 0.05)
+    let _ = keys.push(move "amount")
+    let _ = values.push(move format_f64(amount))
+    let pos = rpc_param_str(params, "pos") ?? ""
+    if pos != "" {
+        let _ = keys.push(move "pos")
+        let _ = values.push(move pos)
+    }
+    Options { keys, values }
+}
+
+// Execute one method against the scene in `dir`. Returns the envelope text.
+fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    if method == "new" {
+        let s = Scene.new(max_tris)
+        save_scene(dir, s) catch {
+            _ => return envelope_err(EnvelopeError { kind: .Io, message: "could not create scene" }, "null")
+        }
+        return envelope_ok("{\"created\":true}", summary_json(s))
+    }
+    if method == "inspect" {
+        let s = load_scene(dir, max_tris) catch {
+            _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+        }
+        return envelope_ok(scene_report_json(s), summary_json(s))
+    }
+    if method == "add" {
+        let kind = rpc_param_str(params, "kind") ?? rpc_param_str(params, "primitive") ?? "cube"
+        let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "plane"
+        if !known {
+            return envelope_err(EnvelopeError { kind: .Usage, message: "unknown primitive '$kind'" }, "null")
+        }
+        let name = rpc_param_str(params, "name") ?? kind.clone()
+        let o = rpc_options(params)
+        let mesh = make_primitive(kind, o) catch {
+            _ => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not build '$kind'" }, "null")
+        }
+        let s = load_scene(dir, max_tris) catch {
+            _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+        }
+        let node = Node { name: name.clone(), parent: .None, transform: default_transform(), mesh }
+        let added = try { s.add(node)? }
+        match added {
+            .Err(.DuplicateName { .. }) => envelope_err(EnvelopeError { kind: .DuplicateName, message: "an object named '$name' already exists" }, "null"),
+            .Err(.BudgetExceeded { wanted, cap }) => envelope_err(EnvelopeError { kind: .BudgetExceeded, message: "triangle budget exceeded: wanted $wanted cap $cap" }, "null"),
+            .Err(_) => envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not add object" }, "null"),
+            .Ok(()) => {
+                save_scene(dir, s) catch {
+                    _ => return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene" }, "null")
+                }
+                envelope_ok("{\"added\":\"$name\"}", summary_json(s))
+            },
+        }
+    } else if method == "op" {
+        let target = rpc_param_str(params, "target") ?? ""
+        let op = rpc_param_str(params, "op") ?? ""
+        if target == "" || op == "" {
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "op needs target and op" }, "null")
+        }
+        let s = load_scene(dir, max_tris) catch {
+            _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+        }
+        let o = rpc_options(params)
+        let updated = apply_op(move s, target, op, o) catch {
+            SceneError.NotFound { .. } => return envelope_err(EnvelopeError { kind: .NotFound, message: "no object named '$target'" }, "null"),
+            _ => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not apply '$op'" }, "null"),
+        }
+        save_scene(dir, updated) catch {
+            _ => return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene" }, "null")
+        }
+        envelope_ok("{\"object\":\"$target\",\"op\":\"$op\"}", summary_json(updated))
+    } else if method == "export" {
+        let out = rpc_param_str(params, "out") ?? "out.obj"
+        let s = load_scene(dir, max_tris) catch {
+            _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+        }
+        let text = export_scene_obj(s) catch {
+            _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not export" }, "null")
+        }
+        std.sys.write_text(out, text) catch {
+            _ => return envelope_err(EnvelopeError { kind: .Io, message: "could not write '$out'" }, "null")
+        }
+        envelope_ok("{\"exported\":\"$out\"}", summary_json(s))
+    } else if method == "snapshot" {
+        let name = rpc_param_str(params, "name") ?? ""
+        let s = load_scene(dir, max_tris) catch {
+            _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+        }
+        if name == "list" {
+            let names = snapshot_list(dir) catch {
+                _ => return envelope_err(EnvelopeError { kind: .Io, message: "could not list snapshots" }, "null")
+            }
+            return envelope_ok(render_name_list(names), summary_json(s))
+        }
+        snapshot_write(dir, name, s) catch {
+            _ => return envelope_err(EnvelopeError { kind: .DuplicateName, message: "could not write snapshot '$name'" }, "null")
+        }
+        envelope_ok("{\"snapshot\":\"$name\"}", summary_json(s))
+    } else if method == "rollback" {
+        let name = rpc_param_str(params, "name") ?? ""
+        let restored = snapshot_read(dir, name) catch {
+            _ => return envelope_err(EnvelopeError { kind: .NotFound, message: "no snapshot named '$name'" }, "null")
+        }
+        save_scene(dir, restored) catch {
+            _ => return envelope_err(EnvelopeError { kind: .Io, message: "could not restore" }, "null")
+        }
+        envelope_ok("{\"restored\":\"$name\"}", summary_json(restored))
+    } else {
+        envelope_err(EnvelopeError { kind: .Usage, message: "unknown method '$method'" }, "null")
+    }
+}
+
+// Handle one request line and return the response line. Returns "" for a
+// notification (no id), which must not be answered.
+pub fn handle_line(line: str, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    let trimmed = line.trim()
+    if trimmed == "" {
+        return ""
+    }
+    let request = std.json.decode<std.json.Value>(trimmed) catch {
+        _ => return rpc_error(rpc_null_id(), RPC_PARSE_ERROR, "parse error")
+    }
+    if !request.is_object() {
+        return rpc_error(rpc_null_id(), RPC_INVALID_REQUEST, "request must be an object")
+    }
+    let id = request.get_view("id") ?? rpc_null_id()
+    let has_id = request.get_view("id") is .Some(_)
+    let method = request.get_view("method") ?? rpc_null_id()
+    let method_name = method.as_str() ?? ""
+    if method_name == "" {
+        return rpc_error(id, RPC_INVALID_REQUEST, "method must be a string")
+    }
+    let params = request.get_view("params") ?? rpc_null_id()
+    let known = method_name == "new" || method_name == "add" || method_name == "op" || method_name == "inspect" || method_name == "export" || method_name == "snapshot" || method_name == "rollback" || method_name == "render"
+    if !known {
+        if !has_id {
+            return ""
+        }
+        return rpc_error(id, RPC_METHOD_NOT_FOUND, "method not found: $method_name")
+    }
+    let result = rpc_execute(method_name, params, dir, max_tris)
+    if !has_id {
+        return ""
+    }
+    rpc_result(id, result)
+}
+
+// Serve newline-delimited JSON-RPC on stdin/stdout until EOF.
+pub fn serve(dir: str, max_tris: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let buffer = std.bytes.Bytes.new()
+    let pending = ""
+    let running = true
+    while running {
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut chunk) catch {
+            _ => return 1
+        }
+        if n == 0 {
+            running = false
+        } else {
+            let text = chunk.to_str() ?? ""
+            pending.push(text)
+            let start: u64 = 0
+            let i: u64 = 0
+            while i < pending.len() {
+                if pending.byte(i) == 10 {
+                    let line = pending[start..i].clone()
+                    let response = handle_line(line, dir, max_tris)
+                    if response != "" {
+                        std.sys.Stdio.write_out(std.bytes.of_str(response)) catch { _ => return 1 }
+                        std.sys.Stdio.write_out(std.bytes.of_str("\n")) catch { _ => return 1 }
+                    }
+                    start = i + 1
+                }
+                i += 1
+            }
+            if start > 0 {
+                pending = pending[start..pending.len()].clone()
+            }
+        }
+    }
+    0
+}

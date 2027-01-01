@@ -12,6 +12,7 @@ namespace blender
     BudgetExceeded
     InvalidMesh
     InvalidScene
+    InvalidParams
     Io
 }
 
@@ -23,6 +24,7 @@ pub fn ErrorKind.code(k: ErrorKind) -> str {
         .BudgetExceeded => "budget_exceeded"
         .InvalidMesh => "invalid_mesh"
         .InvalidScene => "invalid_scene"
+        .InvalidParams => "invalid_params"
         .Io => "io"
     }
 }

@@ -1,0 +1,214 @@
+namespace blender
+
+// Property-based tests: random inputs must never produce NaN vertices or
+// out-of-range triangle indices, and every operation must stay within the
+// triangle budget or fail cleanly.
+//
+// These run under `blood test`; the VM engine shrinks a failing assertion to a
+// small witness and prints a --replay token.
+
+// True when every position and normal component is finite.
+fn all_components_finite(m: IndexedMesh) -> bool {
+    let ok = true
+    let i: u64 = 0
+    while i < m.positions.len() {
+        if !m.positions[i].is_finite() {
+            ok = false
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < m.normals.len() {
+        if !m.normals[j].is_finite() {
+            ok = false
+        }
+        j += 1
+    }
+    ok
+}
+
+// True when every triangle index is inside both the position and normal arrays.
+fn all_indices_in_range(m: IndexedMesh) -> bool {
+    let ok = true
+    let i: u64 = 0
+    while i < m.triangles.len() {
+        let t = m.triangles[i]
+        let a = t.a.to_u64()
+        let b = t.b.to_u64()
+        let c = t.c.to_u64()
+        if a >= m.positions.len() || b >= m.positions.len() || c >= m.positions.len() {
+            ok = false
+        }
+        if a >= m.normals.len() || b >= m.normals.len() || c >= m.normals.len() {
+            ok = false
+        }
+        i += 1
+    }
+    ok
+}
+
+fn pow4(levels: u32) -> u64 {
+    let acc: u64 = 1
+    let i: u32 = 0
+    while i < levels {
+        acc = acc * 4
+        i += 1
+    }
+    acc
+}
+
+fn random_unit(mut t: std.Tape) -> f64 {
+    let n = t.pick(2001)
+    (n.to_f64() - 1000.0) / 100.0
+}
+
+fn random_size(mut t: std.Tape) -> f64 {
+    let n = t.pick(900) + 100
+    n.to_f64() / 100.0
+}
+
+fn random_scale(mut t: std.Tape) -> Vec3 {
+    Vec3 { x: random_size(mut t), y: random_size(mut t), z: random_size(mut t) }
+}
+
+test "transform never produces non-finite vertices or bad indices" (seed: u64, mut t: std.Tape) {
+    let base = cube(random_size(mut t))?
+    let pos = Vec3 { x: random_unit(mut t), y: random_unit(mut t), z: random_unit(mut t) }
+    let rot = Vec3 { x: random_unit(mut t) * 180.0, y: random_unit(mut t) * 180.0, z: random_unit(mut t) * 180.0 }
+    let out = transform(base, pos, rot, random_scale(mut t))
+    assert all_components_finite(out)
+    assert all_indices_in_range(out)
+}
+
+test "extrude keeps vertices finite and indices valid" (seed: u64, mut t: std.Tape) {
+    let base = plane(random_size(mut t), 1u32)?
+    let distance = random_unit(mut t)
+    let out = extrude(base, distance) catch {
+        _ => plane(random_size(mut t), 1u32)?,
+    }
+    assert all_components_finite(out)
+    assert all_indices_in_range(out)
+}
+
+test "subdivide levels keep vertices finite and indices valid" (seed: u64, mut t: std.Tape) {
+    let base = cube(random_size(mut t))?
+    let levels = t.pick(3).to_u32()
+    let out = subdivide(base, levels) catch {
+        _ => cube(random_size(mut t))?,
+    }
+    assert all_components_finite(out)
+    assert all_indices_in_range(out)
+    assert out.triangles.len() == base.triangles.len() * pow4(levels)
+}
+
+test "bevel keeps vertices finite and indices valid" (seed: u64, mut t: std.Tape) {
+    let base = cube(random_size(mut t))?
+    let amount = random_size(mut t) / 10.0
+    let out = bevel(base, amount) catch {
+        _ => cube(random_size(mut t))?,
+    }
+    assert all_components_finite(out)
+    assert all_indices_in_range(out)
+}
+
+// The budget is a hard cap: a request whose projected triangle count exceeds
+// DEFAULT_MAX_TRIS must fail before allocating, never return a truncated mesh.
+// A 12-triangle cube needs 8 levels to exceed 200000 (7 levels is 196608, just
+// under), so levels are drawn from 8 upward to guarantee the over-budget case.
+//
+// NOTE on the error payload: projected_triangles guards incrementally while
+// multiplying, which avoids u64 overflow for very large level counts. Once the
+// running total passes cap/4 it fails with wanted = DEFAULT_MAX_TRIS + 1 as a
+// sentinel rather than the full projected count. So `wanted` means "over the
+// cap", not "exactly this many triangles". An agent cannot tell how far over
+// budget a request was from this error alone. That is recorded as a known
+// limitation rather than asserted away here.
+test "subdivide over budget fails instead of truncating" (seed: u64, mut t: std.Tape) {
+    let base = cube(random_size(mut t))?
+    let levels = t.pick(8).to_u32() + 8
+    let projected = base.triangles.len() * pow4(levels)
+    assert projected > DEFAULT_MAX_TRIS
+    let rejected = false
+    try {
+        let _ = subdivide(base, levels)?
+    } catch {
+        MeshError.BudgetExceeded { wanted, cap } => {
+            rejected = true
+            assert cap == DEFAULT_MAX_TRIS
+            assert wanted > cap
+        },
+        _ => { assert false },
+    }
+    assert rejected
+}
+
+// The complementary property: a request that fits must succeed and produce exactly
+// the projected triangle count, so the cap never rejects affordable work.
+test "subdivide within budget succeeds with exact triangle count" (seed: u64, mut t: std.Tape) {
+    let base = cube(random_size(mut t))?
+    let levels = t.pick(7).to_u32()
+    let projected = base.triangles.len() * pow4(levels)
+    assert projected <= DEFAULT_MAX_TRIS
+    let out = subdivide(base, levels)?
+    assert out.triangles.len() == projected
+    assert all_components_finite(out)
+    assert all_indices_in_range(out)
+}
+
+// A render must be byte-identical for the same scene, at any random view and size.
+test "rendering is deterministic for random views and sizes" (seed: u64, mut t: std.Tape) {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let size = random_size(mut t)
+    let pos = Vec3 { x: random_unit(mut t), y: random_unit(mut t), z: random_unit(mut t) }
+    s.add(Node { name: "a", parent: .None, transform: Transform { pos, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }, mesh: cube(size)? })?
+    let width = (t.pick(64) + 16).to_u32()
+    let pick = t.pick(4)
+    let view = if pick == 0 {
+        View.Front
+    } else if pick == 1 {
+        View.Side
+    } else if pick == 2 {
+        View.Top
+    } else {
+        View.Iso
+    }
+    let first = render(s, view, width, width)?
+    let second = render(s, view, width, width)?
+    assert first.w == second.w
+    assert first.h == second.h
+    assert first.pixels.len() == second.pixels.len()
+    let i: u64 = 0
+    let same = true
+    while i < first.pixels.len() {
+        if first.pixels[i] != second.pixels[i] {
+            same = false
+        }
+        i += 1
+    }
+    assert same
+}
+
+// JSON serialisation must round-trip a randomly built scene exactly.
+test "scene json round trips for random scenes" (seed: u64, mut t: std.Tape) {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let count = t.pick(3) + 1
+    let i: u64 = 0
+    while i < count {
+        let name = "obj$i"
+        let pos = Vec3 { x: random_unit(mut t), y: random_unit(mut t), z: random_unit(mut t) }
+        s.add(Node { name, parent: .None, transform: Transform { pos, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }, mesh: cube(random_size(mut t))? })?
+        i += 1
+    }
+    let text = scene_to_json(s)
+    let back = scene_from_json(text)?
+    assert back.nodes.len() == s.nodes.len()
+    assert back.total_tris() == s.total_tris()
+    let j: u64 = 0
+    while j < s.nodes.len() {
+        assert back.nodes[j].name == s.nodes[j].name
+        assert approx(back.nodes[j].transform.pos.x, s.nodes[j].transform.pos.x, 0.000000001)
+        assert approx(back.nodes[j].transform.pos.y, s.nodes[j].transform.pos.y, 0.000000001)
+        assert approx(back.nodes[j].transform.pos.z, s.nodes[j].transform.pos.z, 0.000000001)
+        j += 1
+    }
+}
