@@ -1,0 +1,326 @@
+namespace blender
+
+// Tests for the deterministic inspection flags in inspect.blood.
+//
+// Every fixture is either a kernel primitive or built here from explicit
+// positions and triangles, so each flag is checked against a shape whose topology
+// is known by hand rather than against another guess. These tests deliberately
+// avoid dbg(): the VM engine refuses a test that prints, and the whole suite is
+// worth running on both engines.
+
+fn assert_inspect_valid(m: IndexedMesh) {
+    try {
+        m.validate()?
+        m.check_budget(DEFAULT_MAX_TRIS)?
+    } catch {
+        _ => { assert false },
+    }
+}
+
+fn inspect_point(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+// Append every vertex, uv and triangle of `source` into `out`, shifted by the
+// current vertex count so a merged mesh never aliases two shells' indices.
+fn inspect_append(move out: IndexedMesh, source: IndexedMesh) -> IndexedMesh {
+    let offset = out.positions.len().to_u32()
+    for i in 0..source.positions.len() {
+        let _ = out.positions.push(move source.positions[i])
+    }
+    for i in 0..source.uvs.len() {
+        let _ = out.uvs.push(move source.uvs[i])
+    }
+    for i in 0..source.triangles.len() {
+        let t = source.triangles[i]
+        let _ = out.triangles.push(move Triangle {
+            a: t.a + offset
+            b: t.b + offset
+            c: t.c + offset
+        })
+    }
+    out
+}
+
+fn inspect_merge(a: IndexedMesh, b: IndexedMesh) -> IndexedMesh {
+    let out = IndexedMesh.empty()
+    out = inspect_append(move out, a)
+    out = inspect_append(move out, b)
+    out.recompute_normals()
+    out
+}
+
+// Two tetrahedra sharing exactly one vertex. Each tetrahedron is closed on its
+// own, so every undirected edge is used twice and the union is watertight; the
+// shared apex carries two separate triangle fans, so the union is not manifold.
+fn inspect_pinched_tetrahedra() -> IndexedMesh {
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(move inspect_point(0.0, 0.0, 0.0))
+    let _ = m.positions.push(move inspect_point(1.0, 0.0, 0.0))
+    let _ = m.positions.push(move inspect_point(0.0, 1.0, 0.0))
+    let _ = m.positions.push(move inspect_point(0.0, 0.0, 1.0))
+    let _ = m.positions.push(move inspect_point(-1.0, 0.0, 0.0))
+    let _ = m.positions.push(move inspect_point(0.0, -1.0, 0.0))
+    let _ = m.positions.push(move inspect_point(0.0, 0.0, -1.0))
+    for _ in 0..7 {
+        let _ = m.uvs.push(move inspect_point(0.0, 0.0, 0.0))
+    }
+    // First tetrahedron: vertex 0 is the shared apex.
+    let _ = m.triangles.push(move Triangle { a: 0u32, b: 2u32, c: 1u32 })
+    let _ = m.triangles.push(move Triangle { a: 0u32, b: 1u32, c: 3u32 })
+    let _ = m.triangles.push(move Triangle { a: 0u32, b: 3u32, c: 2u32 })
+    let _ = m.triangles.push(move Triangle { a: 1u32, b: 2u32, c: 3u32 })
+    // Second tetrahedron: apex 0 again, with neighbours the first does not use, so
+    // the two shells share the apex and no edge at all.
+    let _ = m.triangles.push(move Triangle { a: 0u32, b: 5u32, c: 4u32 })
+    let _ = m.triangles.push(move Triangle { a: 0u32, b: 4u32, c: 6u32 })
+    let _ = m.triangles.push(move Triangle { a: 0u32, b: 6u32, c: 5u32 })
+    let _ = m.triangles.push(move Triangle { a: 4u32, b: 5u32, c: 6u32 })
+    m.recompute_normals()
+    m
+}
+
+// A cube with its first triangle flipped: still closed, so every undirected edge
+// is used twice, but three directed edges now repeat and their reverses vanish.
+fn inspect_flipped_cube() -> IndexedMesh {
+    let base = cube(2.0) ?? IndexedMesh.empty()
+    let out = IndexedMesh.empty()
+    out.material_id = base.material_id
+    for i in 0..base.positions.len() {
+        let _ = out.positions.push(move base.positions[i])
+    }
+    for i in 0..base.uvs.len() {
+        let _ = out.uvs.push(move base.uvs[i])
+    }
+    for i in 0..base.triangles.len() {
+        let t = base.triangles[i]
+        if i == 0 {
+            let _ = out.triangles.push(move Triangle { a: t.a, b: t.c, c: t.b })
+        } else {
+            let _ = out.triangles.push(move Triangle { a: t.a, b: t.b, c: t.c })
+        }
+    }
+    out.recompute_normals()
+    out
+}
+
+test "cube is watertight and manifold" {
+    let m = cube(2.0)?
+    assert_inspect_valid(m)
+    assert watertight(m)
+    assert manifold(m)
+    assert watertight_oriented(m)
+    let flags = object_flags(m)?
+    assert flags.0
+    assert flags.1
+}
+
+test "plane is an open sheet and therefore not watertight" {
+    let m = plane(2.0, 1u32)?
+    assert_inspect_valid(m)
+    assert !watertight(m)
+    assert !manifold(m)
+    let report = describe(m)
+    assert report.triangles == 2u64
+    assert report.boundary_edges == 4u64
+    assert report.non_manifold_edges == 0u64
+    assert !report.watertight
+    assert !report.manifold
+}
+
+test "subdivided cube stays watertight and manifold" {
+    let base = cube(2.0)?
+    let m = subdivide(base, 1u32)?
+    assert_inspect_valid(m)
+    assert m.triangles.len() == base.triangles.len() * 4
+    assert watertight(m)
+    assert manifold(m)
+    assert watertight_oriented(m)
+}
+
+test "subdivide and transform preserve watertightness" {
+    let base = cube(2.0)?
+    assert watertight(base)
+    let subdivided = subdivide(base, 1u32)?
+    let moved = transform(subdivided, inspect_point(2.0, -1.0, 0.5), inspect_point(0.0, 25.0, 0.0), inspect_point(2.0, 2.0, 2.0))
+    assert watertight(moved)
+    assert manifold(moved)
+    let scaled = transform(base, inspect_point(0.0, 0.0, 0.0), inspect_point(0.0, 0.0, 0.0), inspect_point(3.0, 1.0, 0.5))
+    assert watertight(scaled)
+    assert manifold(scaled)
+}
+
+test "capped cylinder is closed and an uncapped one is not" {
+    let capped = cylinder(1.0, 2.0, 8u32, true)?
+    assert_inspect_valid(capped)
+    assert watertight(capped)
+    assert manifold(capped)
+    let open = cylinder(1.0, 2.0, 8u32, false)?
+    assert !watertight(open)
+    assert !manifold(open)
+}
+
+test "sphere is watertight and manifold" {
+    let m = sphere(1.0, 8u32, 4u32)?
+    assert_inspect_valid(m)
+    assert watertight(m)
+    assert manifold(m)
+}
+
+// An empty mesh has no edge to be used the wrong number of times and no vertex to
+// belong to two fans, so both flags are vacuously true. That is the documented
+// behaviour of this implementation and the only sensible reading of "every edge is
+// used by exactly two triangles".
+test "empty mesh is vacuously watertight and manifold" {
+    let m = IndexedMesh.empty()
+    assert watertight(m)
+    assert manifold(m)
+    assert watertight_oriented(m)
+    let report = describe(m)
+    assert report.triangles == 0u64
+    assert report.vertices == 0u64
+    assert report.edges == 0u64
+    assert report.boundary_edges == 0u64
+    assert report.manifold
+}
+
+// Two tetrahedra welded at a single vertex: closed, so watertight, but the shared
+// vertex carries two separate fans, so not manifold. This is the fixture that
+// makes the two flags differ, built by hand right here.
+test "pinched tetrahedra are watertight but not manifold" {
+    let m = inspect_pinched_tetrahedra()
+    assert_inspect_valid(m)
+    assert m.triangles.len() == 8u64
+    assert m.positions.len() == 7u64
+    assert watertight(m)
+    assert watertight_oriented(m)
+    assert !manifold(m)
+    let report = describe(m)
+    assert report.non_manifold_edges == 0u64
+    assert report.non_manifold_vertices == 1u64
+    assert non_manifold_vertices(m) == 1u64
+    assert report.watertight
+    assert !report.manifold
+    let flags = object_flags(m)?
+    assert flags.0
+    assert !flags.1
+}
+
+// The same pinch twice, three units apart: two closed tetrahedra touching at a
+// point. The union is still watertight and still not manifold, the same way two
+// cubes welded along one edge are watertight and not manifold, and each copy
+// contributes one pinched vertex.
+test "two touching tetrahedra are watertight and not manifold" {
+    let left = inspect_pinched_tetrahedra()
+    let right = transform(inspect_pinched_tetrahedra(), inspect_point(3.0, 0.0, 0.0), inspect_point(0.0, 0.0, 0.0), inspect_point(1.0, 1.0, 1.0))
+    let merged = inspect_merge(left, right)
+    assert_inspect_valid(merged)
+    assert merged.positions.len() == 14u64
+    assert merged.triangles.len() == 16u64
+    assert watertight(merged)
+    assert !manifold(merged)
+    assert non_manifold_vertices(merged) == 2u64
+}
+
+test "subdividing a pinched mesh keeps the pinch" {
+    let m = inspect_pinched_tetrahedra()
+    let sub = subdivide(m, 1u32)?
+    assert_inspect_valid(sub)
+    assert watertight(sub)
+    assert !manifold(sub)
+    // Subdivision splits triangles but welds shared midpoints, so the shape of the
+    // surface is unchanged: exactly the same single pinched vertex remains.
+    assert non_manifold_vertices(sub) == 1u64
+}
+
+test "a flipped triangle keeps the mesh closed but not consistently oriented" {
+    let m = inspect_flipped_cube()
+    assert_inspect_valid(m)
+    assert watertight(m)
+    assert !watertight_oriented(m)
+    // Flipping one triangle tears nothing and pinches nothing: the surface is still
+    // a disk around every vertex, so only the winding flag changes.
+    assert manifold(m)
+    let report = describe(m)
+    assert report.watertight
+    assert !report.oriented
+    assert report.manifold
+}
+
+test "object flags reject a structurally invalid mesh" {
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(move inspect_point(0.0, 0.0, 0.0))
+    let _ = m.normals.push(move inspect_point(0.0, 1.0, 0.0))
+    let _ = m.uvs.push(move inspect_point(0.0, 0.0, 0.0))
+    let _ = m.triangles.push(move Triangle { a: 0u32, b: 4u32, c: 5u32 })
+    let rejected = false
+    try {
+        let _ = object_flags(m)?
+    } catch {
+        MeshError.IndexOutOfRange { at } => {
+            assert at == 0u64
+            rejected = true
+        },
+        _ => { assert false },
+    }
+    assert rejected
+}
+
+test "mesh report JSON is stable and uses formatted floats" {
+    let m = cube(2.0)?
+    let first = mesh_report_json(m)
+    let second = mesh_report_json(cube(2.0)?)
+    assert first == second
+    // Bounds go through format_f64, so a half extent prints as -1 and 1 rather than
+    // as a six-place decimal or an exponent.
+    assert first.contains("\"min_x\":-1")
+    assert first.contains("\"max_z\":1")
+    assert first.contains("\"watertight\":true")
+    assert first.contains("\"manifold\":true")
+    assert first.contains(INSPECT_SCHEMA)
+    let open = plane(2.0, 1u32)?
+    let open_json = mesh_report_json(open)
+    assert open_json.contains("\"boundary_edges\":4")
+    assert open_json.contains("\"watertight\":false")
+}
+
+test "scene report walks nodes in insertion order" {
+    let s = Scene.new(1000u64)
+    let a = Node {
+        name: "alpha"
+        parent: .None
+        transform: Transform {
+            pos: inspect_point(1.0, 0.0, 0.0)
+            rot_deg: inspect_point(0.0, 0.0, 0.0)
+            scale: inspect_point(1.0, 1.0, 1.0)
+        }
+        mesh: cube(2.0)?
+    }
+    s.add(move a)?
+    let b = Node {
+        name: "beta"
+        parent: .Some("alpha")
+        transform: Transform {
+            pos: inspect_point(0.0, 3.0, 0.0)
+            rot_deg: inspect_point(0.0, 0.0, 0.0)
+            scale: inspect_point(1.0, 1.0, 1.0)
+        }
+        mesh: plane(2.0, 1u32)?
+    }
+    s.add(move b)?
+    let first = scene_report_json(s)
+    let second = scene_report_json(s)
+    assert first == second
+    let alpha_at = first.find("\"alpha\"") ?? 0u64
+    let beta_at = first.find("\"beta\"") ?? 0u64
+    assert alpha_at < beta_at
+    assert first.contains("\"total_tris\":14")
+    assert first.contains("\"node_count\":2")
+    assert first.contains("\"watertight\":false")
+    assert first.contains("\"parent\":null")
+    let records = inspect_scene(s)
+    assert records.len() == 2u64
+    assert records[0].0 == "alpha"
+    assert records[0].1.watertight
+    assert !records[1].1.watertight
+}

@@ -1,0 +1,482 @@
+﻿namespace blender
+
+// Deterministic scene inspection: the closed-surface flags a caller needs before
+// exporting, rendering or boolean-ing a mesh, plus a stable report for one mesh or
+// a whole scene.
+//
+// Every result comes from walking Vecs in index order. No Map is used at all here:
+// edge use counts are kept in a Vec searched linearly, so no hash order can leak
+// into a result. Nothing reads a clock or a random source either, so equal inputs
+// always produce equal flags and byte-identical JSON.
+//
+// Loop style law (learned the hard way in this package): a `return` inside a `for`
+// body does not leave the function, so a predicate written as an early return in a
+// loop quietly falls through to its tail. Every scan below accumulates into a local
+// flag and returns once, outside the loop.
+
+// True when every undirected edge of `m` belongs to exactly two triangles. A quad
+// split as (a,b,c) + (a,c,d) makes the diagonal an edge of both triangles, and a
+// closed shell is exactly what remains when every other edge is shared by two
+// faces: a boundary edge is used once and a weld of three or more faces more often.
+pub fn watertight(m: IndexedMesh) -> bool {
+    let edges = inspect_edge_uses(m)
+    inspect_all_edges_twice(edges)
+}
+
+// True when every directed edge of `m` occurs exactly once, the stricter form:
+// a shell that is closed but has one triangle flipped, or two faces welded with
+// opposite winding, still uses every undirected edge twice but repeats a directed
+// edge and drops its reverse.
+pub fn watertight_oriented(m: IndexedMesh) -> bool {
+    let directed = inspect_directed_uses(m)
+    let oriented = true
+    for i in 0..directed.len() {
+        if directed[i].2 != 1 {
+            oriented = false
+        }
+    }
+    oriented
+}
+
+// True when `m` is watertight and every vertex is one connected fan: all triangles
+// through that vertex are joined to each other by edges that also pass through it.
+// A vertex whose faces form two separate fans is where a self-touching solid
+// pinches. Two cubes welded along a single edge is the canonical case: closed, so
+// watertight, but not a surface, so not manifold.
+pub fn manifold(m: IndexedMesh) -> bool {
+    let closes = watertight(m)
+    let fans = inspect_all_fans_connected(m)
+    closes && fans
+}
+
+// The two flags a caller reports for one object, in (watertight, manifold) order.
+// validate() runs first, so a mesh with an out-of-range index, a non-finite
+// component or a zero-area triangle is reported as that error instead of as a pair
+// of flags computed from geometry that is not there.
+pub fn object_flags(m: IndexedMesh) -> (bool, bool) fails { MeshError } {
+    m.validate()?
+    (watertight(m), manifold(m))
+}
+
+// Version tag for the report schema; a consumer can refuse a document it does not
+// understand instead of silently misreading it.
+pub const INSPECT_SCHEMA: str = "blender.inspect/1"
+
+// One inspection record: the flags plus the counts they are derived from, so a
+// caller can tell an open sheet (boundary edges) from a weld (an edge or a vertex
+// used the wrong number of times) without re-deriving anything.
+@derive(Copy) pub struct InspectReport {
+    pub triangles: u64
+    pub vertices: u64
+    pub edges: u64
+    pub boundary_edges: u64
+    pub non_manifold_edges: u64
+    pub non_manifold_vertices: u64
+    pub watertight: bool
+    pub oriented: bool
+    pub manifold: bool
+}
+
+pub fn describe(m: IndexedMesh) -> InspectReport {
+    let edges = inspect_edge_uses(m)
+    let boundary: u64 = 0
+    let welded: u64 = 0
+    for i in 0..edges.len() {
+        let count = edges[i].2
+        if count == 1 {
+            boundary += 1
+        } else if count != 2 {
+            welded += 1
+        }
+    }
+    let twice = inspect_all_edges_twice(edges)
+    InspectReport {
+        triangles: m.triangles.len()
+        vertices: m.positions.len()
+        edges: edges.len()
+        boundary_edges: boundary
+        non_manifold_edges: welded
+        non_manifold_vertices: inspect_pinched_vertex_count(m)
+        watertight: twice
+        oriented: watertight_oriented(m)
+        manifold: twice && inspect_all_fans_connected(m)
+    }
+}
+
+// Count of vertices whose incident triangles are not one fan. Reported on its own
+// so a report can say why manifold is false while watertight is true.
+pub fn non_manifold_vertices(m: IndexedMesh) -> u64 {
+    inspect_pinched_vertex_count(m)
+}
+
+// One record for every node of a scene, in insertion order.
+pub fn inspect_scene(s: Scene) -> Vec<(str, InspectReport)> {
+    let out = Vec.new<(str, InspectReport)>()
+    for i in 0..s.nodes.len() {
+        let record = describe(s.nodes[i].mesh)
+        let _ = out.push(move (s.nodes[i].name.clone(), record))
+    }
+    out
+}
+
+pub fn inspect_bool(flag: bool) -> str {
+    if flag { "true" } else { "false" }
+}
+
+// A JSON string literal for `name`, encoded by the shared JSON writer so escaping
+// never depends on the characters a node name happens to contain.
+fn inspect_push_name(move out: str, name: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut bytes, name)
+    out.push(bytes.to_str() ?? "")
+    out
+}
+
+fn inspect_push_report(move out: str, r: InspectReport) -> str {
+    let triangles = r.triangles
+    let vertices = r.vertices
+    let edges = r.edges
+    let boundary = r.boundary_edges
+    let welded = r.non_manifold_edges
+    let pinched = r.non_manifold_vertices
+    out.push("{\"triangles\":$triangles,\"vertices\":$vertices")
+    out.push(",\"edges\":$edges,\"boundary_edges\":$boundary")
+    out.push(",\"non_manifold_edges\":$welded,\"non_manifold_vertices\":$pinched")
+    out.push(",\"watertight\":")
+    out.push(inspect_bool(r.watertight))
+    out.push(",\"oriented\":")
+    out.push(inspect_bool(r.oriented))
+    out.push(",\"manifold\":")
+    out.push(inspect_bool(r.manifold))
+    out.push("}")
+    out
+}
+
+// JSON for one mesh. Field order is fixed here, integers print as integers, and
+// the only floats are the bounds, which go through format_f64 like every other
+// number this package writes, so repeated runs are byte-identical.
+pub fn mesh_report_json(m: IndexedMesh) -> str {
+    let out = "{\"schema\":"
+    out = inspect_push_name(move out, INSPECT_SCHEMA)
+    let box = m.aabb()
+    let min_x = format_f64(box.min.x)
+    let min_y = format_f64(box.min.y)
+    let min_z = format_f64(box.min.z)
+    let max_x = format_f64(box.max.x)
+    let max_y = format_f64(box.max.y)
+    let max_z = format_f64(box.max.z)
+    out.push(",\"bounds\":{\"min_x\":$min_x,\"min_y\":$min_y,\"min_z\":$min_z")
+    out.push(",\"max_x\":$max_x,\"max_y\":$max_y,\"max_z\":$max_z}")
+    out.push(",\"flags\":")
+    out = inspect_push_report(move out, describe(m))
+    out.push("}")
+    out
+}
+
+fn inspect_push_aabb(move out: str, box: Aabb) -> str {
+    let min_x = format_f64(box.min.x)
+    let min_y = format_f64(box.min.y)
+    let min_z = format_f64(box.min.z)
+    let max_x = format_f64(box.max.x)
+    let max_y = format_f64(box.max.y)
+    let max_z = format_f64(box.max.z)
+    out.push("{\"min\":[$min_x,$min_y,$min_z],\"max\":[$max_x,$max_y,$max_z]}")
+    out
+}
+
+// JSON for a whole scene, walking nodes in insertion order. The parent name is
+// echoed rather than resolved, so a report can be produced for a graph that
+// Scene.world_transform would reject; the graph checks stay in scene.blood.
+// World bounds are null for an invalid graph node, while overlaps uses the same
+// skip-invalid policy as Scene.overlaps.
+pub fn scene_report_json(s: Scene) -> str {
+    let out = "{\"schema\":"
+    out = inspect_push_name(move out, INSPECT_SCHEMA)
+    out.push(",\"units\":")
+    out = inspect_push_name(move out, s.units)
+    let max_tris = s.max_tris
+    let total = s.total_tris()
+    let node_count = s.nodes.len()
+    out.push(",\"max_tris\":$max_tris,\"total_tris\":$total")
+    out.push(",\"node_count\":$node_count,\"nodes\":[")
+    for i in 0..s.nodes.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let name = s.nodes[i].name.clone()
+        out.push("{\"name\":")
+        out = inspect_push_name(move out, name.clone())
+        out.push(",\"parent\":")
+        if s.nodes[i].parent is .Some(parent) {
+            out = inspect_push_name(move out, parent)
+        } else {
+            out.push("null")
+        }
+        out.push(",\"aabb\":")
+        out = inspect_push_aabb(move out, s.nodes[i].mesh.aabb())
+        out.push(",\"world_aabb\":")
+        let world = try { s.world_aabb(name)? }
+        match world {
+            .Ok(box) => {
+                out = inspect_push_aabb(move out, box)
+            },
+            .Err(_) => {
+                out.push("null")
+            },
+        }
+        out.push(",\"flags\":")
+        out = inspect_push_report(move out, describe(s.nodes[i].mesh))
+        out.push("}")
+    }
+    out.push("],\"overlaps\":[")
+    let pairs = s.overlaps()
+    for i in 0..pairs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("{\"a\":")
+        out = inspect_push_name(move out, pairs[i].0)
+        out.push(",\"b\":")
+        out = inspect_push_name(move out, pairs[i].1)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+// The undirected edge (a, b) in canonical order, so (a, b) and (b, a) share one
+// entry.
+fn inspect_edge_key(a: u32, b: u32) -> (u32, u32) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+// Index of the entry for undirected edge (a, b), or len when it is absent.
+fn inspect_find_edge(edges: Vec<(u32, u32, u64)>, a: u32, b: u32) -> u64 {
+    let key = inspect_edge_key(a, b)
+    let at = edges.len()
+    let i: u64 = 0
+    while i < edges.len() {
+        let entry = edges[i]
+        if entry.0 == key.0 && entry.1 == key.1 {
+            at = i
+            i = edges.len()
+        } else {
+            i += 1
+        }
+    }
+    at
+}
+
+// Record one use of the undirected edge (a, b), bumping the count when the edge is
+// already present. The Vec comes back so the caller reassigns it.
+fn inspect_add_edge(move edges: Vec<(u32, u32, u64)>, a: u32, b: u32) -> Vec<(u32, u32, u64)> {
+    let at = inspect_find_edge(edges, a, b)
+    if at < edges.len() {
+        let entry = edges[at]
+        edges[at] = (entry.0, entry.1, entry.2 + 1)
+    } else {
+        let key = inspect_edge_key(a, b)
+        let _ = edges.push(move (key.0, key.1, 1))
+    }
+    edges
+}
+
+fn inspect_find_directed(directed: Vec<(u32, u32, u64)>, a: u32, b: u32) -> u64 {
+    let at = directed.len()
+    let i: u64 = 0
+    while i < directed.len() {
+        let entry = directed[i]
+        if entry.0 == a && entry.1 == b {
+            at = i
+            i = directed.len()
+        } else {
+            i += 1
+        }
+    }
+    at
+}
+
+fn inspect_add_directed(move directed: Vec<(u32, u32, u64)>, a: u32, b: u32) -> Vec<(u32, u32, u64)> {
+    let at = inspect_find_directed(directed, a, b)
+    if at < directed.len() {
+        let entry = directed[at]
+        directed[at] = (entry.0, entry.1, entry.2 + 1)
+    } else {
+        let _ = directed.push(move (a, b, 1))
+    }
+    directed
+}
+
+// Every undirected edge with its number of uses, ordered by first appearance while
+// walking triangles. Every predicate here reads these same counts.
+fn inspect_edge_uses(m: IndexedMesh) -> Vec<(u32, u32, u64)> {
+    let edges = Vec.new<(u32, u32, u64)>()
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        edges = inspect_add_edge(move edges, t.a, t.b)
+        edges = inspect_add_edge(move edges, t.b, t.c)
+        edges = inspect_add_edge(move edges, t.c, t.a)
+    }
+    edges
+}
+
+fn inspect_directed_uses(m: IndexedMesh) -> Vec<(u32, u32, u64)> {
+    let directed = Vec.new<(u32, u32, u64)>()
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        directed = inspect_add_directed(move directed, t.a, t.b)
+        directed = inspect_add_directed(move directed, t.b, t.c)
+        directed = inspect_add_directed(move directed, t.c, t.a)
+    }
+    directed
+}
+
+fn inspect_all_edges_twice(edges: Vec<(u32, u32, u64)>) -> bool {
+    let twice = true
+    for i in 0..edges.len() {
+        if edges[i].2 != 2 {
+            twice = false
+        }
+    }
+    twice
+}
+
+// The k-th corner (0, 1 or 2) of triangle index i.
+fn inspect_triangle_vertex(m: IndexedMesh, i: u64, k: u64) -> u32 {
+    let t = m.triangles[i]
+    if k == 0 {
+        t.a
+    } else if k == 1 {
+        t.b
+    } else {
+        t.c
+    }
+}
+
+// The corner after k around the triangle, cyclically.
+fn inspect_next_corner(k: u64) -> u64 {
+    (k + 1) % 3
+}
+
+// The corner two steps after k around the triangle, i.e. one step before it.
+fn inspect_prev_corner(k: u64) -> u64 {
+    (k + 2) % 3
+}
+
+// True when corner k of triangle i is vertex v.
+fn inspect_triangle_has(m: IndexedMesh, i: u64, k: u64, v: u32) -> bool {
+    inspect_triangle_vertex(m, i, k) == v
+}
+
+// The index of the corner of triangle i that is vertex v, or 3 when v is not one
+// of its corners. Every valid triangle names each corner once, so the first match
+// is the only match.
+fn inspect_corner_of(m: IndexedMesh, i: u64, v: u32) -> u64 {
+    let t = m.triangles[i]
+    let first = t.a
+    let second = t.b
+    let third = t.c
+    if first == v {
+        0
+    } else if second == v {
+        1
+    } else if third == v {
+        2
+    } else {
+        3
+    }
+}
+
+// The two vertices of triangle i other than v, in order around the triangle. That
+// pair is the footprint the triangle contributes to the fan around v.
+fn inspect_footprint(m: IndexedMesh, i: u64, v: u32) -> (u32, u32) {
+    let corner = inspect_corner_of(m, i, v)
+    let first = inspect_triangle_vertex(m, i, inspect_next_corner(corner))
+    let second = inspect_triangle_vertex(m, i, inspect_prev_corner(corner))
+    (first, second)
+}
+
+// True when triangles `current` and `other` share an edge that passes through v,
+// which is exactly the edge-to-edge link that joins two faces of one fan. The
+// shared edge is the undirected pair {v, u} for some u, so the test is that each
+// triangle's footprint contains a vertex the other's also contains.
+fn inspect_fan_step(m: IndexedMesh, current: u64, other: u64, v: u32) -> bool {
+    let left = inspect_footprint(m, current, v)
+    let right = inspect_footprint(m, other, v)
+    left.0 == right.0 || left.0 == right.1 || left.1 == right.0 || left.1 == right.1
+}
+
+// Every triangle that uses vertex v, in ascending triangle order.
+fn inspect_incident_fan(m: IndexedMesh, v: u32) -> Vec<u64> {
+    let fan = Vec.new<u64>()
+    for i in 0..m.triangles.len() {
+        if inspect_corner_of(m, i, v) < 3 {
+            let _ = fan.push(move i)
+        }
+    }
+    fan
+}
+
+
+// True when all triangles through v form one fan. Two triangles are neighbours
+// around v when they are the two uses of the same undirected edge through v, so
+// the walk crosses those links from the lowest incident triangle and every
+// triangle must be reached that way. Two shells welded at v (two cubes sharing one
+// edge) leave the other shell's triangles unreachable, which is the non-manifold
+// case this flag exists for.
+fn inspect_fan_connected(m: IndexedMesh, v: u32) -> bool {
+    let fan = inspect_incident_fan(m, v)
+    let reached = Vec.new<bool>()
+    for _ in 0..fan.len() {
+        let _ = reached.push(move false)
+    }
+    let queue = Vec.new<u64>()
+    if fan.len() > 0 {
+        reached[0] = true
+        let _ = queue.push(move 0u64)
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let position = queue[head]
+        head += 1
+        let current = fan[position]
+        for j in 0..fan.len() {
+            if !reached[j] {
+                if inspect_fan_step(m, current, fan[j], v) {
+                    reached[j] = true
+                    let _ = queue.push(move j)
+                }
+            }
+        }
+    }
+    let connected = true
+    for j in 0..reached.len() {
+        if !reached[j] {
+            connected = false
+        }
+    }
+    connected
+}
+
+// Every vertex in 0..positions.len() whose incident triangles are one fan. A vertex
+// with no triangle at all is vacuously connected, which is why an empty mesh is
+// both watertight and manifold.
+fn inspect_all_fans_connected(m: IndexedMesh) -> bool {
+    let fans = true
+    for v in 0..m.positions.len() {
+        if !inspect_fan_connected(m, v.to_u32()) {
+            fans = false
+        }
+    }
+    fans
+}
+
+fn inspect_pinched_vertex_count(m: IndexedMesh) -> u64 {
+    let count: u64 = 0
+    for v in 0..m.positions.len() {
+        if !inspect_fan_connected(m, v.to_u32()) {
+            count += 1
+        }
+    }
+    count
+}

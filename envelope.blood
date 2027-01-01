@@ -1,0 +1,141 @@
+namespace blender
+
+// Deterministic JSON envelope shared by every CLI verb and the JSON-RPC surface.
+// Strings are threaded by value: helpers take `move out: str` and return it, which
+// is the same pattern export_obj.blood uses. No Map/Set iteration participates, so
+// identical input always produces byte-identical output.
+
+@derive(Copy, Show) pub enum ErrorKind {
+    Usage
+    NotFound
+    DuplicateName
+    BudgetExceeded
+    InvalidMesh
+    InvalidScene
+    Io
+}
+
+pub fn ErrorKind.code(k: ErrorKind) -> str {
+    match k {
+        .Usage => "usage"
+        .NotFound => "not_found"
+        .DuplicateName => "duplicate_name"
+        .BudgetExceeded => "budget_exceeded"
+        .InvalidMesh => "invalid_mesh"
+        .InvalidScene => "invalid_scene"
+        .Io => "io"
+    }
+}
+
+// 2 is reserved for usage errors so an agent can tell "called wrong" from "failed".
+pub fn ErrorKind.exit_code(k: ErrorKind) -> u8 {
+    match k {
+        .Usage => 2
+        _ => 1
+    }
+}
+
+pub struct EnvelopeError {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+// Escape a string for inclusion inside JSON double quotes, using the standard
+// library escaper so envelope and snapshot output agree byte for byte.
+pub fn json_escape(s: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut bytes, s)
+    let encoded = bytes.to_str() ?? ""
+    // std.json.push_str includes the surrounding quotes; strip them so callers can
+    // choose where to place them.
+    if encoded.len() >= 2 {
+        encoded[1..encoded.len() - 1].clone()
+    } else {
+        ""
+    }
+}
+
+fn env_push_json_string(move out: str, s: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut bytes, s)
+    out.push(bytes.to_str() ?? "\"\"")
+    out
+}
+
+pub fn envelope_ok(data: str, scene_summary: str) -> str {
+    let out = "{\"ok\":true,\"data\":"
+    out.push(data)
+    out.push(",\"error\":null,\"scene_summary\":")
+    out.push(scene_summary)
+    out.push("}")
+    out
+}
+
+pub fn envelope_err(e: EnvelopeError, scene_summary: str) -> str {
+    let out = "{\"ok\":false,\"data\":null,\"error\":{\"code\":"
+    out = env_push_json_string(move out, ErrorKind.code(e.kind))
+    out.push(",\"message\":")
+    out = env_push_json_string(move out, e.message)
+    out.push("},\"scene_summary\":")
+    out.push(scene_summary)
+    out.push("}")
+    out
+}
+
+// Ordered JSON object builder. Members are kept in a Vec in insertion order so
+// field order never depends on hashing or on any map implementation.
+pub struct JsonObject {
+    members: Vec<str>
+}
+
+pub fn JsonObject.new() -> JsonObject {
+    JsonObject { members: Vec.new<str>() }
+}
+
+fn json_member(key: str, raw_value: str) -> str {
+    let out = ""
+    out = env_push_json_string(move out, key)
+    out.push(":")
+    out.push(raw_value)
+    out
+}
+
+pub fn JsonObject.put_raw(move o: JsonObject, key: str, raw_value: str) -> JsonObject {
+    let _ = o.members.push(move json_member(key, raw_value))
+    o
+}
+
+pub fn JsonObject.put_str(move o: JsonObject, key: str, value: str) -> JsonObject {
+    let rendered = ""
+    rendered = env_push_json_string(move rendered, value)
+    o.put_raw(key, rendered)
+}
+
+pub fn JsonObject.put_bool(move o: JsonObject, key: str, value: bool) -> JsonObject {
+    let rendered = if value { "true" } else { "false" }
+    o.put_raw(key, rendered)
+}
+
+pub fn JsonObject.put_u64(move o: JsonObject, key: str, value: u64) -> JsonObject {
+    let rendered = ""
+    std.text.push_u64(mut rendered, value)
+    o.put_raw(key, rendered)
+}
+
+pub fn JsonObject.put_f64(move o: JsonObject, key: str, value: f64) -> JsonObject {
+    o.put_raw(key, format_f64(value))
+}
+
+pub fn JsonObject.finish(o: JsonObject) -> str {
+    let out = "{"
+    let i: u64 = 0
+    while i < o.members.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(o.members[i])
+        i += 1
+    }
+    out.push("}")
+    out
+}

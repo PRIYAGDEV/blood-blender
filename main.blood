@@ -1,13 +1,465 @@
 namespace blender
 
-pub fn greet() -> str {
-    "hello from blender\n"
+// Command line interface for blood-blender.
+//
+// Every verb accepts `--json`. Under `--json` the envelope is ALWAYS printed to
+// stdout, including on failure, so an agent never has to guess whether output was
+// truncated. Exit codes: 0 success, 1 operational failure, 2 usage error.
+//
+// The scene persists at <dir>/scene.json so separate invocations share state.
+// `main` provides std.sys.Host, which supplies Fs, Stdio and Env in one layer.
+// Blood idiom used throughout: locals are mutable, so `let out = ""` then
+// `out.push(...)` appends in place; a callee that mutates its argument is called
+// with `mut` at the call site (`f(mut x)`), and the dot receiver is automatic.
+
+pub const SCENE_FILE: str = "scene.json"
+
+const VERBS: str = "new add op inspect snapshot rollback render export serve"
+
+fn zero3() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+fn one3() -> Vec3 {
+    Vec3 { x: 1.0, y: 1.0, z: 1.0 }
 }
 
-test "greets" {
-    assert greet() == "hello from blender\n"
+fn default_transform() -> Transform {
+    Transform { pos: zero3(), rot_deg: zero3(), scale: one3() }
+}
+
+// Split "a,b,c" into a Vec3. Returns None when the shape is wrong.
+fn parse_vec3(text: str) -> Option<Vec3> {
+    let parts = text.split(",")
+    if parts.len() != 3 {
+        return .None
+    }
+    let x = std.num.parse_f64(parts[0].trim()) ?? 0.0
+    let y = std.num.parse_f64(parts[1].trim()) ?? 0.0
+    let z = std.num.parse_f64(parts[2].trim()) ?? 0.0
+    .Some(Vec3 { x, y, z })
+}
+
+// `key=value` options kept in insertion order.
+pub struct Options {
+    pub keys: Vec<str>
+    pub values: Vec<str>
+}
+
+pub fn Options.new() -> Options {
+    Options { keys: Vec.new<str>(), values: Vec.new<str>() }
+}
+
+pub fn Options.get(o: Options, key: str) -> Option<str> {
+    let i: u64 = 0
+    let found = .None
+    while i < o.keys.len() {
+        if o.keys[i] == key {
+            found = .Some(o.values[i].clone())
+        }
+        i += 1
+    }
+    found
+}
+
+pub fn Options.num(o: Options, key: str, fallback: f64) -> f64 {
+    let found = o.get(key)
+    if found is .Some(text) {
+        std.num.parse_f64(text.trim()) ?? fallback
+    } else {
+        fallback
+    }
+}
+
+pub fn Options.uint(o: Options, key: str, fallback: u64) -> u64 {
+    let found = o.get(key)
+    if found is .Some(text) {
+        std.num.parse_u64(text.trim()) ?? fallback
+    } else {
+        fallback
+    }
+}
+
+pub fn Options.vec3(o: Options, key: str, fallback: Vec3) -> Vec3 {
+    let found = o.get(key)
+    if found is .Some(text) {
+        parse_vec3(text) ?? fallback
+    } else {
+        fallback
+    }
+}
+
+pub struct Cli {
+    pub positional: Vec<str>
+    pub opts: Options
+    pub json: bool
+    pub dir: str
+    pub max_tris: u64
+}
+
+fn parse_args(args: Vec<str>) -> Cli {
+    let positional = Vec.new<str>()
+    let keys = Vec.new<str>()
+    let values = Vec.new<str>()
+    let json = false
+    let dir = "."
+    let max_tris = DEFAULT_MAX_TRIS
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            json = true
+        } else if a == "--dir" && i + 1 < args.len() {
+            i += 1
+            dir = args[i].clone()
+        } else if a == "--max-tris" && i + 1 < args.len() {
+            i += 1
+            max_tris = std.num.parse_u64(args[i].trim()) ?? DEFAULT_MAX_TRIS
+        } else if a.starts_with("--") {
+            let body = a[2..a.len()].clone()
+            if body.contains("=") {
+                let parts = body.split("=")
+                let _ = keys.push(move parts[0].clone())
+                let value = if parts.len() > 1 { parts[1].clone() } else { "" }
+                let _ = values.push(move value)
+            } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                i += 1
+                let _ = keys.push(move body)
+                let _ = values.push(move args[i].clone())
+            } else {
+                let _ = keys.push(move body)
+                let _ = values.push(move "true")
+            }
+        } else if a.contains("=") {
+            // Operation parameters use the documented bare form: `pos=1,0,0`.
+            // They are options, not positional arguments, even without `--`.
+            let parts = a.split("=")
+            let _ = keys.push(move parts[0].clone())
+            let value = if parts.len() > 1 { parts[1].clone() } else { "" }
+            let _ = values.push(move value)
+        } else {
+            let _ = positional.push(move a.clone())
+        }
+        i += 1
+    }
+    Cli { positional, opts: Options { keys, values }, json, dir, max_tris }
+}
+
+fn scene_path(dir: str) -> str {
+    let out = dir.clone()
+    if !out.ends_with("/") && !out.ends_with("\\") {
+        out.push("/")
+    }
+    out.push(SCENE_FILE)
+    out
+}
+
+fn load_scene(dir: str, max_tris: u64) -> Scene needs { std.sys.Fs } fails { SceneError, std.sys.IoError, std.Malformed } {
+    let path = scene_path(dir)
+    if !(std.sys.Fs.exists(path)?) {
+        return Scene.new(max_tris)
+    }
+    let text = std.sys.Fs.read_text(path)?
+    scene_from_json(text)?
+}
+
+fn save_scene(dir: str, s: Scene) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(scene_path(dir), scene_to_json(s))?
+}
+
+fn summary_json(s: Scene) -> str {
+    let o = JsonObject.new()
+    let o = o.put_u64("objects", s.nodes.len())
+    let o = o.put_u64("total_tris", s.total_tris())
+    let o = o.put_u64("max_tris", s.max_tris)
+    o.finish()
+}
+
+fn emit(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text))?
+    std.sys.Stdio.write_out(std.bytes.of_str("\n"))?
+}
+
+// Print the failure envelope (or plain text) and return the process exit code.
+// A broken stdout cannot change the exit code, so an IoError while reporting is
+// handled explicitly and the original failure code is still returned.
+fn fail_with(kind: ErrorKind, message: str, json: bool, summary: str) -> u8 needs { std.sys.Stdio } {
+    let reported = try {
+        if json {
+            let e = EnvelopeError { kind, message: message.clone() }
+            emit(envelope_err(e, summary))?
+        } else {
+            emit("error [${ErrorKind.code(kind)}]: $message")?
+        }
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+    ErrorKind.exit_code(kind)
+}
+
+fn ok_with(data: str, json: bool, summary: str) -> u8 needs { std.sys.Stdio } {
+    let delivered = false
+    let reported = try {
+        if json {
+            emit(envelope_ok(data, summary))?
+        } else {
+            emit(data)?
+        }
+        delivered = true
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+    // The operation succeeded but its result could not be reported.
+    if delivered { 0 } else { ErrorKind.exit_code(.Io) }
+}
+
+fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError } {
+    if kind == "cube" {
+        cube(o.num("size", 2.0))?
+    } else if kind == "sphere" {
+        sphere(o.num("radius", 1.0), o.uint("segments", 24).to_u32(), o.uint("rings", 12).to_u32())?
+    } else if kind == "cylinder" {
+        cylinder(o.num("radius", 1.0), o.num("height", 2.0), o.uint("segments", 24).to_u32(), true)?
+    } else if kind == "plane" {
+        plane(o.num("size", 2.0), o.uint("divisions", 1).to_u32())?
+    } else {
+        fail .BudgetExceeded { wanted: 0, cap: 0 }
+    }
+}
+
+fn run_add(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 2 {
+        return fail_with(.Usage, "add needs a primitive: add cube|sphere|cylinder|plane --name N", cli.json, "null")
+    }
+    let kind = cli.positional[1].clone()
+    let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "plane"
+    if !known {
+        return fail_with(.Usage, "unknown primitive '$kind'. expected cube, sphere, cylinder or plane", cli.json, "null")
+    }
+    let name = cli.opts.get("name") ?? kind.clone()
+    let mesh = make_primitive(kind, cli.opts) catch {
+        _ => return fail_with(.InvalidMesh, "could not build primitive '$kind'", cli.json, "null")
+    }
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let node = Node { name: name.clone(), parent: .None, transform: default_transform(), mesh }
+    let added = try { s.add(node)? }
+    match added {
+        .Err(.DuplicateName { .. }) => fail_with(.DuplicateName, "an object named '$name' already exists", cli.json, "null"),
+        .Err(.BudgetExceeded { wanted, cap }) => fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+        .Err(_) => fail_with(.InvalidScene, "could not add object '$name'", cli.json, "null"),
+        .Ok(()) => {
+            save_scene(cli.dir, s) catch {
+                _ => return fail_with(.Io, "could not save scene", cli.json, "null")
+            }
+            let summary = summary_json(s)
+            ok_with("{\"added\":\"$name\"}", cli.json, summary)
+        },
+    }
+}
+
+fn run_new(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let s = Scene.new(cli.max_tris)
+    save_scene(cli.dir, s) catch {
+        _ => return fail_with(.Io, "could not create scene file", cli.json, "null")
+    }
+    ok_with("{\"created\":true}", cli.json, summary_json(s))
+}
+
+fn run_inspect(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let report = scene_report_json(s)
+    ok_with(report, cli.json, summary_json(s))
+}
+
+fn run_export(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out = cli.opts.get("out") ?? "out.obj"
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let text = export_scene_obj(s) catch {
+        _ => return fail_with(.InvalidScene, "could not export scene", cli.json, "null")
+    }
+    std.sys.write_text(out, text) catch {
+        _ => return fail_with(.Io, "could not write '$out'", cli.json, "null")
+    }
+    ok_with("{\"exported\":\"$out\"}", cli.json, summary_json(s))
+}
+
+fn parse_view(text: str) -> Option<View> {
+    if text == "front" {
+        .Some(.Front)
+    } else if text == "side" {
+        .Some(.Side)
+    } else if text == "top" {
+        .Some(.Top)
+    } else if text == "iso" {
+        .Some(.Iso)
+    } else {
+        .None
+    }
+}
+
+fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let view_text = cli.opts.get("view") ?? "iso"
+    let view = parse_view(view_text) ?? {
+        return fail_with(.Usage, "unknown view '$view_text'. expected front, side, top or iso", cli.json, "null")
+    }
+    let out = cli.opts.get("out") ?? "render.png"
+    let width = cli.opts.uint("width", 512).to_u32()
+    let height = cli.opts.uint("height", 512).to_u32()
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let png = render_png(s, view, width, height) catch {
+        _ => return fail_with(.InvalidMesh, "could not render scene", cli.json, "null")
+    }
+    std.sys.Fs.write(out, png) catch {
+        _ => return fail_with(.Io, "could not write '$out'", cli.json, "null")
+    }
+    ok_with("{\"rendered\":\"$out\",\"view\":\"$view_text\"}", cli.json, summary_json(s))
+}
+
+// Apply one operation to the named object, replacing its mesh in place.
+fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError } {
+    let index = s.find(target) ?? {
+        fail .NotFound { name: target.clone() }
+    }
+    let node = s.nodes[index]
+    let local = node.mesh
+    let updated = if op == "transform" {
+        transform(local, o.vec3("pos", node.transform.pos), o.vec3("rot", Vec3 { x: 0.0, y: 0.0, z: 0.0 }), o.vec3("scale", Vec3 { x: 1.0, y: 1.0, z: 1.0 }))
+    } else if op == "extrude" {
+        extrude(local, o.num("distance", 0.1))?
+    } else if op == "subdivide" {
+        subdivide(local, o.uint("levels", 1).to_u32())?
+    } else {
+        bevel(local, o.num("amount", 0.05))?
+    }
+    let replaced = Node {
+        name: node.name.clone()
+        parent: node.parent.clone()
+        transform: node.transform
+        mesh: updated
+    }
+    s.nodes[index] = replaced
+    s
+}
+
+fn render_name_list(names: Vec<str>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < names.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("\"")
+        out.push(json_escape(names[i]))
+        out.push("\"")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn run_op(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 3 {
+        return fail_with(.Usage, "op needs a target and an operation", cli.json, "null")
+    }
+    let target = cli.positional[1].clone()
+    let op = cli.positional[2].clone()
+    let known = op == "transform" || op == "extrude" || op == "subdivide" || op == "bevel"
+    if !known {
+        return fail_with(.Usage, "unknown operation '$op'. expected transform, extrude, subdivide or bevel", cli.json, "null")
+    }
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let updated = apply_op(move s, target, op, cli.opts) catch {
+        SceneError.NotFound { .. } => return fail_with(.NotFound, "no object named '$target'", cli.json, "null"),
+        SceneError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+        _ => return fail_with(.InvalidMesh, "could not apply '$op' to '$target'", cli.json, "null"),
+    }
+    let budget = try { updated.check_budget()? }
+    match budget {
+        .Err(.BudgetExceeded { wanted, cap }) => fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+        _ => {
+            save_scene(cli.dir, updated) catch {
+                _ => return fail_with(.Io, "could not save scene", cli.json, "null")
+            }
+            ok_with("{\"object\":\"$target\",\"op\":\"$op\"}", cli.json, summary_json(updated))
+        },
+    }
+}
+
+fn run_snapshot(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 2 {
+        return fail_with(.Usage, "snapshot needs a name, or 'snapshot list'", cli.json, "null")
+    }
+    let name = cli.positional[1].clone()
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    if name == "list" {
+        let names = snapshot_list(cli.dir) catch {
+            _ => return fail_with(.Io, "could not list snapshots", cli.json, "null")
+        }
+        ok_with(render_name_list(names), cli.json, summary_json(s))
+    } else {
+        snapshot_write(cli.dir, name, s) catch {
+            _ => return fail_with(.DuplicateName, "could not write snapshot '$name'", cli.json, "null")
+        }
+        ok_with("{\"snapshot\":\"$name\"}", cli.json, summary_json(s))
+    }
+}
+
+fn run_rollback(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 2 {
+        return fail_with(.Usage, "rollback needs a snapshot name", cli.json, "null")
+    }
+    let name = cli.positional[1].clone()
+    let restored = snapshot_read(cli.dir, name) catch {
+        _ => return fail_with(.NotFound, "no snapshot named '$name'", cli.json, "null")
+    }
+    save_scene(cli.dir, restored) catch {
+        _ => return fail_with(.Io, "could not restore snapshot '$name'", cli.json, "null")
+    }
+    ok_with("{\"restored\":\"$name\"}", cli.json, summary_json(restored))
+}
+
+fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() == 0 {
+        return fail_with(.Usage, "no verb given. verbs: $VERBS", cli.json, "null")
+    }
+    let verb = cli.positional[0].clone()
+    if verb == "new" {
+        run_new(cli)
+    } else if verb == "add" {
+        run_add(cli)
+    } else if verb == "inspect" {
+        run_inspect(cli)
+    } else if verb == "export" {
+        run_export(cli)
+    } else if verb == "op" {
+        run_op(cli)
+    } else if verb == "snapshot" {
+        run_snapshot(cli)
+    } else if verb == "rollback" {
+        run_rollback(cli)
+    } else if verb == "render" {
+        run_render(cli)
+    } else {
+        fail_with(.Usage, "unknown verb '$verb'. verbs: $VERBS", cli.json, "null")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cli = parse_args(args)
+        dispatch(cli)
+    }
 }

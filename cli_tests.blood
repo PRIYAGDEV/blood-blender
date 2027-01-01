@@ -1,0 +1,64 @@
+namespace blender
+
+// Tests for CLI argument parsing and the inspection fields an agent relies on.
+
+fn args_of(items: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..items.len() {
+        let _ = out.push(move items[i].clone())
+    }
+    out
+}
+
+test "bare operation parameters are options not positionals" {
+    let cli = parse_args(args_of(["op", "cube1", "transform", "pos=1,0,0", "levels=2", "--json"]))
+    assert cli.positional.len() == 3
+    assert cli.positional[0] == "op"
+    assert cli.positional[1] == "cube1"
+    assert cli.positional[2] == "transform"
+    assert cli.json
+    assert cli.opts.get("pos") == .Some("1,0,0")
+    assert cli.opts.get("levels") == .Some("2")
+    let pos = cli.opts.vec3("pos", Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    assert approx(pos.x, 1.0, 0.000000001)
+    assert approx(pos.y, 0.0, 0.000000001)
+    assert approx(pos.z, 0.0, 0.000000001)
+}
+
+test "long options and directory are parsed" {
+    let cli = parse_args(args_of(["add", "cube", "--name", "box", "--size=3", "--dir", "scene", "--max-tris", "500"]))
+    assert cli.positional.len() == 2
+    assert cli.dir == "scene"
+    assert cli.max_tris == 500
+    assert cli.opts.get("name") == .Some("box")
+    assert cli.opts.num("size", 2.0) == 3.0
+}
+
+test "missing option values use their fallbacks" {
+    let o = Options.new()
+    assert o.num("missing", 2.5) == 2.5
+    assert o.uint("missing", 17) == 17
+    assert o.get("missing") == .None
+    let fallback = Vec3 { x: 4.0, y: 5.0, z: 6.0 }
+    let got = o.vec3("missing", fallback)
+    assert approx(got.x, 4.0, 0.000000001)
+    assert approx(got.y, 5.0, 0.000000001)
+    assert approx(got.z, 6.0, 0.000000001)
+}
+
+test "scene report includes aabb and overlap warnings" {
+    let s = Scene.new(200000)
+    s.add(Node { name: "cube1", parent: .None, transform: Transform { pos: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }, mesh: cube(2.0)? })?
+    s.add(Node { name: "cyl1", parent: .None, transform: Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }, mesh: cylinder(0.8, 3.0, 12u32, true)? })?
+    let pairs = s.overlaps()
+    assert pairs.len() == 1
+    assert pairs[0].0 == "cube1"
+    assert pairs[0].1 == "cyl1"
+    let report = scene_report_json(s)
+    assert report.contains("\"aabb\":")
+    assert report.contains("\"world_aabb\":")
+    assert report.contains("\"overlaps\":[{\"a\":\"cube1\",\"b\":\"cyl1\"}]")
+    let cube_box = s.world_aabb("cube1")?
+    assert approx(cube_box.min.x, 0.0, 0.000000001)
+    assert approx(cube_box.max.x, 2.0, 0.000000001)
+}

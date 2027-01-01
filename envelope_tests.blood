@@ -1,0 +1,71 @@
+namespace blender
+
+// Tests for the deterministic JSON envelope.
+
+test "error kind codes are stable and distinct" {
+    assert ErrorKind.code(.Usage) == "usage"
+    assert ErrorKind.code(.NotFound) == "not_found"
+    assert ErrorKind.code(.DuplicateName) == "duplicate_name"
+    assert ErrorKind.code(.BudgetExceeded) == "budget_exceeded"
+    assert ErrorKind.code(.InvalidMesh) == "invalid_mesh"
+    assert ErrorKind.code(.InvalidScene) == "invalid_scene"
+    assert ErrorKind.code(.Io) == "io"
+}
+
+test "usage errors exit 2 and everything else exits 1" {
+    assert ErrorKind.exit_code(.Usage) == 2
+    assert ErrorKind.exit_code(.NotFound) == 1
+    assert ErrorKind.exit_code(.DuplicateName) == 1
+    assert ErrorKind.exit_code(.BudgetExceeded) == 1
+    assert ErrorKind.exit_code(.InvalidMesh) == 1
+    assert ErrorKind.exit_code(.InvalidScene) == 1
+    assert ErrorKind.exit_code(.Io) == 1
+}
+
+test "envelope_ok wraps data and summary" {
+    let text = envelope_ok("{\"a\":1}", "null")
+    assert text == "{\"ok\":true,\"data\":{\"a\":1},\"error\":null,\"scene_summary\":null}"
+}
+
+test "envelope_err reports code and escapes the message" {
+    let e = EnvelopeError { kind: .NotFound, message: "no \"node\" here\nline2" }
+    let text = envelope_err(e, "null")
+    assert text.contains("\"ok\":false")
+    assert text.contains("\"code\":\"not_found\"")
+    assert text.contains("no \\\"node\\\" here\\nline2")
+    assert text.contains("\"data\":null")
+}
+
+test "json_escape leaves ordinary text untouched" {
+    assert json_escape("plain-text_123") == "plain-text_123"
+}
+
+test "json_escape escapes quotes backslashes and controls" {
+    assert json_escape("a\"b") == "a\\\"b"
+    assert json_escape("a\\b") == "a\\\\b"
+    assert json_escape("a\nb") == "a\\nb"
+    assert json_escape("a\tb") == "a\\tb"
+}
+
+test "json object preserves insertion order" {
+    let o = JsonObject.new()
+    let o = o.put_str("name", "cube1")
+    let o = o.put_u64("tris", 12)
+    let o = o.put_bool("watertight", true)
+    let text = o.finish()
+    assert text == "{\"name\":\"cube1\",\"tris\":12,\"watertight\":true}"
+}
+
+test "json object rendering is deterministic" {
+    let build = JsonObject.new()
+    let first = build.put_f64("x", 1.5).put_raw("nested", "{\"k\":1}").finish()
+    let build2 = JsonObject.new()
+    let second = build2.put_f64("x", 1.5).put_raw("nested", "{\"k\":1}").finish()
+    assert first == second
+}
+
+test "json object escapes string values" {
+    let o = JsonObject.new()
+    let text = o.put_str("k", "v\"w").finish()
+    assert text == "{\"k\":\"v\\\"w\"}"
+}
