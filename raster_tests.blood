@@ -135,3 +135,19 @@ test "camera directions and projection stay inside fixed margin" {
         assert screen.y <= 128.0 * (1.0 - CAMERA_MARGIN) + 0.000001
     }
 }
+
+test "raster truecolor materials preserve dominant rgb channels deterministically" {
+    let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let red_id = 16777216u32 + 16711680u32
+    let green_id = 16777216u32 + 65280u32
+    let blue_id = 16777216u32 + 255u32
+    let red = shaded_pixel(normal, 1.0, red_id)
+    let green = shaded_pixel(normal, 1.0, green_id)
+    let blue = shaded_pixel(normal, 1.0, blue_id)
+    assert red.0 > red.1 && red.0 > red.2
+    assert green.1 > green.0 && green.1 > green.2
+    assert blue.2 > blue.0 && blue.2 > blue.1
+    assert red == shaded_pixel(normal, 1.0, red_id)
+    assert green == shaded_pixel(normal, 1.0, green_id)
+    assert blue == shaded_pixel(normal, 1.0, blue_id)
+}

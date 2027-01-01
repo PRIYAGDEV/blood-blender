@@ -163,8 +163,25 @@ fn load_scene(dir: str, max_tris: u64) -> Scene needs { std.sys.Fs } fails { Sce
     scene_from_json(text)?
 }
 
+fn load_scene_ok(dir: str, max_tris: u64) -> Option<Scene> needs { std.sys.Fs } {
+    let result: Option<Scene> = try { load_scene(dir, max_tris)? }
+    result
+}
+
 fn save_scene(dir: str, s: Scene) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.write_text(scene_path(dir), scene_to_json(s))?
+    std.sys.Fs.make_dir_all(dir)?
+    let path = scene_path(dir)
+    let temporary = "$path.tmp"
+    std.sys.write_text(temporary, scene_to_json(s))?
+    std.sys.Fs.rename(temporary, path)?
+}
+
+fn make_parent_dirs(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(parent) {
+        if parent != "" && parent != "." {
+            std.sys.Fs.make_dir_all(parent.to_owned())?
+        }
+    }
 }
 
 fn summary_json(s: Scene) -> str {
@@ -283,15 +300,21 @@ fn run_add(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
-    let node = Node { name: name.clone(), parent: .None, transform: default_transform(), mesh }
+    let transform = Transform {
+        pos: cli.opts.vec3("pos", zero3())
+        rot_deg: cli.opts.vec3("rot", zero3())
+        scale: cli.opts.vec3("scale", one3())
+    }
+    let node = Node { name: name.clone(), parent: .None, transform, mesh }
+    let before_text = scene_to_json(s)
     let added = try { s.add(node)? }
     match added {
         .Err(.DuplicateName { .. }) => fail_with(.DuplicateName, "an object named '$name' already exists", cli.json, "null"),
         .Err(.BudgetExceeded { wanted, cap }) => fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
         .Err(_) => fail_with(.InvalidScene, "could not add object '$name'", cli.json, "null"),
         .Ok(()) => {
-            save_scene(cli.dir, s) catch {
-                _ => return fail_with(.Io, "could not save scene", cli.json, "null")
+            if !commit_scene_ok(cli.dir, move before_text, s) {
+                return fail_with(.Io, "could not save scene", cli.json, "null")
             }
             let summary = summary_json(s)
             ok_with("{\"added\":\"$name\"}", cli.json, summary)
@@ -300,9 +323,13 @@ fn run_add(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 fn run_new(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let before = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let before_text = scene_to_json(before)
     let s = Scene.new(cli.max_tris)
-    save_scene(cli.dir, s) catch {
-        _ => return fail_with(.Io, "could not create scene file", cli.json, "null")
+    if !commit_scene_ok(cli.dir, move before_text, s) {
+        return fail_with(.Io, "could not create scene file", cli.json, "null")
     }
     ok_with("{\"created\":true}", cli.json, summary_json(s))
 }
@@ -322,6 +349,9 @@ fn run_export(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let text = export_scene_obj(s) catch {
         _ => return fail_with(.InvalidScene, "could not export scene", cli.json, "null")
+    }
+    make_parent_dirs(out) catch {
+        error => return fail_with(.Io, "could not create parent directory for '$out': $error", cli.json, "null")
     }
     std.sys.write_text(out, text) catch {
         _ => return fail_with(.Io, "could not write '$out'", cli.json, "null")
@@ -357,6 +387,9 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let png = render_png(s, view, width, height) catch {
         _ => return fail_with(.InvalidMesh, "could not render scene", cli.json, "null")
     }
+    make_parent_dirs(out) catch {
+        error => return fail_with(.Io, "could not create parent directory for '$out': $error", cli.json, "null")
+    }
     std.sys.Fs.write(out, png) catch {
         _ => return fail_with(.Io, "could not write '$out'", cli.json, "null")
     }
@@ -373,11 +406,18 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         s.nodes[index].mesh.material_id = next_mat
         return s
     }
+    if op == "transform" {
+        let current = s.nodes[index].transform
+        s.nodes[index].transform = Transform {
+            pos: o.vec3("pos", current.pos)
+            rot_deg: o.vec3("rot", current.rot_deg)
+            scale: o.vec3("scale", current.scale)
+        }
+        return s
+    }
     let node = s.nodes[index]
     let local = node.mesh
-    let updated = if op == "transform" {
-        transform(local, o.vec3("pos", node.transform.pos), o.vec3("rot", Vec3 { x: 0.0, y: 0.0, z: 0.0 }), o.vec3("scale", Vec3 { x: 1.0, y: 1.0, z: 1.0 }))
-    } else if op == "extrude" {
+    let updated = if op == "extrude" {
         extrude(local, o.num("distance", 0.1))?
     } else if op == "subdivide" {
         subdivide(local, o.uint("levels", 1).to_u32())?
@@ -389,6 +429,7 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         parent: node.parent.clone()
         transform: node.transform
         mesh: updated
+        material: node.material.clone()
     }
     s.nodes[index] = replaced
     s
@@ -423,6 +464,7 @@ fn run_op(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
+    let before_text = scene_to_json(s)
     let updated = apply_op(move s, target, op, cli.opts) catch {
         SceneError.NotFound { .. } => return fail_with(.NotFound, "no object named '$target'", cli.json, "null"),
         SceneError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
@@ -432,8 +474,8 @@ fn run_op(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     match budget {
         .Err(.BudgetExceeded { wanted, cap }) => fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
         _ => {
-            save_scene(cli.dir, updated) catch {
-                _ => return fail_with(.Io, "could not save scene", cli.json, "null")
+            if !commit_scene_ok(cli.dir, move before_text, updated) {
+                return fail_with(.Io, "could not save scene", cli.json, "null")
             }
             ok_with("{\"object\":\"$target\",\"op\":\"$op\"}", cli.json, summary_json(updated))
         },
@@ -466,11 +508,15 @@ fn run_rollback(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         return fail_with(.Usage, "rollback needs a snapshot name", cli.json, "null")
     }
     let name = cli.positional[1].clone()
+    let before = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let before_text = scene_to_json(before)
     let restored = snapshot_read(cli.dir, name) catch {
         _ => return fail_with(.NotFound, "no snapshot named '$name'", cli.json, "null")
     }
-    save_scene(cli.dir, restored) catch {
-        _ => return fail_with(.Io, "could not restore snapshot '$name'", cli.json, "null")
+    if !commit_scene_ok(cli.dir, move before_text, restored) {
+        return fail_with(.Io, "could not restore snapshot '$name'", cli.json, "null")
     }
     ok_with("{\"restored\":\"$name\"}", cli.json, summary_json(restored))
 }

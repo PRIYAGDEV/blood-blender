@@ -33,14 +33,14 @@ fn scene_bounds(s: Scene) -> Aabb fails { MeshError } {
         }
     }
     let first = try { s.world_aabb(s.nodes[0].name)? } catch {
-        SceneError.BudgetExceeded { .. } | SceneError.DuplicateName { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } => {
+        SceneError.BudgetExceeded { .. } | SceneError.DuplicateName { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => {
             fail invalid_input()
         },
     }
     let box = first
     for i in 1..s.nodes.len() {
         let next = try { s.world_aabb(s.nodes[i].name)? } catch {
-            SceneError.BudgetExceeded { .. } | SceneError.DuplicateName { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } => {
+            SceneError.BudgetExceeded { .. } | SceneError.DuplicateName { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => {
                 fail invalid_input()
             },
         }
@@ -52,7 +52,7 @@ fn scene_bounds(s: Scene) -> Aabb fails { MeshError } {
 
 fn world_matrix(s: Scene, name: str) -> Mat4 fails { MeshError } {
     try { s.world_transform(name)? } catch {
-        SceneError.BudgetExceeded { .. } | SceneError.DuplicateName { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } => {
+        SceneError.BudgetExceeded { .. } | SceneError.DuplicateName { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => {
             fail invalid_input()
         },
     }

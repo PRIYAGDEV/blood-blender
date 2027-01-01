@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 137 tests
+   blood test      # 165 tests
    blood build     # produces blender.exe
    ```
 
@@ -52,6 +52,8 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe new --dir . --json
 .\blender.exe add cube --name cube1 --size 2 --dir . --json
 .\blender.exe add cylinder --name cyl1 --radius 0.8 --height 3 --dir . --json
+.\blender.exe add cone --name cone1 --radius 0.8 --height 2 --color "#ff8800" --dir . --json
+.\blender.exe add pyramid --name pyramid1 --size 2 --height 3 --color "#66ccff" --dir . --json
 .\blender.exe op cube1 transform pos=1,0,0 --dir . --json
 .\blender.exe op cube1 subdivide levels=1 --dir . --json
 .\blender.exe inspect --dir . --json
@@ -60,6 +62,8 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 ```
 
 `inspect` reports each object's AABB, world AABB, vertex/triangle counts, watertight/oriented/manifold flags, and pairwise AABB overlap warnings.
+
+Missing `--dir` directories and missing parent directories for `--out` are created automatically. Scene writes use a temporary file and rename; nested paths such as `--dir builds/scene/a --out builds/scene/renders/iso.png` work without a separate `mkdir` step.
 
 ## JSON-RPC
 
@@ -72,13 +76,36 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 
 Each `result` is the same envelope the CLI prints. Errors use the standard codes: `-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32602` invalid params. Notifications (no `id`) are executed but not answered.
 
+## Agent batch API (scene schema v2)
+
+Group A methods are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
+
+```powershell
+'{"jsonrpc":"2.0","id":1,"method":"create_scene","params":{"materials":[{"name":"red","base_color":"#ff0000","metallic":0.1,"roughness":0.4}],"lights":[{"name":"sun","kind":"directional","direction":[0,-1,0],"energy":2}],"camera":{"pos":[6,4,6],"target":[0,0,0],"fov_deg":45},"objects":[{"name":"box","kind":"cube","size":2,"material":"red","pos":[0,1,0]}]}}',
+'{"jsonrpc":"2.0","id":2,"method":"auto_layout","params":{"mode":"grid","columns":2,"gap":1,"ground":0}}',
+'{"jsonrpc":"2.0","id":3,"method":"render","params":{"view":"iso","out":"renders/iso.png"}}' | .\blender.exe serve --dir builds/demo
+```
+
+| Method | Behavior |
+|---|---|
+| `create_scene` | Build `objects` (or `nodes`), `materials`, `lights`, and `camera` together. Objects support all primitives, TRS, parent and named-material references. |
+| `scene_patch` | Upsert partial objects/materials/lights and update `units`, `max_tris`, or `camera`. `remove_objects`, `remove_materials`, and `remove_lights` accept name arrays. Unspecified fields are preserved. |
+| `scene_diff` | Compare the current scene with `scene`/`other`, or compare explicit `before` and `after` documents. Returns stable added/removed/changed name lists. |
+| `auto_layout` | `grid` (AABB spacing, automatic columns when `columns:0`), `align` (`x`/`y`/`z`, `min`/`center`/`max`, optional `at`), and `snap_to_ground`. Optional `objects` selects root nodes; default is every root node in insertion order. |
+| `undo` / `redo` | Restore exact prior scene bytes. New mutations clear the redo branch. |
+| `history` | Return current undo/redo counts. |
+
+Undo/redo covers batch calls and existing `new`, `add`, `op`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 2`; legacy v1 documents without that field still load with empty material/light lists and the default camera. Future schema versions are rejected with a JSON error.
+
+Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials also persist `metallic`, `roughness`, `emission`, and `alpha`; lights persist kind/position/direction/color/energy, and the scene persists its camera. These records are schema-ready for Group B—the current renderer still uses its fixed software lighting and `front`/`side`/`top`/`iso` views, while truecolor base colors already render.
+
 ## Verbs
 
 | Verb | Purpose |
 |---|---|
 | `new` | Create an empty scene |
-| `add <kind>` | Add a `cube`, `sphere`, `cylinder` or `plane` |
-| `op <target> <op>` | `transform`, `extrude`, `subdivide` or `bevel` an existing object |
+| `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid` or `plane`, with optional TRS and truecolor |
+| `op <target> <op>` | `transform`, `extrude`, `subdivide`, `bevel`, `material` or `color` an existing object |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
@@ -102,7 +129,7 @@ Under `--json`, every verb prints one envelope, including on failure:
 
 Exit codes: `0` success, `1` operational failure, `2` usage error.
 
-Scene state persists at `<dir>/scene.json`, so separate invocations share a scene. Snapshots are stored under `<dir>/.snapshots/`.
+Scene state persists at `<dir>/scene.json`, so separate invocations share a scene. Snapshots are stored under `<dir>/.snapshots/`; undo/redo history is stored separately at `<dir>/.history.json`.
 
 ## Side-pane Studio UI (MCP App)
 
@@ -125,9 +152,15 @@ npm run build   # writes self-contained dist/viewport.html
 
 Register `mcp-app/server.mjs` in a plugin's `mcp_config.json` (with `BLOOD_BLENDER_BIN` and `BLOOD_BLENDER_DIR` pointing at your `blender.exe` and workspace directory), then open **Blood Blender** from the side pane **+** menu or ask your agent to call `open_viewport`.
 
+## Group A render
+
+![Deterministic grid layout with truecolor cube, cone, pyramid and sphere](artifacts/group-a-grid.png)
+
+This 512×512 render was produced headlessly with three RPC calls: `create_scene`, `auto_layout`, and `render`. Repeating the same requests produces byte-identical scene JSON, history, and PNG output.
+
 ## Known limitations
 
 - Voxel booleans (`boolean.apply` in the library) remesh at a chosen resolution. They are watertight and deterministic but not an exact B-rep. They are not exposed as a CLI `op`.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
-- `blood lint` still reports `silent_catch` and `unwired_export` warnings; there are no lint errors.
+- `blood lint` still reports pre-existing `silent_catch` / `empty_catch_swallow` / `unwired_export` warnings and `large_copy_struct` advice. Group A adds no new lint findings and removes four existing `silent_catch` warnings.

@@ -13,6 +13,9 @@ scene.json
 iso.png
 out.obj
 .snapshots/
+.history.json
+.history.json.tmp
+scene.json.tmp
 
 # mcp-app dependencies
 mcp-app/node_modules/

@@ -1,0 +1,75 @@
+namespace blender
+
+fn history_test_scene(x: f64) -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(1000)
+    let transform = Transform {
+        pos: Vec3 { x, y: 0.0, z: 0.0 }
+        rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    }
+    s.add(Node { name: "a", parent: .None, transform, mesh: cube(2.0)? })?
+    s
+}
+
+test "history undo and redo round trip exact scene bytes" {
+    provide { std.sys.MemFs } {
+        let first = history_test_scene(1.0)?
+        let empty = Scene.new(1000)
+        commit_scene("nested", scene_to_json(empty), first)?
+        let first_json = std.sys.Fs.read_text("nested/scene.json")?
+        let second = history_test_scene(2.0)?
+        commit_scene("nested", scene_to_json(first), second)?
+        let second_json = std.sys.Fs.read_text("nested/scene.json")?
+        let undone = history_undo("nested", 1000)?
+        assert std.sys.Fs.read_text("nested/scene.json")? == first_json
+        assert undone.1 == 1
+        assert undone.2 == 1
+        let redone = history_redo("nested", 1000)?
+        assert std.sys.Fs.read_text("nested/scene.json")? == second_json
+        assert redone.1 == 2
+        assert redone.2 == 0
+    }
+}
+
+test "history new commit clears redo and empty stacks fail cleanly" {
+    provide { std.sys.MemFs } {
+        let empty_result: Option<(Scene, u64, u64)> = try { history_undo(".", 1000)? }
+        assert empty_result.is_none()
+        let first = history_test_scene(1.0)?
+        commit_scene(".", scene_to_json(Scene.new(1000)), first)?
+        let second = history_test_scene(2.0)?
+        commit_scene(".", scene_to_json(first), second)?
+        let _ = history_undo(".", 1000)?
+        let third = history_test_scene(3.0)?
+        commit_scene(".", scene_to_json(first), third)?
+        let status = history_status(".")?
+        assert status.0 == 2
+        assert status.1 == 0
+        let redo_result: Option<(Scene, u64, u64)> = try { history_redo(".", 1000)? }
+        assert redo_result.is_none()
+    }
+}
+
+test "history past stack is capped at 32 entries" {
+    provide { std.sys.MemFs } {
+        let s = history_test_scene(0.0)?
+        save_scene(".", s)?
+        for i in 0..40 {
+            let before = scene_to_json(s)
+            s.nodes[0].transform.pos.x = i.to_f64()
+            commit_scene(".", before, s)?
+        }
+        let status = history_status(".")?
+        assert status.0 == HISTORY_LIMIT
+        assert status.1 == 0
+    }
+}
+
+test "history malformed file returns an error instead of crashing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".")?
+        std.sys.write_text(".history.json", "{bad json")?
+        let result: Option<(u64, u64)> = try { history_status(".")? }
+        assert result.is_none()
+    }
+}

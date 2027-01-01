@@ -7,6 +7,32 @@ pub struct Node {
     pub parent: Option<str>
     pub transform: Transform
     pub mesh: IndexedMesh
+    pub material: Option<str> = .None
+}
+
+pub struct Material {
+    pub name: str
+    pub base_color: str
+    pub metallic: f64
+    pub roughness: f64
+    pub emission: f64
+    pub alpha: f64
+}
+
+pub struct Light {
+    pub name: str
+    pub kind: str
+    pub pos: Vec3
+    pub direction: Vec3
+    pub color: str
+    pub energy: f64
+}
+
+pub struct SceneCamera {
+    pub pos: Vec3
+    pub target: Vec3
+    pub up: Vec3
+    pub fov_deg: f64
 }
 
 /// Nodes deliberately use a Vec: insertion order defines lookup, traversal and
@@ -15,15 +41,33 @@ pub struct Scene {
     pub nodes: Vec<Node>
     pub max_tris: u64
     pub units: str
+    pub schema_version: u64
+    pub materials: Vec<Material>
+    pub lights: Vec<Light>
+    pub camera: SceneCamera
 }
 
+pub const SCENE_SCHEMA_VERSION: u64 = 2
 const MAX_PARENT_DEPTH: u64 = 64
+
+pub fn default_scene_camera() -> SceneCamera {
+    SceneCamera {
+        pos: Vec3 { x: 6.0, y: 4.0, z: 6.0 }
+        target: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        fov_deg: 45.0
+    }
+}
 
 pub fn Scene.new(max_tris: u64) -> Scene {
     Scene {
         nodes: Vec.new<Node>()
         max_tris
         units: "m"
+        schema_version: SCENE_SCHEMA_VERSION
+        materials: Vec.new<Material>()
+        lights: Vec.new<Light>()
+        camera: default_scene_camera()
     }
 }
 
@@ -52,6 +96,38 @@ pub fn Scene.find(s: Scene, name: str) -> Option<u64> {
     .None
 }
 
+pub fn Scene.find_material(s: Scene, name: str) -> Option<u64> {
+    for i in 0..s.materials.len() {
+        if s.materials[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Scene.find_light(s: Scene, name: str) -> Option<u64> {
+    for i in 0..s.lights.len() {
+        if s.lights[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Scene.add_material(mut s: Scene, move material: Material) -> () fails { SceneError } {
+    if s.find_material(material.name).is_some() {
+        fail .DuplicateName { name: material.name.clone() }
+    }
+    let _ = s.materials.push(move material)
+}
+
+pub fn Scene.add_light(mut s: Scene, move light: Light) -> () fails { SceneError } {
+    if s.find_light(light.name).is_some() {
+        fail .DuplicateName { name: light.name.clone() }
+    }
+    let _ = s.lights.push(move light)
+}
+
 /// Graph-level failures. Kept separate from MeshError so a duplicate name or a
 /// parent cycle is never reported as a triangle-budget problem.
 @derive(Show) pub enum SceneError {
@@ -59,6 +135,7 @@ pub fn Scene.find(s: Scene, name: str) -> Option<u64> {
     DuplicateName { name: str },
     NotFound { name: str },
     DepthExceeded { name: str },
+    UnsupportedSchema { version: u64 },
 }
 
 pub fn Scene.add(mut s: Scene, move node: Node) -> () fails { SceneError } {

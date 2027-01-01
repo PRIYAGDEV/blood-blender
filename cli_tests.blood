@@ -10,6 +10,10 @@ fn args_of(items: [str]) -> Vec<str> {
     out
 }
 
+fn cli_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
 test "bare operation parameters are options not positionals" {
     let cli = parse_args(args_of(["op", "cube1", "transform", "pos=1,0,0", "levels=2", "--json"]))
     assert cli.positional.len() == 3
@@ -61,4 +65,38 @@ test "scene report includes aabb and overlap warnings" {
     let cube_box = s.world_aabb("cube1")?
     assert approx(cube_box.min.x, 0.0, 0.000000001)
     assert approx(cube_box.max.x, 2.0, 0.000000001)
+}
+
+test "truecolor option parsing accepts hex and numeric material ids" {
+    let o = Options.new()
+    let _ = o.keys.push(move "color")
+    let _ = o.values.push(move "#12aBcF")
+    assert parse_material_color(o) == 16777216u32 + 1223631u32
+    let numeric = Options.new()
+    let _ = numeric.keys.push(move "material_id")
+    let _ = numeric.values.push(move "42")
+    assert parse_material_color(numeric) == 42u32
+    let malformed = Options.new()
+    let _ = malformed.keys.push(move "color")
+    let _ = malformed.values.push(move "not-a-color")
+    assert parse_material_color(malformed) == 0u32
+}
+
+test "scene and render outputs create missing parent directories" {
+    provide { std.sys.MemFs } {
+        let s = Scene.new(1000)
+        save_scene("nested/deeper", s)?
+        assert std.sys.Fs.exists("nested/deeper/scene.json")?
+        make_parent_dirs("nested/deeper/renders/iso.png")?
+        std.sys.write_text("nested/deeper/renders/iso.png", "ok")?
+        assert std.sys.Fs.read_text("nested/deeper/renders/iso.png")? == "ok"
+        let created = handle_line(cli_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"c\",\"kind\":\"cube\"}]}"), "rpc/nested", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let rendered = handle_line(cli_test_rpc("2", "render", "{\"view\":\"iso\",\"out\":\"rpc/nested/images/iso.png\",\"width\":32,\"height\":32}"), "rpc/nested", DEFAULT_MAX_TRIS)
+        assert rendered.contains("\"ok\":true")
+        let png = std.sys.Fs.read("rpc/nested/images/iso.png")?
+        assert png.len() > 8
+        assert png[0] == 137u8
+        assert png[1] == 80u8
+    }
 }

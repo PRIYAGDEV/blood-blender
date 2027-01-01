@@ -1,0 +1,186 @@
+namespace blender
+
+@derive(Show) pub enum LayoutError {
+    Invalid { message: str },
+}
+
+fn layout_selected(s: Scene, names: Option<Vec<str>>) -> Vec<u64> fails { LayoutError, SceneError } {
+    let indices = Vec.new<u64>()
+    if names is .Some(requested) {
+        let seen = Vec.new<str>()
+        for name in requested {
+            if seen.contains(name) {
+                fail .Invalid { message: "duplicate object '$name' in layout selection" }
+            }
+            let index = s.find(name) ?? {
+                fail SceneError.NotFound { name: name.clone() }
+            }
+            if s.nodes[index].parent is .Some(_) {
+                fail .Invalid { message: "layout supports root objects only; '$name' has a parent" }
+            }
+            let _ = seen.push(move name.clone())
+            let _ = indices.push(move index)
+        }
+        return indices
+    }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].parent is .None {
+            let _ = indices.push(move i)
+        }
+    }
+    indices
+}
+
+fn layout_names(s: Scene, indices: Vec<u64>) -> Vec<str> {
+    let names = Vec.new<str>()
+    for i in 0..indices.len() {
+        let _ = names.push(move s.nodes[indices[i]].name.clone())
+    }
+    names
+}
+
+fn layout_boxes(s: Scene, indices: Vec<u64>) -> Vec<Aabb> fails { SceneError } {
+    let boxes = Vec.new<Aabb>()
+    for i in 0..indices.len() {
+        let _ = boxes.push(move s.world_aabb(s.nodes[indices[i]].name)?)
+    }
+    boxes
+}
+
+pub fn layout_grid(move s: Scene, names: Option<Vec<str>>, columns: u64, gap: f64, ground: f64) -> (Scene, Vec<str>) fails { LayoutError, SceneError } {
+    if !std.f64.is_finite(gap) || gap < 0.0 {
+        fail .Invalid { message: "grid gap must be a finite non-negative number" }
+    }
+    if !std.f64.is_finite(ground) {
+        fail .Invalid { message: "ground must be finite" }
+    }
+    let indices = layout_selected(s, names)?
+    if indices.is_empty() {
+        return (s, Vec.new<str>())
+    }
+    let actual_columns = if columns == 0 {
+        let count = 1u64
+        while count * count < indices.len() {
+            count += 1
+        }
+        count
+    } else {
+        columns
+    }
+    let boxes = layout_boxes(s, indices)?
+    let max_width: f64 = 0.0
+    let max_depth: f64 = 0.0
+    for i in 0..boxes.len() {
+        max_width = std.f64.max(max_width, boxes[i].max.x - boxes[i].min.x)
+        max_depth = std.f64.max(max_depth, boxes[i].max.z - boxes[i].min.z)
+    }
+    let cell_width = std.f64.max(max_width + gap, 0.000000001)
+    let cell_depth = std.f64.max(max_depth + gap, 0.000000001)
+    let rows = (indices.len() + actual_columns - 1) / actual_columns
+    let center_column = (actual_columns.to_f64() - 1.0) * 0.5
+    let center_row = (rows.to_f64() - 1.0) * 0.5
+    for i in 0..indices.len() {
+        let column = i % actual_columns
+        let row = i / actual_columns
+        let target_x = (column.to_f64() - center_column) * cell_width
+        let target_z = (row.to_f64() - center_row) * cell_depth
+        let current_x = (boxes[i].min.x + boxes[i].max.x) * 0.5
+        let current_z = (boxes[i].min.z + boxes[i].max.z) * 0.5
+        let node_index = indices[i]
+        s.nodes[node_index].transform.pos.x += target_x - current_x
+        s.nodes[node_index].transform.pos.z += target_z - current_z
+        s.nodes[node_index].transform.pos.y += ground - boxes[i].min.y
+    }
+    let changed = layout_names(s, indices)
+    (s, changed)
+}
+
+fn layout_axis_min(box: Aabb, axis: str) -> f64 {
+    if axis == "x" {
+        box.min.x
+    } else if axis == "y" {
+        box.min.y
+    } else {
+        box.min.z
+    }
+}
+
+fn layout_axis_max(box: Aabb, axis: str) -> f64 {
+    if axis == "x" {
+        box.max.x
+    } else if axis == "y" {
+        box.max.y
+    } else {
+        box.max.z
+    }
+}
+
+fn layout_axis_value(box: Aabb, axis: str, alignment: str) -> f64 {
+    let minimum = layout_axis_min(box, axis)
+    let maximum = layout_axis_max(box, axis)
+    if alignment == "min" {
+        minimum
+    } else if alignment == "max" {
+        maximum
+    } else {
+        (minimum + maximum) * 0.5
+    }
+}
+
+fn layout_move_axis(move node: Node, axis: str, delta: f64) -> Node {
+    if axis == "x" {
+        node.transform.pos.x += delta
+    } else if axis == "y" {
+        node.transform.pos.y += delta
+    } else {
+        node.transform.pos.z += delta
+    }
+    node
+}
+
+pub fn layout_align(move s: Scene, names: Option<Vec<str>>, axis: str, alignment: str, at: Option<f64>) -> (Scene, Vec<str>) fails { LayoutError, SceneError } {
+    if axis != "x" && axis != "y" && axis != "z" {
+        fail .Invalid { message: "align axis must be x, y or z" }
+    }
+    if alignment != "min" && alignment != "center" && alignment != "max" {
+        fail .Invalid { message: "align must be min, center or max" }
+    }
+    if at is .Some(value) && !std.f64.is_finite(value) {
+        fail .Invalid { message: "align at must be finite" }
+    }
+    let indices = layout_selected(s, names)?
+    if indices.is_empty() {
+        return (s, Vec.new<str>())
+    }
+    let boxes = layout_boxes(s, indices)?
+    let target = if at is .Some(value) {
+        value
+    } else {
+        layout_axis_value(boxes[0], axis, alignment)
+    }
+    for i in 0..indices.len() {
+        let current = layout_axis_value(boxes[i], axis, alignment)
+        let node_index = indices[i]
+        let updated = layout_move_axis(s.nodes[node_index].clone(), axis, target - current)
+        s.nodes[node_index] = updated
+    }
+    let changed = layout_names(s, indices)
+    (s, changed)
+}
+
+pub fn layout_snap_to_ground(move s: Scene, names: Option<Vec<str>>, ground: f64) -> (Scene, Vec<str>) fails { LayoutError, SceneError } {
+    if !std.f64.is_finite(ground) {
+        fail .Invalid { message: "ground must be finite" }
+    }
+    let indices = layout_selected(s, names)?
+    if indices.is_empty() {
+        return (s, Vec.new<str>())
+    }
+    let boxes = layout_boxes(s, indices)?
+    for i in 0..indices.len() {
+        let node_index = indices[i]
+        s.nodes[node_index].transform.pos.y += ground - boxes[i].min.y
+    }
+    let changed = layout_names(s, indices)
+    (s, changed)
+}

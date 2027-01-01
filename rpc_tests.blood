@@ -7,6 +7,13 @@ fn rpc_request(id: str, method: str, params: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
 }
 
+fn rpc_test_roundtrip_mesh(mesh: IndexedMesh) -> IndexedMesh fails { SceneError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "mesh", parent: .None, transform: default_transform(), mesh: mesh.clone() })?
+    let restored = scene_from_json(scene_to_json(s))?
+    restored.nodes[0].mesh.clone()
+}
+
 test "rpc inspect returns an envelope with ok true" {
     provide { std.sys.MemFs } {
         let line = rpc_request("1", "inspect", "{}")
@@ -125,5 +132,75 @@ test "rpc render rejects unknown views" {
         assert response.contains("\"id\":4")
         assert response.contains("\"ok\":false")
         assert response.contains("\"code\":\"usage\"")
+    }
+}
+
+test "rpc v02 add cone applies color position and scale without baking mesh" {
+    provide { std.sys.MemFs } {
+        let params = r##"{"kind":"cone","name":"c","radius":1,"height":2,"segments":8,"color":"#ff0000","pos":"3,4,5","scale":"2,2,2"}"##
+        let response = handle_line(rpc_request("20", "add", params), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"ok\":true")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert s.nodes[0].mesh.material_id == 33488896u32
+        assert s.nodes[0].mesh.triangles.len() == 16
+        assert approx(s.nodes[0].transform.pos.x, 3.0, 0.000000001)
+        assert approx(s.nodes[0].transform.pos.y, 4.0, 0.000000001)
+        assert approx(s.nodes[0].transform.scale.x, 2.0, 0.000000001)
+        assert approx(s.nodes[0].mesh.positions[0].y, -1.0, 0.000000001)
+        let box = s.world_aabb("c")?
+        assert approx(box.min.x, 1.0, 0.000000001)
+        assert approx(box.max.x, 5.0, 0.000000001)
+        assert approx(box.min.y, 2.0, 0.000000001)
+        assert approx(box.max.y, 6.0, 0.000000001)
+    }
+}
+
+test "rpc v02 transform updates full TRS and preserves it on later patches" {
+    provide { std.sys.MemFs } {
+        let _ = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\",\"size\":2}"), ".", DEFAULT_MAX_TRIS)
+        let moved = handle_line(rpc_request("2", "op", "{\"target\":\"c\",\"op\":\"transform\",\"pos\":\"1,0,0\",\"rot\":\"0,90,0\",\"scale\":\"2,3,4\"}"), ".", DEFAULT_MAX_TRIS)
+        assert moved.contains("\"ok\":true")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert approx(s.nodes[0].transform.rot_deg.y, 90.0, 0.000000001)
+        assert approx(s.nodes[0].transform.scale.y, 3.0, 0.000000001)
+        assert approx(s.nodes[0].mesh.positions[0].x, -1.0, 0.000000001)
+        let box = s.world_aabb("c")?
+        assert approx(box.min.x, -3.0, 0.000000001)
+        assert approx(box.max.x, 5.0, 0.000000001)
+        assert approx(box.min.y, -3.0, 0.000000001)
+        assert approx(box.max.y, 3.0, 0.000000001)
+        let patched = handle_line(rpc_request("3", "op", "{\"target\":\"c\",\"op\":\"transform\",\"pos\":\"2,0,0\"}"), ".", DEFAULT_MAX_TRIS)
+        assert patched.contains("\"ok\":true")
+        let updated = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert approx(updated.nodes[0].transform.rot_deg.y, 90.0, 0.000000001)
+        assert approx(updated.nodes[0].transform.scale.z, 4.0, 0.000000001)
+        let moved_box = updated.world_aabb("c")?
+        assert approx(moved_box.min.x, -2.0, 0.000000001)
+        assert approx(moved_box.max.x, 6.0, 0.000000001)
+    }
+}
+
+test "rpc v02 pyramid sphere rings and plane divisions match direct primitives" {
+    provide { std.sys.MemFs } {
+        let _ = handle_line(rpc_request("1", "add", "{\"kind\":\"pyramid\",\"name\":\"p\",\"size\":2,\"height\":3}"), ".", DEFAULT_MAX_TRIS)
+        let _ = handle_line(rpc_request("2", "add", "{\"kind\":\"sphere\",\"name\":\"s\",\"segments\":6,\"rings\":4}"), ".", DEFAULT_MAX_TRIS)
+        let _ = handle_line(rpc_request("3", "add", "{\"kind\":\"plane\",\"name\":\"g\",\"divisions\":3}"), ".", DEFAULT_MAX_TRIS)
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert mesh_hash_with_normals(s.nodes[0].mesh) == mesh_hash_with_normals(rpc_test_roundtrip_mesh(pyramid(2.0, 3.0)?)?)
+        assert mesh_hash_with_normals(s.nodes[1].mesh) == mesh_hash_with_normals(rpc_test_roundtrip_mesh(sphere(1.0, 6u32, 4u32)?)?)
+        assert mesh_hash_with_normals(s.nodes[2].mesh) == mesh_hash_with_normals(rpc_test_roundtrip_mesh(plane(2.0, 3u32)?)?)
+    }
+}
+
+test "rpc existing add participates in undo and redo" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let undone = handle_line(rpc_request("2", "undo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert undone.contains("\"ok\":true")
+        assert load_scene(".", DEFAULT_MAX_TRIS)?.nodes.is_empty()
+        let redone = handle_line(rpc_request("3", "redo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert redone.contains("\"ok\":true")
+        assert load_scene(".", DEFAULT_MAX_TRIS)?.nodes.len() == 1
     }
 }

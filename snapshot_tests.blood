@@ -11,11 +11,34 @@ fn snapshot_test_transform(x: f64, y: f64, z: f64) -> Transform {
 fn snapshot_test_scene() -> Scene fails { SceneError, MeshError } {
     let s = Scene.new(100)
     s.units = "cm"
+    s.camera = SceneCamera {
+        pos: Vec3 { x: 8.0, y: 5.0, z: 8.0 }
+        target: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        fov_deg: 60.0
+    }
+    s.add_material(Material {
+        name: "paint"
+        base_color: "#12aBcF"
+        metallic: 0.25
+        roughness: 0.4
+        emission: 0.1
+        alpha: 0.9
+    })?
+    s.add_light(Light {
+        name: "sun"
+        kind: "directional"
+        pos: Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+        direction: Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+        color: "#ffffff"
+        energy: 2.5
+    })?
     s.add(Node {
         name: "root"
         parent: .None
         transform: snapshot_test_transform(1.0, 2.0, 3.0)
         mesh: cube(2.0)?
+        material: .Some("paint")
     })?
     s.add(Node {
         name: "child"
@@ -29,10 +52,21 @@ fn snapshot_test_scene() -> Scene fails { SceneError, MeshError } {
 fn assert_same_scene(a: Scene, b: Scene) {
     assert a.max_tris == b.max_tris
     assert a.units == b.units
+    assert a.schema_version == b.schema_version
+    assert a.materials.len() == b.materials.len()
+    assert a.lights.len() == b.lights.len()
+    assert camera_to_json(a.camera) == camera_to_json(b.camera)
+    for i in 0..a.materials.len() {
+        assert material_to_json(a.materials[i]) == material_to_json(b.materials[i])
+    }
+    for i in 0..a.lights.len() {
+        assert light_to_json(a.lights[i]) == light_to_json(b.lights[i])
+    }
     assert a.nodes.len() == b.nodes.len()
     for i in 0..a.nodes.len() {
         assert a.nodes[i].name == b.nodes[i].name
         assert a.nodes[i].parent == b.nodes[i].parent
+        assert a.nodes[i].material == b.nodes[i].material
         assert a.nodes[i].transform.pos.x == b.nodes[i].transform.pos.x
         assert a.nodes[i].transform.pos.y == b.nodes[i].transform.pos.y
         assert a.nodes[i].transform.pos.z == b.nodes[i].transform.pos.z
@@ -126,4 +160,27 @@ test "snapshot write rejects an invalid name without files" {
         assert result.is_none()
         assert !(std.sys.Fs.exists("scene/.snapshots")?? false)
     }
+}
+
+test "snapshot legacy schema v1 loads with schema v2 defaults" {
+    let legacy = "{\"max_tris\":100,\"units\":\"m\",\"nodes\":[]}"
+    let s = scene_from_json(legacy)?
+    assert s.schema_version == SCENE_SCHEMA_VERSION
+    assert s.max_tris == 100
+    assert s.units == "m"
+    assert s.nodes.is_empty()
+    assert s.materials.is_empty()
+    assert s.lights.is_empty()
+    assert camera_to_json(s.camera) == camera_to_json(default_scene_camera())
+    let encoded = scene_to_json(s)
+    assert encoded.contains("\"schema_version\":2")
+    assert encoded.contains("\"materials\":[]")
+    assert encoded.contains("\"lights\":[]")
+    assert scene_to_json(scene_from_json(encoded)?) == encoded
+}
+
+test "snapshot rejects unsupported future schema versions cleanly" {
+    let future = "{\"schema_version\":99,\"max_tris\":100,\"units\":\"m\",\"nodes\":[]}"
+    let result: Option<Scene> = try { scene_from_json(future)? }
+    assert result.is_none()
 }

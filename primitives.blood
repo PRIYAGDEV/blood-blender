@@ -550,5 +550,11 @@ pub fn cone(radius: f64, height: f64, segments: u32, capped: bool) -> IndexedMes
 /// Four-sided square pyramid centred on the origin, base width `size`, tall `height`.
 pub fn pyramid(size: f64, height: f64) -> IndexedMesh fails { MeshError } {
     guard_positive(size)?
-    cone(size * 0.7071067811865476, height, 4u32, true)?
+    let m = cone(size * 0.7071067811865476, height, 4u32, true)?
+    transform(
+        m,
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        Vec3 { x: 0.0, y: 45.0, z: 0.0 },
+        Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    )
 }

@@ -1,0 +1,152 @@
+namespace blender
+
+fn agent_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "agent create_scene builds objects materials lights and camera in one call" {
+    provide { std.sys.MemFs } {
+        let params = r##"{
+            "units":"cm",
+            "materials":[{"name":"paint","base_color":"#ff0000","metallic":0.25,"roughness":0.4,"emission":0.1,"alpha":0.9}],
+            "lights":[{"name":"sun","kind":"directional","direction":[0,-1,0],"energy":2.5}],
+            "camera":{"pos":[8,5,8],"target":[0,1,0],"fov_deg":60},
+            "objects":[{"name":"box","kind":"cube","size":2,"pos":[2,3,4],"rot":[0,45,0],"scale":[1,2,1],"material":"paint"}]
+        }"##
+        let response = handle_line(agent_test_rpc("1", "create_scene", params), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"ok\":true")
+        assert response.contains("\"created\":true")
+        assert response.contains("\"objects\":1")
+        assert response.contains("\"materials\":1")
+        assert response.contains("\"lights\":1")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert s.schema_version == SCENE_SCHEMA_VERSION
+        assert s.units == "cm"
+        assert s.nodes.len() == 1
+        assert s.nodes[0].material == .Some("paint")
+        assert s.nodes[0].mesh.material_id == agent_color_id("#ff0000")?
+        assert approx(s.nodes[0].transform.pos.x, 2.0, 0.000000001)
+        assert approx(s.nodes[0].transform.rot_deg.y, 45.0, 0.000000001)
+        assert approx(s.nodes[0].transform.scale.y, 2.0, 0.000000001)
+        assert s.materials[0].base_color == "#ff0000"
+        assert approx(s.materials[0].metallic, 0.25, 0.000000001)
+        assert s.lights[0].kind == "directional"
+        assert approx(s.lights[0].energy, 2.5, 0.000000001)
+        assert approx(s.camera.fov_deg, 60.0, 0.000000001)
+        assert approx(s.camera.pos.x, 8.0, 0.000000001)
+    }
+}
+
+test "agent create_scene is byte deterministic across directories" {
+    provide { std.sys.MemFs } {
+        let params = r##"{"materials":[{"name":"m","base_color":"#00ff00"}],"objects":[{"name":"a","kind":"cone","material":"m"},{"name":"b","kind":"pyramid","pos":[3,0,0]}]}"##
+        let first = handle_line(agent_test_rpc("9", "create_scene", params), "a", DEFAULT_MAX_TRIS)
+        let second = handle_line(agent_test_rpc("9", "create_scene", params), "b", DEFAULT_MAX_TRIS)
+        assert first == second
+        let a = load_scene("a", DEFAULT_MAX_TRIS)?
+        let b = load_scene("b", DEFAULT_MAX_TRIS)?
+        assert scene_to_json(a) == scene_to_json(b)
+        assert std.sys.Fs.read_text("a/.history.json")? == std.sys.Fs.read_text("b/.history.json")?
+    }
+}
+
+test "agent invalid batch leaves scene and history untouched" {
+    provide { std.sys.MemFs } {
+        let initial = handle_line(agent_test_rpc("1", "create_scene", r##"{"objects":[{"name":"a","kind":"cube"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert initial.contains("\"ok\":true")
+        let before = std.sys.Fs.read_text("scene.json")?
+        let status_before = history_status(".")?
+        let invalid = handle_line(agent_test_rpc("2", "create_scene", r##"{"objects":[{"name":"dup","kind":"cube"},{"name":"dup","kind":"sphere"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert invalid.contains("duplicate_name")
+        assert std.sys.Fs.read_text("scene.json")? == before
+        let status_after = history_status(".")?
+        assert status_after.0 == status_before.0
+        assert status_after.1 == status_before.1
+        let missing_material = handle_line(agent_test_rpc("3", "scene_patch", r##"{"objects":[{"name":"a","material":"ghost"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert missing_material.contains("\"ok\":false")
+        assert missing_material.contains("unknown material")
+        assert std.sys.Fs.read_text("scene.json")? == before
+    }
+}
+
+test "agent patch preserves unspecified fields and undo redo restores exact scenes" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(agent_test_rpc("1", "create_scene", r##"{"materials":[{"name":"paint","base_color":"#123456","roughness":0.5}],"objects":[{"name":"a","kind":"cube","material":"paint"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let original_json = std.sys.Fs.read_text("scene.json")?
+        let patched = handle_line(agent_test_rpc("2", "scene_patch", r##"{"materials":[{"name":"paint","roughness":0.2}],"objects":[{"name":"a","pos":[3,0,0]}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert patched.contains("\"ok\":true")
+        assert patched.contains("\"changed\":[\"a\"]")
+        let changed = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert approx(changed.nodes[0].transform.pos.x, 3.0, 0.000000001)
+        assert changed.nodes[0].mesh.triangle_count() == 12
+        assert changed.nodes[0].material == .Some("paint")
+        assert changed.materials[0].base_color == "#123456"
+        assert approx(changed.materials[0].roughness, 0.2, 0.000000001)
+        let undone = handle_line(agent_test_rpc("3", "undo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert undone.contains("\"undone\":true")
+        assert std.sys.Fs.read_text("scene.json")? == original_json
+        let redone = handle_line(agent_test_rpc("4", "redo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert redone.contains("\"redone\":true")
+        assert std.sys.Fs.read_text("scene.json")? == scene_to_json(changed)
+        let status = history_status(".")?
+        assert status.0 == 2
+        assert status.1 == 0
+        let _ = handle_line(agent_test_rpc("5", "undo", "{}"), ".", DEFAULT_MAX_TRIS)
+        let branch = handle_line(agent_test_rpc("6", "scene_patch", r##"{"objects":[{"name":"a","pos":[4,0,0]}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert branch.contains("\"ok\":true")
+        let redo = handle_line(agent_test_rpc("7", "redo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert redo.contains("\"ok\":false")
+        assert redo.contains("redo history is empty")
+    }
+}
+
+test "agent scene_diff reports added removed and changed records" {
+    provide { std.sys.MemFs } {
+        let params = r##"{
+            "before":{"objects":[{"name":"a","kind":"cube"},{"name":"b","kind":"sphere"}]},
+            "after":{"objects":[{"name":"a","kind":"cube","pos":[1,0,0]},{"name":"c","kind":"cone"}]}
+        }"##
+        let response = handle_line(agent_test_rpc("8", "scene_diff", params), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"ok\":true")
+        assert response.contains("\"added\":[\"c\"]")
+        assert response.contains("\"removed\":[\"b\"]")
+        assert response.contains("\"changed\":[\"a\"]")
+    }
+}
+
+test "agent auto_layout RPC commits grid and supports undo" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(agent_test_rpc("1", "create_scene", r##"{"objects":[{"name":"a","kind":"cube"},{"name":"b","kind":"cube"},{"name":"c","kind":"cube"},{"name":"d","kind":"cube"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let layout = handle_line(agent_test_rpc("2", "auto_layout", r##"{"mode":"grid","columns":2,"gap":1,"ground":0}"##), ".", DEFAULT_MAX_TRIS)
+        assert layout.contains("\"ok\":true")
+        assert layout.contains("\"changed\":4")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        for i in 0..s.nodes.len() {
+            let box = s.world_aabb(s.nodes[i].name)?
+            assert approx(box.min.y, 0.0, 0.000000001)
+        }
+        assert approx(s.nodes[0].transform.pos.x, -1.5, 0.000000001)
+        assert approx(s.nodes[1].transform.pos.x, 1.5, 0.000000001)
+        assert approx(s.nodes[2].transform.pos.z, 1.5, 0.000000001)
+        let undone = handle_line(agent_test_rpc("3", "undo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert undone.contains("\"ok\":true")
+        let restored = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert approx(restored.nodes[0].transform.pos.x, 0.0, 0.000000001)
+    }
+}
+
+test "agent empty history and invalid layout return clean errors" {
+    provide { std.sys.MemFs } {
+        let undo = handle_line(agent_test_rpc("1", "undo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert undo.contains("\"ok\":false")
+        assert undo.contains("undo history is empty")
+        let redo = handle_line(agent_test_rpc("2", "redo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert redo.contains("redo history is empty")
+        let layout = handle_line(agent_test_rpc("3", "auto_layout", r##"{"mode":"align","axis":"bad"}"##), ".", DEFAULT_MAX_TRIS)
+        assert layout.contains("\"ok\":false")
+        assert layout.contains("align axis")
+    }
+}

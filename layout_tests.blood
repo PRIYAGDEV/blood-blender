@@ -1,0 +1,94 @@
+namespace blender
+
+fn layout_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(1000)
+    s.add(Node { name: "a", parent: .None, transform: default_transform(), mesh: cube(2.0)? })?
+    s.add(Node { name: "b", parent: .None, transform: default_transform(), mesh: cube(2.0)? })?
+    s.add(Node { name: "c", parent: .None, transform: default_transform(), mesh: cube(4.0)? })?
+    s
+}
+
+test "layout grid uses stable row major AABB spacing and ground" {
+    let s = layout_test_scene()?
+    let result = layout_grid(move s, .None, 2u64, 1.0, 0.0)?
+    let laid_out = result.0
+    assert result.1.len() == 3
+    assert result.1[0] == "a"
+    assert result.1[1] == "b"
+    assert result.1[2] == "c"
+    let a = laid_out.world_aabb("a")?
+    let b = laid_out.world_aabb("b")?
+    let c = laid_out.world_aabb("c")?
+    assert approx(a.min.y, 0.0, 0.000000001)
+    assert approx(b.min.y, 0.0, 0.000000001)
+    assert approx(c.min.y, 0.0, 0.000000001)
+    assert approx((a.min.x + a.max.x) * 0.5, -2.5, 0.000000001)
+    assert approx((b.min.x + b.max.x) * 0.5, 2.5, 0.000000001)
+    assert approx((c.min.x + c.max.x) * 0.5, -2.5, 0.000000001)
+    assert approx((a.min.z + a.max.z) * 0.5, -2.5, 0.000000001)
+    assert approx((c.min.z + c.max.z) * 0.5, 2.5, 0.000000001)
+}
+
+test "layout grid automatically chooses deterministic columns" {
+    let s = layout_test_scene()?
+    let first = layout_grid(move s, .None, 0u64, 0.5, 0.0)?
+    let second_input = layout_test_scene()?
+    let second = layout_grid(move second_input, .None, 0u64, 0.5, 0.0)?
+    assert scene_to_json(first.0) == scene_to_json(second.0)
+    assert first.0.nodes.len() == 3
+}
+
+test "layout align supports min center max and explicit coordinate" {
+    let s = layout_test_scene()?
+    let names = Vec.new<str>()
+    let _ = names.push(move "a")
+    let _ = names.push(move "c")
+    let aligned = layout_align(move s, .Some(names), "x", "min", .Some(0.0))?
+    let a = aligned.0.world_aabb("a")?
+    let c = aligned.0.world_aabb("c")?
+    assert approx(a.min.x, 0.0, 0.000000001)
+    assert approx(c.min.x, 0.0, 0.000000001)
+    let input = layout_test_scene()?
+    let centered = layout_align(move input, .None, "y", "center", .Some(5.0))?
+    for i in 0..centered.0.nodes.len() {
+        let box = centered.0.world_aabb(centered.0.nodes[i].name)?
+        assert approx((box.min.y + box.max.y) * 0.5, 5.0, 0.000000001)
+    }
+}
+
+test "layout snap to ground handles rotated bounds and selected objects" {
+    let s = layout_test_scene()?
+    s.nodes[0].transform.pos.y = 7.0
+    s.nodes[1].transform.pos.y = -3.0
+    let names = Vec.new<str>()
+    let _ = names.push(move "a")
+    let snapped = layout_snap_to_ground(move s, .Some(names), 2.0)?
+    let a = snapped.0.world_aabb("a")?
+    let b = snapped.0.world_aabb("b")?
+    assert approx(a.min.y, 2.0, 0.000000001)
+    assert approx(b.min.y, -4.0, 0.000000001)
+}
+
+test "layout rejects missing duplicate and parented selections" {
+    let s = layout_test_scene()?
+    let missing = Vec.new<str>()
+    let _ = missing.push(move "ghost")
+    let missing_result: Option<(Scene, Vec<str>)> = try { layout_snap_to_ground(move s, .Some(missing), 0.0)? }
+    assert missing_result.is_none()
+    let input = layout_test_scene()?
+    let duplicate = Vec.new<str>()
+    let _ = duplicate.push(move "a")
+    let _ = duplicate.push(move "a")
+    let duplicate_result: Option<(Scene, Vec<str>)> = try { layout_snap_to_ground(move input, .Some(duplicate), 0.0)? }
+    assert duplicate_result.is_none()
+    let parented = layout_test_scene()?
+    parented.nodes[1].parent = .Some("a")
+    let child_result: Option<(Scene, Vec<str>)> = try { layout_snap_to_ground(move parented, .None, 0.0)? }
+    assert child_result.is_some()
+    let child_names = Vec.new<str>()
+    let _ = child_names.push(move "b")
+    let parented = layout_test_scene()?
+    parented.nodes[1].parent = .Some("a")
+    let explicit_child: Option<(Scene, Vec<str>)> = try { layout_snap_to_ground(move parented, .Some(child_names), 0.0)? }
+    assert explicit_child.is_none()
+}
