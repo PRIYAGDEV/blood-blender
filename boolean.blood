@@ -1,0 +1,404 @@
+namespace blender
+
+// Deterministic voxel-lite union and difference. The result is a remeshing at
+// the requested resolution, not an exact triangle CSG operation.
+//
+// A cell is occupied when its centre is inside the selected operand. Only faces
+// between occupied and empty cells are emitted. Integer grid corners are welded
+// through a Map used exclusively for lookup, while cells and directions are
+// walked in fixed Z/Y/X/direction order, so equal inputs produce identical output.
+//
+// The grid spans the exact union AABB. Its last cell on an axis can be narrower
+// than the nominal cell; both sampling and emitted corners use that actual cell.
+// Total cells are capped before allocation, and the exact exposed-face count is
+// checked against DEFAULT_MAX_TRIS before the output mesh is allocated.
+
+@derive(Copy) pub enum BoolOp {
+    Union
+    Diff
+}
+
+// Integer grid dimensions and spacing, derived from the longest AABB axis.
+priv struct VoxelGrid {
+    min: Vec3
+    max: Vec3
+    cell: f64
+    nx: u64
+    ny: u64
+    nz: u64
+}
+
+const MIN_RESOLUTION: u32 = 4u32
+const MAX_RESOLUTION: u32 = 128u32
+// Bound classification memory independently of the output triangle budget.
+const MAX_CELLS: u64 = 262_144u64
+const RAY_EPSILON: f64 = 1e-9
+
+priv fn axis_extent(box: Aabb, axis: u64) -> f64 {
+    if axis == 0 {
+        box.max.x - box.min.x
+    } else if axis == 1 {
+        box.max.y - box.min.y
+    } else {
+        box.max.z - box.min.z
+    }
+}
+
+priv fn grid_axis_count(extent: f64, cell: f64) -> u64 {
+    let quotient = extent / cell
+    let nearest = std.f64.round(quotient)
+    if std.f64.abs(quotient - nearest) <= 1e-9 {
+        return nearest.to_u64()
+    }
+    std.f64.ceil(quotient).to_u64()
+}
+
+priv fn grid_corner(grid: VoxelGrid, axis: u64, index: u64) -> f64 {
+    let origin = if axis == 0 { grid.min.x } else if axis == 1 { grid.min.y } else { grid.min.z }
+    let count = if axis == 0 { grid.nx } else if axis == 1 { grid.ny } else { grid.nz }
+    let maximum = if axis == 0 { grid.max.x } else if axis == 1 { grid.max.y } else { grid.max.z }
+    if index == count {
+        return maximum
+    }
+    origin + index.to_f64() * grid.cell
+}
+
+// Sample at the midpoint of the actual corners, including a truncated last cell.
+priv fn grid_coordinate(grid: VoxelGrid, axis: u64, index: u64) -> f64 {
+    (grid_corner(grid, axis, index) + grid_corner(grid, axis, index + 1)) * 0.5
+}
+
+priv fn cell_index(grid: VoxelGrid, x: u64, y: u64, z: u64) -> u64 {
+    (z * grid.ny + y) * grid.nx + x
+}
+
+priv fn cell_inside(grid: VoxelGrid, cells: Vec<bool>, x: i32, y: i32, z: i32) -> bool {
+    if x < 0 || y < 0 || z < 0 {
+        return false
+    }
+    let ux = x.to_u64()
+    let uy = y.to_u64()
+    let uz = z.to_u64()
+    if ux >= grid.nx || uy >= grid.ny || uz >= grid.nz {
+        return false
+    }
+    cells[cell_index(grid, ux, uy, uz)]
+}
+
+priv fn make_grid(box: Aabb, resolution: u32) -> VoxelGrid fails { MeshError } {
+    if !box.is_valid() {
+        fail .NonFiniteVertex { at: 0 }
+    }
+    let ex = axis_extent(box, 0)
+    let ey = axis_extent(box, 1)
+    let ez = axis_extent(box, 2)
+    let longest = std.f64.max(std.f64.max(ex, ey), ez)
+    if !(longest > 0.0) || !std.f64.is_finite(longest) || ex <= 0.0 || ey <= 0.0 || ez <= 0.0 {
+        fail .BudgetExceeded { wanted: 0, cap: DEFAULT_MAX_TRIS }
+    }
+    let requested = std.num.clamp(resolution, MIN_RESOLUTION, MAX_RESOLUTION)
+    let cell = longest / requested.to_f64()
+    if !(cell > 0.0) || !std.f64.is_finite(cell) {
+        fail .NonFiniteVertex { at: 0 }
+    }
+    let nx = grid_axis_count(ex, cell)
+    let ny = grid_axis_count(ey, cell)
+    let nz = grid_axis_count(ez, cell)
+    if nx == 0 || ny == 0 || nz == 0 {
+        fail .BudgetExceeded { wanted: 0, cap: DEFAULT_MAX_TRIS }
+    }
+    // Division before multiplication keeps the cell-count check overflow-free.
+    if nx > MAX_CELLS || ny > MAX_CELLS || nz > MAX_CELLS {
+        fail .BudgetExceeded { wanted: DEFAULT_MAX_TRIS + 1, cap: DEFAULT_MAX_TRIS }
+    }
+    if nx > MAX_CELLS / ny || nx * ny > MAX_CELLS / nz {
+        fail .BudgetExceeded { wanted: DEFAULT_MAX_TRIS + 1, cap: DEFAULT_MAX_TRIS }
+    }
+    VoxelGrid { min: box.min, max: box.max, cell, nx, ny, nz }
+}
+
+priv fn selected_inside(a: bool, b: bool, op: BoolOp) -> bool {
+    match op {
+        .Union => a || b,
+        .Diff => a && !b,
+    }
+}
+
+// Cross one triangle with a +X ray. Projection onto YZ turns the ray into a
+// point. Edge functions use a fixed half-open tie rule: a point on a shared
+// projected edge belongs to exactly one incident triangle, including diagonals.
+priv fn ray_edge(a: Vec3, b: Vec3, p: Vec3) -> f64 {
+    (b.y - a.y) * (p.z - a.z) - (b.z - a.z) * (p.y - a.y)
+}
+
+priv fn ray_edge_accepted(a: Vec3, b: Vec3, value: f64) -> bool {
+    if value > 0.0 {
+        return true
+    }
+    if value < 0.0 {
+        return false
+    }
+    let dy = b.y - a.y
+    let dz = b.z - a.z
+    dy > 0.0 || (dy == 0.0 && dz > 0.0)
+}
+
+priv fn ray_crosses_triangle(a: Vec3, b: Vec3, c: Vec3, origin: Vec3) -> bool {
+    let denominator = ray_edge(a, b, c)
+    if denominator == 0.0 {
+        return false
+    }
+    // Normalize projected winding, then apply the same directed-edge rule to
+    // all three sides. Exact zeroes therefore cannot double-count a shared edge.
+    let bb = if denominator > 0.0 { b } else { c }
+    let cc = if denominator > 0.0 { c } else { b }
+    if !ray_edge_accepted(a, bb, ray_edge(a, bb, origin)) {
+        return false
+    }
+    if !ray_edge_accepted(bb, cc, ray_edge(bb, cc, origin)) {
+        return false
+    }
+    if !ray_edge_accepted(cc, a, ray_edge(cc, a, origin)) {
+        return false
+    }
+    let aby = b.y - a.y
+    let abz = b.z - a.z
+    let acy = c.y - a.y
+    let acz = c.z - a.z
+    let py = origin.y - a.y
+    let pz = origin.z - a.z
+    let beta = (py * acz - pz * acy) / denominator
+    let gamma = (aby * pz - abz * py) / denominator
+    let hit_x = a.x + beta * (b.x - a.x) + gamma * (c.x - a.x)
+    hit_x > origin.x
+}
+
+/// Whether `p` is inside the closed triangle mesh, using deterministic +X ray
+/// parity. A fixed (0, 1e-9, 1e-9) origin perturbation and half-open transverse
+/// edge rules make rays through edges and vertices stable across runs.
+pub fn point_inside(m: IndexedMesh, p: Vec3) -> bool {
+    if !p.is_finite() {
+        return false
+    }
+    let origin = Vec3 { x: p.x, y: p.y + RAY_EPSILON, z: p.z + RAY_EPSILON }
+    let crossings: u64 = 0
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let ia = t.a.to_u64()
+        let ib = t.b.to_u64()
+        let ic = t.c.to_u64()
+        if ia >= m.positions.len() || ib >= m.positions.len() || ic >= m.positions.len() {
+            continue
+        }
+        if ray_crosses_triangle(m.positions[ia], m.positions[ib], m.positions[ic], origin) {
+            crossings += 1
+        }
+    }
+    crossings % 2 == 1
+}
+
+priv fn build_cells(a: IndexedMesh, b: IndexedMesh, op: BoolOp, grid: VoxelGrid) -> Vec<bool> {
+    let count = grid.nx * grid.ny * grid.nz
+    let cells = Vec.filled<bool>(count, false)
+    for z in 0..grid.nz {
+        let pz = grid_coordinate(grid, 2, z)
+        for y in 0..grid.ny {
+            let py = grid_coordinate(grid, 1, y)
+            for x in 0..grid.nx {
+                let px = grid_coordinate(grid, 0, x)
+                let p = Vec3 { x: px, y: py, z: pz }
+                let inside_a = point_inside(a, p)
+                let inside_b = point_inside(b, p)
+                cells[cell_index(grid, x, y, z)] = selected_inside(inside_a, inside_b, op)
+            }
+        }
+    }
+    cells
+}
+
+priv fn neighbour_absent(grid: VoxelGrid, cells: Vec<bool>, x: i32, y: i32, z: i32, direction: u64) -> bool {
+    if direction == 0 {
+        !cell_inside(grid, cells, x - 1, y, z)
+    } else if direction == 1 {
+        !cell_inside(grid, cells, x + 1, y, z)
+    } else if direction == 2 {
+        !cell_inside(grid, cells, x, y - 1, z)
+    } else if direction == 3 {
+        !cell_inside(grid, cells, x, y + 1, z)
+    } else if direction == 4 {
+        !cell_inside(grid, cells, x, y, z - 1)
+    } else {
+        !cell_inside(grid, cells, x, y, z + 1)
+    }
+}
+
+priv fn exposed_face_count(grid: VoxelGrid, cells: Vec<bool>) -> u64 {
+    let faces: u64 = 0
+    for z in 0..grid.nz {
+        for y in 0..grid.ny {
+            for x in 0..grid.nx {
+                let xi = x.to_i32()
+                let yi = y.to_i32()
+                let zi = z.to_i32()
+                if !cell_inside(grid, cells, xi, yi, zi) {
+                    continue
+                }
+                for direction in 0..6 {
+                    if neighbour_absent(grid, cells, xi, yi, zi, direction) {
+                        faces += 1
+                    }
+                }
+            }
+        }
+    }
+    faces
+}
+
+// Signed integer grid corners are lookup keys only; insertion order never drives output.
+priv fn corner(x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+    (x, y, z)
+}
+
+priv fn corner_position(grid: VoxelGrid, key: (i32, i32, i32)) -> Vec3 {
+    Vec3 {
+        x: grid_corner(grid, 0, key.0.to_u64()),
+        y: grid_corner(grid, 1, key.1.to_u64()),
+        z: grid_corner(grid, 2, key.2.to_u64()),
+    }
+}
+
+priv fn corner_uv(grid: VoxelGrid, key: (i32, i32, i32)) -> Vec3 {
+    Vec3 {
+        x: key.0.to_f64() / grid.nx.to_f64(),
+        y: key.1.to_f64() / grid.ny.to_f64(),
+        z: 0.0,
+    }
+}
+
+// Return the mesh, welding cache, and index for one integer grid corner.
+priv fn welded_corner(
+    move out: IndexedMesh
+    grid: VoxelGrid
+    move cache: Map<(i32, i32, i32), u32>
+    key: (i32, i32, i32)
+) -> (IndexedMesh, Map<(i32, i32, i32), u32>, u32) {
+    if cache.lookup(key) is .Some(index) {
+        return (out, cache, index)
+    }
+    let index = out.positions.len().to_u32()
+    let _ = out.positions.push(move corner_position(grid, key))
+    let _ = out.uvs.push(move corner_uv(grid, key))
+    cache.insert(move key, move index)
+    (out, cache, index)
+}
+
+// Emit one quad in a fixed corner order supplied by the direction-specific
+// caller. Every direction uses the same (a,b,c) + (a,c,d) triangulation.
+priv fn emit_quad(
+    move out: IndexedMesh
+    grid: VoxelGrid
+    move cache: Map<(i32, i32, i32), u32>
+    ka: (i32, i32, i32)
+    kb: (i32, i32, i32)
+    kc: (i32, i32, i32)
+    kd: (i32, i32, i32)
+) -> (IndexedMesh, Map<(i32, i32, i32), u32>) {
+    let first = welded_corner(move out, grid, move cache, ka)
+    out = first.0
+    cache = first.1
+    let a = first.2
+    let second = welded_corner(move out, grid, move cache, kb)
+    out = second.0
+    cache = second.1
+    let b = second.2
+    let third = welded_corner(move out, grid, move cache, kc)
+    out = third.0
+    cache = third.1
+    let c = third.2
+    let fourth = welded_corner(move out, grid, move cache, kd)
+    out = fourth.0
+    cache = fourth.1
+    let d = fourth.2
+    let _ = out.triangles.push(move Triangle { a, b, c })
+    let _ = out.triangles.push(move Triangle { a, b: c, c: d })
+    (out, cache)
+}
+
+// Emit a boundary quad for direction 0..5: -X, +X, -Y, +Y, -Z, +Z.
+// Each order is counter-clockwise when viewed from outside the occupied cell.
+priv fn emit_direction(
+    move out: IndexedMesh
+    grid: VoxelGrid
+    move cache: Map<(i32, i32, i32), u32>
+    x: i32
+    y: i32
+    z: i32
+    direction: u64
+) -> (IndexedMesh, Map<(i32, i32, i32), u32>) {
+    let x1 = x + 1
+    let y1 = y + 1
+    let z1 = z + 1
+    if direction == 0 {
+        emit_quad(move out, grid, move cache,
+            corner(x, y, z), corner(x, y, z1), corner(x, y1, z1), corner(x, y1, z))
+    } else if direction == 1 {
+        emit_quad(move out, grid, move cache,
+            corner(x1, y, z), corner(x1, y1, z), corner(x1, y1, z1), corner(x1, y, z1))
+    } else if direction == 2 {
+        emit_quad(move out, grid, move cache,
+            corner(x, y, z), corner(x1, y, z), corner(x1, y, z1), corner(x, y, z1))
+    } else if direction == 3 {
+        emit_quad(move out, grid, move cache,
+            corner(x, y1, z), corner(x, y1, z1), corner(x1, y1, z1), corner(x1, y1, z))
+    } else if direction == 4 {
+        emit_quad(move out, grid, move cache,
+            corner(x, y, z), corner(x, y1, z), corner(x1, y1, z), corner(x1, y, z))
+    } else {
+        emit_quad(move out, grid, move cache,
+            corner(x, y, z1), corner(x1, y, z1), corner(x1, y1, z1), corner(x, y1, z1))
+    }
+}
+
+priv fn emit_surface(grid: VoxelGrid, cells: Vec<bool>) -> IndexedMesh {
+    let out = IndexedMesh.empty()
+    let cache = Map.new<(i32, i32, i32), u32>()
+    for z in 0..grid.nz {
+        for y in 0..grid.ny {
+            for x in 0..grid.nx {
+                let xi = x.to_i32()
+                let yi = y.to_i32()
+                let zi = z.to_i32()
+                if !cell_inside(grid, cells, xi, yi, zi) {
+                    continue
+                }
+                for direction in 0..6 {
+                    if neighbour_absent(grid, cells, xi, yi, zi, direction) {
+                        let emitted = emit_direction(move out, grid, move cache, xi, yi, zi, direction)
+                        out = emitted.0
+                        cache = emitted.1
+                    }
+                }
+            }
+        }
+    }
+    if out.positions.len() > 0 {
+        out.recompute_normals()
+    }
+    out
+}
+
+/// Remesh `a` union `b`, or `a` minus `b`, on a deterministic voxel grid.
+/// Resolution is clamped to 4..=128 cells on the longest axis. Total cells are
+/// capped for bounded memory, and the exact exposed-face projection is checked
+/// against DEFAULT_MAX_TRIS before the output mesh is allocated.
+pub fn apply(a: IndexedMesh, b: IndexedMesh, op: BoolOp, resolution: u32) -> IndexedMesh fails { MeshError } {
+    let box = a.aabb().union(b.aabb())
+    let grid = make_grid(box, resolution)?
+    let cells = build_cells(a, b, op, grid)
+    let face_count = exposed_face_count(grid, cells)
+    let wanted = face_count * 2
+    if wanted > DEFAULT_MAX_TRIS {
+        fail .BudgetExceeded { wanted, cap: DEFAULT_MAX_TRIS }
+    }
+    emit_surface(grid, cells)
+}

@@ -1,0 +1,129 @@
+namespace blender
+
+fn snapshot_test_transform(x: f64, y: f64, z: f64) -> Transform {
+    Transform {
+        pos: Vec3 { x, y, z }
+        rot_deg: Vec3 { x: 10.0, y: 20.0, z: 30.0 }
+        scale: Vec3 { x: 2.0, y: 3.0, z: 4.0 }
+    }
+}
+
+fn snapshot_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(100)
+    s.units = "cm"
+    s.add(Node {
+        name: "root"
+        parent: .None
+        transform: snapshot_test_transform(1.0, 2.0, 3.0)
+        mesh: cube(2.0)?
+    })?
+    s.add(Node {
+        name: "child"
+        parent: .Some("root")
+        transform: snapshot_test_transform(-4.0, 5.0, -6.0)
+        mesh: cylinder(0.8, 3.0, 12u32, true)?
+    })?
+    s
+}
+
+fn assert_same_scene(a: Scene, b: Scene) {
+    assert a.max_tris == b.max_tris
+    assert a.units == b.units
+    assert a.nodes.len() == b.nodes.len()
+    for i in 0..a.nodes.len() {
+        assert a.nodes[i].name == b.nodes[i].name
+        assert a.nodes[i].parent == b.nodes[i].parent
+        assert a.nodes[i].transform.pos.x == b.nodes[i].transform.pos.x
+        assert a.nodes[i].transform.pos.y == b.nodes[i].transform.pos.y
+        assert a.nodes[i].transform.pos.z == b.nodes[i].transform.pos.z
+        assert a.nodes[i].transform.rot_deg.x == b.nodes[i].transform.rot_deg.x
+        assert a.nodes[i].transform.rot_deg.y == b.nodes[i].transform.rot_deg.y
+        assert a.nodes[i].transform.rot_deg.z == b.nodes[i].transform.rot_deg.z
+        assert a.nodes[i].transform.scale.x == b.nodes[i].transform.scale.x
+        assert a.nodes[i].transform.scale.y == b.nodes[i].transform.scale.y
+        assert a.nodes[i].transform.scale.z == b.nodes[i].transform.scale.z
+        assert a.nodes[i].mesh.positions.len() == b.nodes[i].mesh.positions.len()
+        assert a.nodes[i].mesh.normals.len() == b.nodes[i].mesh.normals.len()
+        assert a.nodes[i].mesh.uvs.len() == b.nodes[i].mesh.uvs.len()
+        assert a.nodes[i].mesh.triangle_count() == b.nodes[i].mesh.triangle_count()
+        assert a.nodes[i].mesh.material_id == b.nodes[i].mesh.material_id
+    }
+}
+
+test "snapshot scene JSON round trip preserves scene data" {
+    let original = snapshot_test_scene()?
+    let restored = scene_from_json(scene_to_json(original))?
+    assert_same_scene(original, restored)
+}
+
+test "snapshot scene JSON encoding is byte deterministic" {
+    let s = snapshot_test_scene()?
+    let first = scene_to_json(s)
+    let second = scene_to_json(s)
+    assert first == second
+    assert scene_to_json(scene_from_json(first)?) == first
+}
+
+test "snapshot names accept portable names and reject paths" {
+    assert valid_snapshot_name("base-1")
+    assert valid_snapshot_name("a.b")
+    assert !valid_snapshot_name("")
+    assert !valid_snapshot_name(".")
+    assert !valid_snapshot_name("..")
+    assert !valid_snapshot_name("../etc")
+    assert !valid_snapshot_name("a/b")
+    assert !valid_snapshot_name(r"a\b")
+    let long_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert long_name.len() == 65
+    assert !valid_snapshot_name(long_name)
+    let max_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert max_name.len() == 64
+    assert valid_snapshot_name(max_name)
+}
+
+test "snapshot write and read round trip in memory" {
+    provide { std.sys.MemFs } {
+        let s = snapshot_test_scene()?
+        snapshot_write("scene", "base-1", s)?
+        let restored = snapshot_read("scene", "base-1")?
+        assert_same_scene(s, restored)
+        assert !(std.sys.Fs.exists("scene/.snapshots/base-1.json.tmp")?)
+    }
+}
+
+test "snapshot list returns sorted names without extensions" {
+    provide { std.sys.MemFs } {
+        let s = snapshot_test_scene()?
+        snapshot_write("scene", "zeta", s)?
+        snapshot_write("scene", "alpha", s)?
+        snapshot_write("scene", "middle", s)?
+        let names = snapshot_list("scene")?
+        assert names.len() == 3
+        assert names[0] == "alpha"
+        assert names[1] == "middle"
+        assert names[2] == "zeta"
+        assert snapshot_list("missing")?.is_empty()
+    }
+}
+
+test "snapshot missing file and malformed JSON fail cleanly" {
+    provide { std.sys.MemFs } {
+        let missing: Option<Scene> = try { snapshot_read("scene", "absent")? }
+        assert missing.is_none()
+        std.sys.Fs.make_dir_all("scene/.snapshots")?
+        std.sys.write_text("scene/.snapshots/broken.json", "{not json")?
+        let broken: Option<Scene> = try { snapshot_read("scene", "broken")? }
+        assert broken.is_none()
+    }
+    let malformed: Option<Scene> = try { scene_from_json("{not json")? }
+    assert malformed.is_none()
+}
+
+test "snapshot write rejects an invalid name without files" {
+    provide { std.sys.MemFs } {
+        let s = snapshot_test_scene()?
+        let result: Option<()> = try { snapshot_write("scene", "../escape", s)? }
+        assert result.is_none()
+        assert !(std.sys.Fs.exists("scene/.snapshots")?? false)
+    }
+}
