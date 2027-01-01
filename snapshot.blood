@@ -62,6 +62,7 @@ struct SnapshotLight {
     direction: SnapshotVec3
     color: str
     energy: f64
+    shadows: bool = true
 }
 
 @derive(std.Json)
@@ -177,7 +178,9 @@ fn push_json_light(move out: str, light: Light) -> str {
     out.push(",\"color\":")
     push_json_string(mut out, light.color)
     let energy = format_f64(light.energy)
-    out.push(",\"energy\":$energy}")
+    out.push(",\"energy\":$energy,\"shadows\":")
+    out.push(inspect_bool(light.shadows))
+    out.push("}")
     out
 }
 
@@ -311,6 +314,7 @@ fn snapshot_light_from_json(move light: SnapshotLight) -> Light {
         direction: snapshot_vec(light.direction)
         color: light.color
         energy: light.energy
+        shadows: light.shadows
     }
 }
 

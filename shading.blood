@@ -1,0 +1,47 @@
+namespace blender
+
+const SHADING_AMBIENT: f64 = 0.18
+const SHADING_DEPTH_TINT: f64 = 0.12
+
+fn shading_channel(value: f64) -> u8 {
+    std.f64.clamp(value, 0.0, 255.0).round().to_u8()
+}
+
+fn shading_intensity(light: Light, shadowed: bool) -> f64 {
+    if shadowed || !std.f64.is_finite(light.energy) || light.energy <= 0.0 {
+        return 0.0
+    }
+    light.energy
+}
+
+pub fn shade_surface(normal: Vec3, view: Vec3, depth: f64, light: Light, material: ResolvedMaterial, shadowed: bool) -> (u8, u8, u8) {
+    let n = normal.normalized()
+    let l = light_vector(light)
+    let v = view.normalized()
+    let h = l.add(v).normalized()
+    let intensity = shading_intensity(light, shadowed)
+    let metallic = std.f64.clamp(material.metallic, 0.0, 1.0)
+    let roughness = std.f64.clamp(material.roughness, 0.03, 1.0)
+    let emission = if std.f64.is_finite(material.emission) {
+        std.f64.max(material.emission, 0.0)
+    } else {
+        0.0
+    }
+    let diffuse = std.f64.max(n.dot(l), 0.0) * intensity * (1.0 - 0.75 * metallic)
+    let roughness2 = roughness * roughness
+    let power = std.f64.clamp(2.0 / (roughness2 * roughness2) - 2.0, 2.0, 2048.0)
+    let highlight = std.f64.pow(std.f64.max(n.dot(h), 0.0), power)
+    let specular = highlight * (0.04 + 0.96 * metallic) * (1.0 - 0.75 * roughness) * intensity
+    let light_color = light_color_vec(light)
+    let white = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let specular_tint = white.scale(1.0 - metallic).add(material.base.scale(metallic))
+    let tint = 1.0 - SHADING_DEPTH_TINT * (1.0 - std.f64.clamp(depth, 0.0, 1.0))
+    let ambient = SHADING_AMBIENT * tint
+    let direct = diffuse * tint
+    let specular = specular * tint
+    (
+        shading_channel(255.0 * (material.base.x * (ambient + direct * light_color.x + emission) + light_color.x * specular_tint.x * specular)),
+        shading_channel(255.0 * (material.base.y * (ambient + direct * light_color.y + emission) + light_color.y * specular_tint.y * specular)),
+        shading_channel(255.0 * (material.base.z * (ambient + direct * light_color.z + emission) + light_color.z * specular_tint.z * specular)),
+    )
+}

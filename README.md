@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 165 tests
+   blood test      # 188 tests
    blood build     # produces blender.exe
    ```
 
@@ -56,8 +56,11 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe add pyramid --name pyramid1 --size 2 --height 3 --color "#66ccff" --dir . --json
 .\blender.exe op cube1 transform pos=1,0,0 --dir . --json
 .\blender.exe op cube1 subdivide levels=1 --dir . --json
+.\blender.exe add cube --name metal --color "#cc3333" --metallic 0.9 --roughness 0.16 --emission 0.02 --dir . --json
+.\blender.exe op metal material --roughness 0.3 --emission 0.1 --dir . --json
+.\blender.exe light --name key --direction=-0.5,-1,-0.25 --intensity 1.7 --color "#fff2df" --shadows on --dir . --json
 .\blender.exe inspect --dir . --json
-.\blender.exe render --view iso --out iso.png --dir . --json
+.\blender.exe render --view iso --out iso.png --ssaa 2 --shadows on --dir . --json
 .\blender.exe export --out out.obj --dir . --json
 ```
 
@@ -78,7 +81,7 @@ Each `result` is the same envelope the CLI prints. Errors use the standard codes
 
 ## Agent batch API (scene schema v2)
 
-Group A methods are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
+Group A batch methods and Group B look controls are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
 
 ```powershell
 '{"jsonrpc":"2.0","id":1,"method":"create_scene","params":{"materials":[{"name":"red","base_color":"#ff0000","metallic":0.1,"roughness":0.4}],"lights":[{"name":"sun","kind":"directional","direction":[0,-1,0],"energy":2}],"camera":{"pos":[6,4,6],"target":[0,0,0],"fov_deg":45},"objects":[{"name":"box","kind":"cube","size":2,"material":"red","pos":[0,1,0]}]}}',
@@ -95,21 +98,46 @@ Group A methods are available over the same newline-delimited JSON-RPC transport
 | `undo` / `redo` | Restore exact prior scene bytes. New mutations clear the redo branch. |
 | `history` | Return current undo/redo counts. |
 
-Undo/redo covers batch calls and existing `new`, `add`, `op`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 2`; legacy v1 documents without that field still load with empty material/light lists and the default camera. Future schema versions are rejected with a JSON error.
+Undo/redo covers batch calls and existing `new`, `add`, `op`, `light`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 2`; legacy v1 documents without that field still load with empty material/light lists and the default camera. Future schema versions are rejected with a JSON error.
 
-Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials also persist `metallic`, `roughness`, `emission`, and `alpha`; lights persist kind/position/direction/color/energy, and the scene persists its camera. These records are schema-ready for Group B—the current renderer still uses its fixed software lighting and `front`/`side`/`top`/`iso` views, while truecolor base colors already render.
+Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials persist `metallic`, `roughness`, `emission`, and `alpha`; lights persist kind/position/direction/color/energy, and the scene persists its camera. Scene schema remains version 2: legacy scene and light records still load, and a missing light `shadows` field defaults to `true`.
+
+## Lighting, materials and anti-aliasing
+
+The first directional light in insertion order is active. If a scene has no directional light, rendering uses a backward-compatible default: direction `(-0.4,-0.8,-0.6)`, intensity `1.0`, white color, and shadows enabled. Other light kinds remain valid scene records but do not yet affect the software renderer.
+
+Set the active light through CLI or RPC:
+
+```powershell
+.\blender.exe light --name key --direction=-0.5,-1,-0.25 --intensity 1.7 --shadows on --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"light","params":{"name":"key","direction":[-0.5,-1,-0.25],"intensity":1.7,"shadows":true}}' | .\blender.exe serve --dir .
+```
+
+CLI and RPC `light` accept `intensity` or its `energy` alias. Light records in `create_scene` and `scene_patch` accept both names too. Directions must be finite and non-zero; intensity must be finite and non-negative. Invalid requests return a JSON error without changing the scene or history.
+
+`add` and `op <target> material` accept `--metallic`, `--roughness`, and `--emission`; the same fields are accepted by RPC `add`/`op`, object entries in `create_scene`/`scene_patch`, and named material records. Metallic and roughness are in `0..1`; emission is non-negative. Unspecified fields in a named-material patch are preserved. Legacy color-only edits on objects without a named material keep their original behavior.
+
+The CPU shader combines directional diffuse lighting, ambient/depth tint, Blinn specular highlights, and emission. Metallic reduces diffuse response and tints specular reflection with the base color; roughness changes highlight width and intensity; emission is self-lit and independent of light intensity and shadows. Truecolor base and light colors are supported. Emission does not add bloom, and persisted `alpha` is not yet rendered as transparency.
+
+Shadows are deterministic hard ray/triangle tests on the CPU, not soft shadow mapping. They are enabled by default and can be controlled per light with `shadows` and per render with `shadows`. Render supersampling accepts `ssaa: 1`, `2`, or `4` (CLI `--ssaa 1|2|4`), with default `2`; requested output dimensions never change. The renderer caps work at 33,554,432 samples and 2048×2048 output, returning a JSON error instead of crashing when a request exceeds those limits. Render responses report the active light, `ssaa`, and `shadows` values.
+
+```powershell
+.\blender.exe render --view iso --out look.png --width 512 --height 512 --ssaa 2 --shadows on --dir . --json
+'{"jsonrpc":"2.0","id":2,"method":"render","params":{"view":"iso","out":"look.png","width":512,"height":512,"ssaa":2,"shadows":true}}' | .\blender.exe serve --dir .
+```
 
 ## Verbs
 
 | Verb | Purpose |
 |---|---|
 | `new` | Create an empty scene |
-| `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid` or `plane`, with optional TRS and truecolor |
-| `op <target> <op>` | `transform`, `extrude`, `subdivide`, `bevel`, `material` or `color` an existing object |
+| `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid` or `plane`, with optional TRS, truecolor, metallic, roughness and emission |
+| `op <target> <op>` | `transform`, `extrude`, `subdivide`, `bevel`, `material` or `color` an existing object; `material` accepts PBR options |
+| `light` | Set directional light name, direction, intensity, truecolor and shadows |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
-| `render` | Software-render a view (`front`, `side`, `top`, `iso`) to PNG (`--view`, `--out`, `--width`, `--height`; default 512×512) |
+| `render` | Software-render a view (`front`, `side`, `top`, `iso`) to PNG (`--view`, `--out`, `--width`, `--height`, `--ssaa`, `--shadows`; default 512×512, SSAA 2) |
 | `export` | Write a Wavefront OBJ file |
 | `serve` | JSON-RPC over stdin/stdout |
 
@@ -158,9 +186,15 @@ Register `mcp-app/server.mjs` in a plugin's `mcp_config.json` (with `BLOOD_BLEND
 
 This 512×512 render was produced headlessly with three RPC calls: `create_scene`, `auto_layout`, and `render`. Repeating the same requests produces byte-identical scene JSON, history, and PNG output.
 
+## Group B render
+
+![Directional shadows, metallic and rough materials, smooth specular highlights and an emissive pyramid](artifacts/group-b-lighting.png)
+
+This 512×512 SSAA 2 render uses one `create_scene` call followed by two `render` calls (shadows on and off). It contains five objects, five materials, one directional light, and 1,078 triangles. The lighting PNG SHA-256 is `1ae240928a2e79c6b4800a42f9bed68b06b1a3253af498a3d4c164f7d63d0a89`; the shadows-off comparison is `3586dc8c94da43cb5b5ab284dbb0f0554190c03b198db6a218c843464fff632d`. Two fresh runs produced byte-identical responses, scene JSON, history, and both PNG files.
+
 ## Known limitations
 
 - Voxel booleans (`boolean.apply` in the library) remesh at a chosen resolution. They are watertight and deterministic but not an exact B-rep. They are not exposed as a CLI `op`.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
-- `blood lint` still reports pre-existing `silent_catch` / `empty_catch_swallow` / `unwired_export` warnings and `large_copy_struct` advice. Group A adds no new lint findings and removes four existing `silent_catch` warnings.
+- `blood lint` still reports 38 pre-existing `silent_catch` / `empty_catch_swallow` / `unwired_export` warnings and `large_copy_struct` advice. Group B adds no new lint findings; Group A removed four existing `silent_catch` warnings.

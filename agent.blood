@@ -69,6 +69,15 @@ fn agent_optional_number_field(object: std.json.Value, key: str) -> Option<f64> 
     .None
 }
 
+fn agent_bool_field(object: std.json.Value, key: str, fallback: bool) -> bool fails { AgentError } {
+    if object.get_view(key) is .Some(value) {
+        return value.as_bool() ?? {
+            fail agent_invalid("$key must be a boolean")
+        }
+    }
+    fallback
+}
+
 fn agent_u64_value(value: std.json.Value, context: str) -> u64 fails { AgentError } {
     value.as_u64() ?? {
         fail agent_invalid("$context must be a non-negative integer")
@@ -143,7 +152,7 @@ fn agent_color_id(raw: str) -> u32 fails { AgentError } {
 fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
     let keys = Vec.new<str>()
     let values = Vec.new<str>()
-    let numeric_keys = ["size", "radius", "height", "distance", "amount"]
+    let numeric_keys = ["size", "radius", "height", "distance", "amount", "metallic", "roughness", "emission"]
     for key in numeric_keys {
         if object.get_view(key) is .Some(value) {
             let number = agent_number_value(value, key)?
@@ -221,18 +230,25 @@ fn agent_default_light(name: str) -> Light {
         direction: Vec3 { x: 0.0, y: -1.0, z: 0.0 }
         color: "#ffffff"
         energy: 1.0
+        shadows: true
     }
 }
 
 fn agent_light(value: std.json.Value, base: Light) -> Light fails { AgentError } {
     agent_expect_object(value, "light")?
+    let energy = if value.get_view("intensity") is .Some(intensity) {
+        agent_number_value(intensity, "intensity")?
+    } else {
+        agent_number_field(value, "energy", base.energy)?
+    }
     let light = Light {
         name: agent_string_field(value, "name", base.name)?
         kind: agent_string_field(value, "kind", base.kind)?
         pos: agent_vec3_field(value, "pos", base.pos)?
         direction: agent_vec3_field(value, "direction", base.direction)?
         color: agent_string_field(value, "color", base.color)?
-        energy: agent_number_field(value, "energy", base.energy)?
+        energy
+        shadows: agent_bool_field(value, "shadows", base.shadows)?
     }
     if light.name.is_empty() {
         fail agent_invalid("light name must not be empty")
@@ -290,6 +306,25 @@ fn agent_has_geometry_options(value: std.json.Value) -> bool {
         }
     }
     false
+}
+
+fn agent_has_pbr(value: std.json.Value) -> bool {
+    value.get_view("metallic") is .Some(_) || value.get_view("roughness") is .Some(_) || value.get_view("emission") is .Some(_)
+}
+
+fn agent_apply_pbr(mut s: Scene, node_index: u64, value: std.json.Value) -> () fails { AgentError } {
+    if !agent_has_pbr(value) {
+        return
+    }
+    let options = agent_options(value)?
+    let patch = material_patch_from_options(options) catch {
+        MaterialError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
+    }
+    apply_material_patch(mut s, node_index, patch) catch {
+        MaterialError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
+        SceneError.DuplicateName { name } => fail AgentError { kind: .DuplicateName, message: "duplicate material name '$name'" },
+        _ => fail AgentError { kind: .InvalidScene, message: "could not apply object material" },
+    }
 }
 
 fn agent_node(value: std.json.Value, base: Option<Node>, s: Scene) -> Node fails { AgentError } {
@@ -452,6 +487,7 @@ pub fn agent_create_scene(params: std.json.Value, max_tris: u64) -> Scene fails 
             let value = list.at_view(i) ?? { fail agent_invalid("invalid object at index $i") }
             let node = agent_node(value, .None, s)?
             s.add(node) catch { error => fail agent_scene_error(error) }
+            agent_apply_pbr(mut s, s.nodes.len() - 1, value)?
         }
     }
     agent_validate_scene(s)?
@@ -671,6 +707,8 @@ pub fn agent_patch_scene(move s: Scene, params: std.json.Value) -> Scene fails {
             } else {
                 s.add(node) catch { error => fail agent_scene_error(error) }
             }
+            let node_index = if existing is .Some(index) { index } else { s.nodes.len() - 1 }
+            agent_apply_pbr(mut s, node_index, value)?
         }
     }
     agent_validate_scene(s)?

@@ -26,6 +26,7 @@ pub struct Light {
     pub direction: Vec3
     pub color: str
     pub energy: f64
+    pub shadows: bool = true
 }
 
 pub struct SceneCamera {

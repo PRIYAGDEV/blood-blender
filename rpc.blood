@@ -78,6 +78,30 @@ fn rpc_param_uint(params: std.json.Value, key: str, fallback: u64) -> u64 {
     }
 }
 
+fn rpc_bool_option(params: std.json.Value, key: str, fallback: bool) -> Option<bool> {
+    if params.get_view(key) is .Some(value) {
+        return value.as_bool()
+    }
+    .Some(fallback)
+}
+
+fn rpc_ssaa_option(params: std.json.Value) -> Option<u32> {
+    if params.get_view("ssaa") is .Some(value) {
+        let ssaa = value.as_u64() ?? { return .None }
+        if ssaa != 1 && ssaa != 2 && ssaa != 4 {
+            return .None
+        }
+        return .Some(ssaa.to_u32())
+    }
+    .Some(default_render_options().ssaa)
+}
+
+fn rpc_render_options(params: std.json.Value) -> Option<RenderOptions> {
+    let shadows = rpc_bool_option(params, "shadows", default_render_options().shadows) ?? { return .None }
+    let ssaa = rpc_ssaa_option(params) ?? { return .None }
+    .Some(RenderOptions { shadows, ssaa })
+}
+
 fn rpc_options(params: std.json.Value) -> Options {
     let o = Options.new()
     let keys = o.keys
@@ -117,6 +141,21 @@ fn rpc_options(params: std.json.Value) -> Options {
     let amount = rpc_param_num(params, "amount", 0.05)
     let _ = keys.push(move "amount")
     let _ = values.push(move format_f64(amount))
+    if params.get_view("metallic") is .Some(_) {
+        let metallic = rpc_param_num(params, "metallic", 0.0)
+        let _ = keys.push(move "metallic")
+        let _ = values.push(move format_f64(metallic))
+    }
+    if params.get_view("roughness") is .Some(_) {
+        let roughness = rpc_param_num(params, "roughness", 0.5)
+        let _ = keys.push(move "roughness")
+        let _ = values.push(move format_f64(roughness))
+    }
+    if params.get_view("emission") is .Some(_) {
+        let emission = rpc_param_num(params, "emission", 0.0)
+        let _ = keys.push(move "emission")
+        let _ = values.push(move format_f64(emission))
+    }
     let pos = rpc_param_str(params, "pos") ?? ""
     if pos != "" {
         let _ = keys.push(move "pos")
@@ -163,6 +202,38 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         }
         return envelope_ok("{\"created\":true}", summary_json(s))
     }
+    if method == "light" {
+        let s = load_scene(dir, max_tris) catch {
+            _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+        }
+        let active = active_directional_light(s)
+        let direction = if params.get_view("direction") is .Some(value) {
+            agent_vec3(value, active.direction, "direction") catch { error => return agent_error_envelope(error) }
+        } else {
+            active.direction
+        }
+        let intensity = if params.get_view("intensity") is .Some(value) {
+            agent_number_value(value, "intensity") catch { error => return agent_error_envelope(error) }
+        } else if params.get_view("energy") is .Some(value) {
+            agent_number_value(value, "energy") catch { error => return agent_error_envelope(error) }
+        } else {
+            active.energy
+        }
+        let color = agent_string_field(params, "color", active.color) catch { error => return agent_error_envelope(error) }
+        let shadows = agent_bool_field(params, "shadows", active.shadows) catch { error => return agent_error_envelope(error) }
+        let name = agent_optional_string_field(params, "name") catch { error => return agent_error_envelope(error) }
+        let before_text = scene_to_json(s)
+        set_directional_light(mut s, name, direction, intensity, color, shadows) catch {
+            LightError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+            SceneError.DuplicateName { name } => return envelope_err(EnvelopeError { kind: .DuplicateName, message: "duplicate light name '$name'" }, "null"),
+            _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not set directional light" }, "null"),
+        }
+        if !commit_scene_ok(dir, move before_text, s) {
+            return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene" }, "null")
+        }
+        let state = light_state_json(active_directional_light(s))
+        return envelope_ok("{\"light\":$state}", summary_json(s))
+    }
     if method == "inspect" {
         let s = load_scene(dir, max_tris) catch {
             _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
@@ -176,7 +247,11 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
             return envelope_err(EnvelopeError { kind: .Usage, message: "unknown primitive '$kind'" }, "null")
         }
         let name = rpc_param_str(params, "name") ?? kind.clone()
+        let _ = agent_options(params) catch { error => return agent_error_envelope(error) }
         let o = rpc_options(params)
+        let material_patch = material_patch_from_options(o) catch {
+            MaterialError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null")
+        }
         let mesh = make_primitive(kind, o) catch {
             _ => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not build '$kind'" }, "null")
         }
@@ -196,6 +271,13 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
             .Err(.BudgetExceeded { wanted, cap }) => envelope_err(EnvelopeError { kind: .BudgetExceeded, message: "triangle budget exceeded: wanted $wanted cap $cap" }, "null"),
             .Err(_) => envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not add object" }, "null"),
             .Ok(()) => {
+                if options_have_pbr(o) {
+                    apply_material_patch(mut s, s.nodes.len() - 1, material_patch) catch {
+                        MaterialError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+                        SceneError.DuplicateName { name } => return envelope_err(EnvelopeError { kind: .DuplicateName, message: "duplicate material name '$name'" }, "null"),
+                        _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not apply material" }, "null"),
+                    }
+                }
                 if !commit_scene_ok(dir, move before_text, s) {
                     return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene" }, "null")
                 }
@@ -211,10 +293,12 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         let s = load_scene(dir, max_tris) catch {
             _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
         }
+        let _ = agent_options(params) catch { error => return agent_error_envelope(error) }
         let o = rpc_options(params)
         let before_text = scene_to_json(s)
         let updated = apply_op(move s, target, op, o) catch {
             SceneError.NotFound { .. } => return envelope_err(EnvelopeError { kind: .NotFound, message: "no object named '$target'" }, "null"),
+            MaterialError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
             _ => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not apply '$op'" }, "null"),
         }
         if !commit_scene_ok(dir, move before_text, updated) {
@@ -259,10 +343,13 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         let out = rpc_param_str(params, "out") ?? "render.png"
         let width = rpc_param_uint(params, "width", 512).to_u32()
         let height = rpc_param_uint(params, "height", 512).to_u32()
+        let options = rpc_render_options(params) ?? {
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4" }, "null")
+        }
         let s = load_scene(dir, max_tris) catch {
             _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
         }
-        let png = render_png(s, view, width, height) catch {
+        let png = render_png_with_options(s, view, width, height, options) catch {
             _ => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not render scene" }, "null")
         }
         make_parent_dirs(out) catch {
@@ -271,7 +358,10 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         std.sys.Fs.write(out, png) catch {
             _ => return envelope_err(EnvelopeError { kind: .Io, message: "could not write '$out'" }, "null")
         }
-        envelope_ok("{\"rendered\":\"${json_escape(out)}\",\"view\":\"$view_text\"}", summary_json(s))
+        let ssaa = options.ssaa
+        let shadows = inspect_bool(options.shadows)
+        let light = light_state_json(active_directional_light(s))
+        envelope_ok("{\"rendered\":\"${json_escape(out)}\",\"view\":\"$view_text\",\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", summary_json(s))
     } else if method == "rollback" {
         let name = rpc_param_str(params, "name") ?? ""
         let before = load_scene_ok(dir, max_tris) ?? {
@@ -311,7 +401,7 @@ pub fn handle_line(line: str, dir: str, max_tris: u64) -> str needs { std.sys.Fs
         return rpc_error(id, RPC_INVALID_REQUEST, "method must be a string")
     }
     let params = request.get_view("params") ?? rpc_null_id()
-    let known = method_name == "new" || method_name == "add" || method_name == "op" || method_name == "inspect" || method_name == "export" || method_name == "snapshot" || method_name == "rollback" || method_name == "render" || method_name == "create_scene" || method_name == "scene_patch" || method_name == "scene_diff" || method_name == "auto_layout" || method_name == "undo" || method_name == "redo" || method_name == "history"
+    let known = method_name == "new" || method_name == "light" || method_name == "add" || method_name == "op" || method_name == "inspect" || method_name == "export" || method_name == "snapshot" || method_name == "rollback" || method_name == "render" || method_name == "create_scene" || method_name == "scene_patch" || method_name == "scene_diff" || method_name == "auto_layout" || method_name == "undo" || method_name == "redo" || method_name == "history"
     if !known {
         if !has_id {
             return ""

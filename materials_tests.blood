@@ -1,0 +1,116 @@
+namespace blender
+
+fn material_test_options(entries: [str]) -> Options {
+    let o = Options.new()
+    let i: u64 = 0
+    while i < entries.len() {
+        let _ = o.keys.push(move entries[i].clone())
+        let _ = o.values.push(move entries[i + 1].clone())
+        i += 2
+    }
+    o
+}
+
+fn material_test_node(name: str, material: Option<str>) -> Node fails { MeshError } {
+    Node {
+        name: name.clone()
+        parent: .None
+        transform: default_transform()
+        mesh: cube(2.0)?
+        material: material.clone()
+    }
+}
+
+test "material truecolor parsing and canonical hex round trip" {
+    let id = color_to_id("#12aBcF")?
+    assert id == 16777216u32 + 1223631u32
+    assert id_to_color(id) == "#12abcf"
+    assert color_to_id(id_to_color(id))? == id
+    let color = color_to_vec3("#ff0000")?
+    assert approx(color.x, 1.0, 0.000000001)
+    assert approx(color.y, 0.0, 0.000000001)
+    assert approx(color.z, 0.0, 0.000000001)
+}
+
+test "material PBR patch creates named material and survives scene round trip" {
+    let s = Scene.new(100)
+    s.add(material_test_node("box", .None)?)?
+    s.nodes[0].mesh.material_id = color_to_id("#ff0000")?
+    let options = material_test_options(["color", "#00ff00", "metallic", "0.8", "roughness", "0.2", "emission", "1.5"])
+    let patch = material_patch_from_options(options)?
+    apply_material_patch(mut s, 0, patch)?
+    assert s.nodes[0].material == .Some("box__material")
+    assert s.materials.len() == 1
+    assert s.materials[0].base_color == "#00ff00"
+    assert approx(s.materials[0].metallic, 0.8, 0.000000001)
+    assert approx(s.materials[0].roughness, 0.2, 0.000000001)
+    assert approx(s.materials[0].emission, 1.5, 0.000000001)
+    assert s.nodes[0].mesh.material_id == color_to_id("#00ff00")?
+    let restored = scene_from_json(scene_to_json(s))?
+    let resolved = resolved_material(restored, 0)
+    assert approx(resolved.metallic, 0.8, 0.000000001)
+    assert approx(resolved.roughness, 0.2, 0.000000001)
+    assert approx(resolved.emission, 1.5, 0.000000001)
+    assert approx(resolved.base.y, 1.0, 0.000000001)
+}
+
+test "material patch preserves unspecified named material fields" {
+    let s = Scene.new(100)
+    s.add_material(Material {
+        name: "paint"
+        base_color: "#123456"
+        metallic: 0.25
+        roughness: 0.7
+        emission: 0.1
+        alpha: 0.9
+    })?
+    s.add(material_test_node("box", .Some("paint"))?)?
+    let patch = material_patch_from_options(material_test_options(["roughness", "0.2"]))?
+    apply_material_patch(mut s, 0, patch)?
+    assert s.materials[0].base_color == "#123456"
+    assert approx(s.materials[0].metallic, 0.25, 0.000000001)
+    assert approx(s.materials[0].roughness, 0.2, 0.000000001)
+    assert approx(s.materials[0].emission, 0.1, 0.000000001)
+    assert approx(s.materials[0].alpha, 0.9, 0.000000001)
+}
+
+test "material color only legacy patch does not add a material" {
+    let s = Scene.new(100)
+    s.add(material_test_node("legacy", .None)?)?
+    let patch = material_patch_from_options(material_test_options(["color", "#0000ff"]))?
+    apply_material_patch(mut s, 0, patch)?
+    assert s.materials.is_empty()
+    assert s.nodes[0].material is .None
+    assert s.nodes[0].mesh.material_id == color_to_id("#0000ff")?
+    let empty = material_patch_from_options(Options.new())?
+    apply_material_patch(mut s, 0, empty)?
+    assert s.nodes[0].mesh.material_id == 0u32
+    assert s.materials.is_empty()
+}
+
+test "material generated names avoid deterministic collisions" {
+    let s = Scene.new(100)
+    s.add_material(Material {
+        name: "box__material"
+        base_color: "#ffffff"
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha: 1.0
+    })?
+    s.add(material_test_node("box", .None)?)?
+    let patch = material_patch_from_options(material_test_options(["metallic", "0.5"]))?
+    apply_material_patch(mut s, 0, patch)?
+    assert s.nodes[0].material == .Some("box__material~2")
+}
+
+test "material rejects invalid PBR values and colors cleanly" {
+    let metallic: Option<MaterialPatch> = try { material_patch_from_options(material_test_options(["metallic", "1.5"]))? }
+    assert metallic.is_none()
+    let roughness: Option<MaterialPatch> = try { material_patch_from_options(material_test_options(["roughness", "-0.1"]))? }
+    assert roughness.is_none()
+    let emission: Option<MaterialPatch> = try { material_patch_from_options(material_test_options(["emission", "-1"]))? }
+    assert emission.is_none()
+    let color: Option<MaterialPatch> = try { material_patch_from_options(material_test_options(["color", "bad"]))? }
+    assert color.is_none()
+}

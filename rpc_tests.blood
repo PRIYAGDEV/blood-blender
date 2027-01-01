@@ -204,3 +204,82 @@ test "rpc existing add participates in undo and redo" {
         assert load_scene(".", DEFAULT_MAX_TRIS)?.nodes.len() == 1
     }
 }
+
+test "rpc group-b add and op material persist PBR and truecolor" {
+    provide { std.sys.MemFs } {
+        let add_params = r##"{"kind":"cube","name":"box","color":"#ff0000","metallic":0.7,"roughness":0.25,"emission":0.5}"##
+        let added = handle_line(rpc_request("1", "add", add_params), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert s.nodes[0].material == .Some("box__material")
+        assert s.materials.len() == 1
+        assert approx(s.materials[0].metallic, 0.7, 0.000000001)
+        assert approx(s.materials[0].roughness, 0.25, 0.000000001)
+        assert approx(s.materials[0].emission, 0.5, 0.000000001)
+        let op_params = r##"{"target":"box","op":"material","color":"#00ff00","roughness":0.6,"emission":1.2}"##
+        let updated = handle_line(rpc_request("2", "op", op_params), ".", DEFAULT_MAX_TRIS)
+        assert updated.contains("\"ok\":true")
+        let changed = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert changed.materials[0].base_color == "#00ff00"
+        assert approx(changed.materials[0].metallic, 0.7, 0.000000001)
+        assert approx(changed.materials[0].roughness, 0.6, 0.000000001)
+        assert approx(changed.materials[0].emission, 1.2, 0.000000001)
+        assert scene_to_json(scene_from_json(scene_to_json(changed))?) == scene_to_json(changed)
+        let before = std.sys.Fs.read_text("scene.json")?
+        let invalid = handle_line(rpc_request("3", "op", "{\"target\":\"box\",\"op\":\"material\",\"metallic\":2}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert invalid.contains("invalid_params")
+        assert std.sys.Fs.read_text("scene.json")? == before
+    }
+}
+
+test "rpc group-b light and render options are strict and deterministic" {
+    provide { std.sys.MemFs } {
+        let _ = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), ".", DEFAULT_MAX_TRIS)
+        let light_params = r##"{"name":"sun","direction":[0,-2,0],"intensity":2.5,"color":"#ffffff","shadows":true}"##
+        let light = handle_line(rpc_request("2", "light", light_params), ".", DEFAULT_MAX_TRIS)
+        assert light.contains("\"ok\":true")
+        assert light.contains("\"intensity\":2.5")
+        assert light.contains("\"direction\":[0,-1,0]")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert s.lights.len() == 1
+        assert s.lights[0].shadows
+        assert approx(s.lights[0].energy, 2.5, 0.000000001)
+        let render_params = "{\"view\":\"iso\",\"out\":\"group-b.png\",\"width\":16,\"height\":16,\"ssaa\":4,\"shadows\":false}"
+        let first = handle_line(rpc_request("3", "render", render_params), ".", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        assert first.contains("\"ssaa\":4")
+        assert first.contains("\"shadows\":false")
+        let first_png = std.sys.Fs.read("group-b.png")?
+        let second = handle_line(rpc_request("3", "render", render_params), ".", DEFAULT_MAX_TRIS)
+        assert first == second
+        assert first_png == std.sys.Fs.read("group-b.png")?
+        let bad_light = handle_line(rpc_request("4", "light", "{\"intensity\":-1}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_light.contains("\"ok\":false")
+        assert bad_light.contains("invalid_params")
+        let bad_ssaa = handle_line(rpc_request("5", "render", "{\"ssaa\":3}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_ssaa.contains("\"ok\":false")
+        assert bad_ssaa.contains("invalid_params")
+        let bad_shadows = handle_line(rpc_request("6", "render", "{\"shadows\":\"yes\"}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_shadows.contains("\"ok\":false")
+        assert bad_shadows.contains("invalid_params")
+    }
+}
+
+test "rpc group-b create_scene accepts object PBR and intensity alias" {
+    provide { std.sys.MemFs } {
+        let params = r##"{
+            "materials":[{"name":"paint","base_color":"#123456","roughness":0.3}],
+            "lights":[{"name":"key","kind":"directional","direction":[0,-1,0],"intensity":3,"shadows":false}],
+            "objects":[{"name":"box","kind":"cube","material":"paint","metallic":0.9,"emission":0.4}]
+        }"##
+        let response = handle_line(rpc_request("1", "create_scene", params), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"ok\":true")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert approx(s.lights[0].energy, 3.0, 0.000000001)
+        assert !s.lights[0].shadows
+        assert approx(s.materials[0].metallic, 0.9, 0.000000001)
+        assert approx(s.materials[0].roughness, 0.3, 0.000000001)
+        assert approx(s.materials[0].emission, 0.4, 0.000000001)
+    }
+}

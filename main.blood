@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op inspect snapshot rollback render export serve"
+const VERBS: str = "new add op light inspect snapshot rollback render export serve"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -34,10 +34,14 @@ fn parse_vec3(text: str) -> Option<Vec3> {
     if parts.len() != 3 {
         return .None
     }
-    let x = std.num.parse_f64(parts[0].trim()) ?? 0.0
-    let y = std.num.parse_f64(parts[1].trim()) ?? 0.0
-    let z = std.num.parse_f64(parts[2].trim()) ?? 0.0
-    .Some(Vec3 { x, y, z })
+    let x = std.num.parse_f64(parts[0].trim()) ?? { return .None }
+    let y = std.num.parse_f64(parts[1].trim()) ?? { return .None }
+    let z = std.num.parse_f64(parts[2].trim()) ?? { return .None }
+    let value = Vec3 { x, y, z }
+    if !value.is_finite() {
+        return .None
+    }
+    .Some(value)
 }
 
 // `key=value` options kept in insertion order.
@@ -87,6 +91,51 @@ pub fn Options.vec3(o: Options, key: str, fallback: Vec3) -> Vec3 {
     } else {
         fallback
     }
+}
+
+fn parse_bool_text(text: str) -> Option<bool> {
+    if text == "1" || text == "true" || text == "on" || text == "yes" {
+        return .Some(true)
+    }
+    if text == "0" || text == "false" || text == "off" || text == "no" {
+        return .Some(false)
+    }
+    .None
+}
+
+fn cli_bool_option(o: Options, key: str, fallback: bool) -> Option<bool> {
+    if o.get(key) is .Some(text) {
+        return parse_bool_text(text)
+    }
+    .Some(fallback)
+}
+
+fn cli_number_option(o: Options, key: str, fallback: f64) -> Option<f64> {
+    if o.get(key) is .Some(text) {
+        let value = std.num.parse_f64(text.trim()) ?? { return .None }
+        if !std.f64.is_finite(value) {
+            return .None
+        }
+        return .Some(value)
+    }
+    .Some(fallback)
+}
+
+fn cli_ssaa_option(o: Options) -> Option<u32> {
+    if o.get("ssaa") is .Some(text) {
+        let value = std.num.parse_u64(text.trim()) ?? { return .None }
+        if value != 1 && value != 2 && value != 4 {
+            return .None
+        }
+        return .Some(value.to_u32())
+    }
+    .Some(default_render_options().ssaa)
+}
+
+fn cli_render_options(o: Options) -> Option<RenderOptions> {
+    let shadows = cli_bool_option(o, "shadows", default_render_options().shadows) ?? { return .None }
+    let ssaa = cli_ssaa_option(o) ?? { return .None }
+    .Some(RenderOptions { shadows, ssaa })
 }
 
 pub struct Cli {
@@ -294,6 +343,9 @@ fn run_add(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         return fail_with(.Usage, "unknown primitive '$kind'. expected cube, sphere, cylinder, cone, pyramid or plane", cli.json, "null")
     }
     let name = cli.opts.get("name") ?? kind.clone()
+    let material_patch = material_patch_from_options(cli.opts) catch {
+        MaterialError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null")
+    }
     let mesh = make_primitive(kind, cli.opts) catch {
         _ => return fail_with(.InvalidMesh, "could not build primitive '$kind'", cli.json, "null")
     }
@@ -313,6 +365,15 @@ fn run_add(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         .Err(.BudgetExceeded { wanted, cap }) => fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
         .Err(_) => fail_with(.InvalidScene, "could not add object '$name'", cli.json, "null"),
         .Ok(()) => {
+            if options_have_pbr(cli.opts) {
+                apply_material_patch(mut s, s.nodes.len() - 1, material_patch) catch {
+                    MaterialError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+                    SceneError.DuplicateName { name } => return fail_with(.DuplicateName, "duplicate material name '$name'", cli.json, "null"),
+                    SceneError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+                    SceneError.NotFound { name } => return fail_with(.NotFound, "material reference '$name' was not found", cli.json, "null"),
+                    SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => return fail_with(.InvalidScene, "could not apply material", cli.json, "null"),
+                }
+            }
             if !commit_scene_ok(cli.dir, move before_text, s) {
                 return fail_with(.Io, "could not save scene", cli.json, "null")
             }
@@ -320,6 +381,42 @@ fn run_add(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             ok_with("{\"added\":\"$name\"}", cli.json, summary)
         },
     }
+}
+
+fn run_light(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let active = active_directional_light(s)
+    let direction = if cli.opts.get("direction") is .Some(text) {
+        parse_vec3(text) ?? {
+            return fail_with(.Usage, "direction must be finite x,y,z", cli.json, "null")
+        }
+    } else {
+        active.direction
+    }
+    let intensity = if cli.opts.get("intensity") is .Some(_) {
+        cli_number_option(cli.opts, "intensity", active.energy)
+    } else {
+        cli_number_option(cli.opts, "energy", active.energy)
+    } ?? {
+        return fail_with(.Usage, "light intensity must be a finite number", cli.json, "null")
+    }
+    let color = cli.opts.get("color") ?? active.color
+    let shadows = cli_bool_option(cli.opts, "shadows", active.shadows) ?? {
+        return fail_with(.Usage, "shadows expects true/false, on/off, yes/no or 1/0", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    set_directional_light(mut s, cli.opts.get("name"), direction, intensity, color, shadows) catch {
+        LightError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+        SceneError.DuplicateName { name } => return fail_with(.DuplicateName, "duplicate light name '$name'", cli.json, "null"),
+        SceneError.BudgetExceeded { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => return fail_with(.InvalidScene, "could not set directional light", cli.json, "null"),
+    }
+    if !commit_scene_ok(cli.dir, move before_text, s) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    let state = light_state_json(active_directional_light(s))
+    ok_with("{\"light\":$state}", cli.json, summary_json(s))
 }
 
 fn run_new(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -381,10 +478,13 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let out = cli.opts.get("out") ?? "render.png"
     let width = cli.opts.uint("width", 512).to_u32()
     let height = cli.opts.uint("height", 512).to_u32()
+    let options = cli_render_options(cli.opts) ?? {
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4", cli.json, "null")
+    }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
-    let png = render_png(s, view, width, height) catch {
+    let png = render_png_with_options(s, view, width, height, options) catch {
         _ => return fail_with(.InvalidMesh, "could not render scene", cli.json, "null")
     }
     make_parent_dirs(out) catch {
@@ -393,17 +493,20 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     std.sys.Fs.write(out, png) catch {
         _ => return fail_with(.Io, "could not write '$out'", cli.json, "null")
     }
-    ok_with("{\"rendered\":\"$out\",\"view\":\"$view_text\"}", cli.json, summary_json(s))
+    let ssaa = options.ssaa
+    let shadows = inspect_bool(options.shadows)
+    let light = light_state_json(active_directional_light(s))
+    ok_with("{\"rendered\":\"$out\",\"view\":\"$view_text\",\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", cli.json, summary_json(s))
 }
 
 // Apply one operation to the named object, replacing its mesh in place.
-fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError } {
+fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError, MaterialError } {
     let index = s.find(target) ?? {
         fail .NotFound { name: target.clone() }
     }
     if op == "material" || op == "color" {
-        let next_mat = parse_material_color(o)
-        s.nodes[index].mesh.material_id = next_mat
+        let patch = material_patch_from_options(o)?
+        apply_material_patch(mut s, index, patch)?
         return s
     }
     if op == "transform" {
@@ -468,6 +571,7 @@ fn run_op(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let updated = apply_op(move s, target, op, cli.opts) catch {
         SceneError.NotFound { .. } => return fail_with(.NotFound, "no object named '$target'", cli.json, "null"),
         SceneError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+        MaterialError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         _ => return fail_with(.InvalidMesh, "could not apply '$op' to '$target'", cli.json, "null"),
     }
     let budget = try { updated.check_budget()? }
@@ -530,6 +634,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_new(cli)
     } else if verb == "add" {
         run_add(cli)
+    } else if verb == "light" {
+        run_light(cli)
     } else if verb == "inspect" {
         run_inspect(cli)
     } else if verb == "export" {

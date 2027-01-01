@@ -100,3 +100,37 @@ test "scene and render outputs create missing parent directories" {
         assert png[1] == 80u8
     }
 }
+
+test "group-b CLI render and light option parsers are strict" {
+    let o = Options.new()
+    let _ = o.keys.push(move "shadows")
+    let _ = o.values.push(move "off")
+    let _ = o.keys.push(move "ssaa")
+    let _ = o.values.push(move "4")
+    let options = cli_render_options(o) ?? {
+        assert false
+        default_render_options()
+    }
+    assert !options.shadows
+    assert options.ssaa == 4u32
+    let bad_ssaa = Options.new()
+    let _ = bad_ssaa.keys.push(move "ssaa")
+    let _ = bad_ssaa.values.push(move "3")
+    assert cli_render_options(bad_ssaa).is_none()
+    let bad_shadows = Options.new()
+    let _ = bad_shadows.keys.push(move "shadows")
+    let _ = bad_shadows.values.push(move "maybe")
+    assert cli_render_options(bad_shadows).is_none()
+    assert parse_vec3("1,2,nope").is_none()
+    let parsed = parse_vec3("1,2,3") ?? {
+        assert false
+        zero3()
+    }
+    assert approx(parsed.x, 1.0, 0.000000001)
+    assert approx(parsed.y, 2.0, 0.000000001)
+    assert approx(parsed.z, 3.0, 0.000000001)
+    let bad_intensity = Options.new()
+    let _ = bad_intensity.keys.push(move "intensity")
+    let _ = bad_intensity.values.push(move "loud")
+    assert cli_number_option(bad_intensity, "intensity", 1.0).is_none()
+}

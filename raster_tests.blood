@@ -24,6 +24,24 @@ fn raster_scene() -> Scene fails { SceneError, MeshError } {
     s
 }
 
+fn raster_shadow_scene() -> Scene fails { SceneError, MeshError, LightError } {
+    let s = Scene.new(200)
+    s.add(Node {
+        name: "ground"
+        parent: .None
+        transform: raster_transform(0.0, 0.0, 0.0)
+        mesh: plane(8.0, 1u32)?
+    })?
+    s.add(Node {
+        name: "cube"
+        parent: .None
+        transform: raster_transform(0.0, 1.0, 0.0)
+        mesh: cube(1.0)?
+    })?
+    set_directional_light(mut s, .None, Vec3 { x: -0.5, y: -1.0, z: -0.25 }, 1.2, "#ffffff", true)?
+    s
+}
+
 fn same_bytes(a: Vec<u8>, b: Vec<u8>) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
@@ -138,16 +156,69 @@ test "camera directions and projection stay inside fixed margin" {
 
 test "raster truecolor materials preserve dominant rgb channels deterministically" {
     let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
-    let red_id = 16777216u32 + 16711680u32
-    let green_id = 16777216u32 + 65280u32
-    let blue_id = 16777216u32 + 255u32
-    let red = shaded_pixel(normal, 1.0, red_id)
-    let green = shaded_pixel(normal, 1.0, green_id)
-    let blue = shaded_pixel(normal, 1.0, blue_id)
-    assert red.0 > red.1 && red.0 > red.2
-    assert green.1 > green.0 && green.1 > green.2
-    assert blue.2 > blue.0 && blue.2 > blue.1
-    assert red == shaded_pixel(normal, 1.0, red_id)
-    assert green == shaded_pixel(normal, 1.0, green_id)
-    assert blue == shaded_pixel(normal, 1.0, blue_id)
+    let light = default_directional_light()
+    let red = ResolvedMaterial { base: id_to_vec3(16777216u32 + 16711680u32), metallic: 0.0, roughness: 0.5, emission: 0.0 }
+    let green = ResolvedMaterial { base: id_to_vec3(16777216u32 + 65280u32), metallic: 0.0, roughness: 0.5, emission: 0.0 }
+    let blue = ResolvedMaterial { base: id_to_vec3(16777216u32 + 255u32), metallic: 0.0, roughness: 0.5, emission: 0.0 }
+    let red_pixel = shade_surface(normal, view_direction(.Iso), 1.0, light, red, false)
+    let green_pixel = shade_surface(normal, view_direction(.Iso), 1.0, light, green, false)
+    let blue_pixel = shade_surface(normal, view_direction(.Iso), 1.0, light, blue, false)
+    assert red_pixel.0 > red_pixel.1 && red_pixel.0 > red_pixel.2
+    assert green_pixel.1 > green_pixel.0 && green_pixel.1 > green_pixel.2
+    assert blue_pixel.2 > blue_pixel.0 && blue_pixel.2 > blue_pixel.1
+    assert red_pixel == shade_surface(normal, view_direction(.Iso), 1.0, light, red, false)
+    assert green_pixel == shade_surface(normal, view_direction(.Iso), 1.0, light, green, false)
+    assert blue_pixel == shade_surface(normal, view_direction(.Iso), 1.0, light, blue, false)
+}
+
+test "raster SSAA preserves output dimensions and is deterministic" {
+    let s = raster_scene()?
+    let one = render_with_options(s, .Iso, 96u32, 80u32, RenderOptions { shadows: false, ssaa: 1u32 })?
+    let two = render_with_options(s, .Iso, 96u32, 80u32, RenderOptions { shadows: false, ssaa: 2u32 })?
+    let four = render_with_options(s, .Iso, 96u32, 80u32, RenderOptions { shadows: false, ssaa: 4u32 })?
+    assert one.w == 96u32 && one.h == 80u32
+    assert two.w == 96u32 && two.h == 80u32
+    assert four.w == 96u32 && four.h == 80u32
+    assert one.pixels.len() == 96 * 80 * 4
+    assert two.pixels.len() == 96 * 80 * 4
+    assert four.pixels.len() == 96 * 80 * 4
+    assert !same_bytes(one.pixels, two.pixels)
+    let repeated = render_with_options(s, .Iso, 96u32, 80u32, RenderOptions { shadows: false, ssaa: 2u32 })?
+    assert same_bytes(two.pixels, repeated.pixels)
+    let invalid = try { render_with_options(s, .Iso, 32u32, 32u32, RenderOptions { shadows: false, ssaa: 3u32 })? }
+    assert invalid.is_err()
+    let excessive = try { render_with_options(s, .Iso, 2048u32, 2048u32, RenderOptions { shadows: false, ssaa: 4u32 })? }
+    assert excessive.is_err()
+}
+
+test "raster CPU shadows change ground pixels deterministically" {
+    let s = raster_shadow_scene()?
+    let light = active_directional_light(s)
+    let direction = light_vector(light)
+    let center = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let point = center.sub(direction.scale(1.0 / direction.y))
+    let triangles = build_shadow_triangles(s)?
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    assert shadow_test(triangles, point, up, direction)
+    assert !shadow_test(triangles, Vec3 { x: 3.0, y: 0.0, z: 3.0 }, up, direction)
+    let enabled = render_with_options(s, .Iso, 64u32, 64u32, RenderOptions { shadows: true, ssaa: 1u32 })?
+    let disabled = render_with_options(s, .Iso, 64u32, 64u32, RenderOptions { shadows: false, ssaa: 1u32 })?
+    assert !same_bytes(enabled.pixels, disabled.pixels)
+    let repeated = render_with_options(s, .Iso, 64u32, 64u32, RenderOptions { shadows: true, ssaa: 1u32 })?
+    assert same_bytes(enabled.pixels, repeated.pixels)
+}
+
+test "raster emission changes rendered pixels with zero light intensity" {
+    let plain = raster_scene()?
+    let emissive = raster_scene()?
+    set_directional_light(mut plain, .None, Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 0.0, "#ffffff", false)?
+    set_directional_light(mut emissive, .None, Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 0.0, "#ffffff", false)?
+    let options = Options.new()
+    let _ = options.keys.push(move "emission")
+    let _ = options.values.push(move "2")
+    let patch = material_patch_from_options(options)?
+    apply_material_patch(mut emissive, 0, patch)?
+    let plain_image = render_with_options(plain, .Iso, 64u32, 64u32, RenderOptions { shadows: false, ssaa: 1u32 })?
+    let emissive_image = render_with_options(emissive, .Iso, 64u32, 64u32, RenderOptions { shadows: false, ssaa: 1u32 })?
+    assert !same_bytes(plain_image.pixels, emissive_image.pixels)
 }
