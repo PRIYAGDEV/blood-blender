@@ -100,3 +100,30 @@ test "rpc responses are deterministic for the same request" {
         assert a == b
     }
 }
+
+test "rpc render writes a png file and reports metadata" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"box\",\"size\":2}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let response = handle_line(rpc_request("2", "render", "{\"view\":\"iso\",\"out\":\"preview.png\",\"width\":64,\"height\":64}"), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"id\":2")
+        assert response.contains("\"ok\":true")
+        assert response.contains("\"rendered\":\"preview.png\"")
+        assert response.contains("\"view\":\"iso\"")
+        let png = std.sys.Fs.read("preview.png")?
+        assert png.len() > 8
+        assert png[0] == 137
+        assert png[1] == 80
+        assert png[2] == 78
+        assert png[3] == 71
+    }
+}
+
+test "rpc render rejects unknown views" {
+    provide { std.sys.MemFs } {
+        let response = handle_line(rpc_request("4", "render", "{\"view\":\"orbit\",\"out\":\"x.png\"}"), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"id\":4")
+        assert response.contains("\"ok\":false")
+        assert response.contains("\"code\":\"usage\"")
+    }
+}

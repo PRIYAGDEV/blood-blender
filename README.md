@@ -6,24 +6,35 @@ Everything is deterministic: the same commands produce byte-identical JSON, PNG 
 
 Blood itself is pre-alpha with no backward compatibility before 1.0. This project pins compiler version 0.0.28.
 
-## Requirements
+## Getting started from scratch
 
-- Blood 0.0.28 (`blood` on PATH)
-- LLVM/Clang 16 or newer, including `lld-link`, plus the MSVC build tools and Windows SDK
+`blender.exe` is compiled 100% from [Blood](https://github.com/anomalyco/blood) source to a native Windows x86-64 executable via LLVM/Clang and `lld-link` (no Python, no C/C++ wrapper, no FFI).
 
-If `clang` is not on PATH, point the compiler at it:
+### Option A: Download a prebuilt binary
 
-```powershell
-$env:BLOOD_CC = "$env:LOCALAPPDATA\Programs\LLVM\bin\clang.exe"
-```
+Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/blood-blender/releases) page (when available for your platform) and run it directly.
 
-## Build and test
+### Option B: Build from source
 
-```powershell
-blood check
-blood test      # 135 tests
-blood build     # produces blender.exe
-```
+1. **Install Blood 0.0.28** — follow the [official Blood install guide](https://github.com/anomalyco/blood) (on Windows, see `docs/windows-bootstrap.md` or run `install.ps1`), reopen your terminal, and verify `blood --version`.
+2. **Install LLVM/Clang 16+** (with `lld-link`) and MSVC Build Tools + Windows SDK:
+   ```powershell
+   winget install LLVM.LLVM --source winget
+   ```
+   If `clang` is not on `PATH`, point Blood at it:
+   ```powershell
+   $env:BLOOD_CC = "$env:LOCALAPPDATA\Programs\LLVM\bin\clang.exe"
+   ```
+3. **Clone, test, and build:**
+   ```powershell
+   git clone https://github.com/PRIYAGDEV/blood-blender
+   cd blood-blender
+   blood check
+   blood test      # 137 tests
+   blood build     # produces blender.exe
+   ```
+
+Dependencies (currently `image`) resolve automatically from `package.lock`.
 
 ## Quickstart
 
@@ -61,7 +72,7 @@ Each `result` is the same envelope the CLI prints. Errors use the standard codes
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
-| `render` | Software-render a view (`front`, `side`, `top`, `iso`) to PNG |
+| `render` | Software-render a view (`front`, `side`, `top`, `iso`) to PNG (`--view`, `--out`, `--width`, `--height`; default 512×512) |
 | `export` | Write a Wavefront OBJ file |
 | `serve` | JSON-RPC over stdin/stdout |
 

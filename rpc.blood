@@ -202,6 +202,24 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
             _ => return envelope_err(EnvelopeError { kind: .DuplicateName, message: "could not write snapshot '$name'" }, "null")
         }
         envelope_ok("{\"snapshot\":\"$name\"}", summary_json(s))
+    } else if method == "render" {
+        let view_text = rpc_param_str(params, "view") ?? "iso"
+        let view = parse_view(view_text) ?? {
+            return envelope_err(EnvelopeError { kind: .Usage, message: "unknown view '$view_text'. expected front, side, top or iso" }, "null")
+        }
+        let out = rpc_param_str(params, "out") ?? "render.png"
+        let width = rpc_param_uint(params, "width", 512).to_u32()
+        let height = rpc_param_uint(params, "height", 512).to_u32()
+        let s = load_scene(dir, max_tris) catch {
+            _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+        }
+        let png = render_png(s, view, width, height) catch {
+            _ => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not render scene" }, "null")
+        }
+        std.sys.Fs.write(out, png) catch {
+            _ => return envelope_err(EnvelopeError { kind: .Io, message: "could not write '$out'" }, "null")
+        }
+        envelope_ok("{\"rendered\":\"$out\",\"view\":\"$view_text\"}", summary_json(s))
     } else if method == "rollback" {
         let name = rpc_param_str(params, "name") ?? ""
         let restored = snapshot_read(dir, name) catch {
@@ -253,7 +271,6 @@ pub fn handle_line(line: str, dir: str, max_tris: u64) -> str needs { std.sys.Fs
 
 // Serve newline-delimited JSON-RPC on stdin/stdout until EOF.
 pub fn serve(dir: str, max_tris: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let buffer = std.bytes.Bytes.new()
     let pending = ""
     let running = true
     while running {

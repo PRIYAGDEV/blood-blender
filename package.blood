@@ -2,5 +2,5 @@ Package {
     name: "blender"
     version: "0.1.0"
     entry: "blender.main"
-    deps: [Dep { name: "image", source: .Blood }, Dep { name: "jsonrpc", source: .Blood }]
+    deps: [Dep { name: "image", source: .Blood }]
 }

@@ -184,7 +184,7 @@ fn emit(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
 // A broken stdout cannot change the exit code, so an IoError while reporting is
 // handled explicitly and the original failure code is still returned.
 fn fail_with(kind: ErrorKind, message: str, json: bool, summary: str) -> u8 needs { std.sys.Stdio } {
-    let reported = try {
+    let _reported = try {
         if json {
             let e = EnvelopeError { kind, message: message.clone() }
             emit(envelope_err(e, summary))?
@@ -199,7 +199,7 @@ fn fail_with(kind: ErrorKind, message: str, json: bool, summary: str) -> u8 need
 
 fn ok_with(data: str, json: bool, summary: str) -> u8 needs { std.sys.Stdio } {
     let delivered = false
-    let reported = try {
+    let _reported = try {
         if json {
             emit(envelope_ok(data, summary))?
         } else {

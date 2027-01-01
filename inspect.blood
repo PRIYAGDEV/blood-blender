@@ -205,7 +205,7 @@ pub fn scene_report_json(s: Scene) -> str {
         }
         let name = s.nodes[i].name.clone()
         out.push("{\"name\":")
-        out = inspect_push_name(move out, name.clone())
+        out = inspect_push_name(move out, name)
         out.push(",\"parent\":")
         if s.nodes[i].parent is .Some(parent) {
             out = inspect_push_name(move out, parent)
