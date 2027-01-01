@@ -6,6 +6,16 @@ Everything is deterministic: the same commands produce byte-identical JSON, PNG 
 
 Blood itself is pre-alpha with no backward compatibility before 1.0. This project pins compiler version 0.0.28.
 
+## One-command install (Antigravity)
+
+Install the prebuilt `blender.exe`, the live side-pane **Blood Blender Studio** UI, and the **`/blood-blender`** slash command in a single command (Windows PowerShell, requires Node.js 18+):
+
+```powershell
+irm https://raw.githubusercontent.com/PRIYAGDEV/blood-blender/main/install.ps1 | iex
+```
+
+Then type **`/blood-blender`** in chat (or open **Blood Blender** from the side pane **+** menu / sidebar). Restart Antigravity once if `/blood-blender` doesn't appear in autocomplete immediately.
+
 ## Getting started from scratch
 
 `blender.exe` is compiled 100% from [Blood](https://github.com/anomalyco/blood) source to a native Windows x86-64 executable via LLVM/Clang and `lld-link` (no Python, no C/C++ wrapper, no FFI).

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "studio": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/mcp-app/server.mjs"],
+      "env": {
+        "BLOOD_BLENDER_BIN": "${PLUGIN_ROOT}/bin/blender.exe",
+        "BLOOD_BLENDER_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}
