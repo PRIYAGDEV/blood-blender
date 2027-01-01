@@ -284,12 +284,10 @@ const PANE_META = {
   },
 };
 
-const INLINE_PANE_META = {
-  ui: { resourceUri: APP_URI },
-  "com.google.antigravity/ui": {
-    entrypoints: [{ type: "aux_pane", title: "Blood Blender", hideFloatingComposer: true }],
-  },
-};
+// Scene mutation/query tools intentionally omit `entrypoints` and `resourceUri`
+// so bulk agent calls (scene_add, scene_op, etc.) never spam new side-pane tabs.
+// Only `open_viewport` opens the Blood Blender side-pane tab.
+const INLINE_PANE_META = {};
 
 const APP_ONLY_META = {
   ui: { visibility: ["app"] },
