@@ -7,6 +7,8 @@ import {
 type Vec3Arr = [number, number, number];
 type ViewMode = "front" | "side" | "top" | "iso";
 type TabMode = "outliner" | "props" | "snaps" | "log";
+type GridMode = "dots" | "grid" | "off";
+type BackdropMode = "studio" | "obsidian" | "draft";
 
 interface AabbData {
   min: Vec3Arr;
@@ -72,16 +74,19 @@ const app = new App({ name: "Blood Blender", version: "0.1.0" }, {});
 let currentState: UiState | null = null;
 let selectedNode: string | null = null;
 let activeTab: TabMode = "outliner";
+let outlinerFilter = "";
 let busy = false;
 
-// Viewport pan/zoom state (pure client transform for crisp inspection).
+// Viewport interaction state
 let zoom = 1;
 let panX = 0;
 let panY = 0;
 let dragging = false;
 let dragStartX = 0;
 let dragStartY = 0;
-let gridVisible = true;
+let gridMode: GridMode = "dots";
+let backdropMode: BackdropMode = "studio";
+let dockCollapsed = false;
 
 function applyStageTransform() {
   $("vp-stage").style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
@@ -95,46 +100,123 @@ function resetCamera() {
   applyStageTransform();
 }
 
-// Render an accurate XYZ orientation gizmo matching the active camera view.
+function cycleGrid() {
+  const order: GridMode[] = ["dots", "grid", "off"];
+  gridMode = order[(order.indexOf(gridMode) + 1) % order.length];
+  const el = $("vp-grid");
+  el.classList.toggle("mode-grid", gridMode === "grid");
+  el.classList.toggle("mode-off", gridMode === "off");
+  $("btn-grid").classList.toggle("active", gridMode !== "off");
+}
+
+function cycleBackdrop() {
+  const order: BackdropMode[] = ["studio", "obsidian", "draft"];
+  backdropMode = order[(order.indexOf(backdropMode) + 1) % order.length];
+  const vp = $("viewport");
+  vp.classList.toggle("bg-obsidian", backdropMode === "obsidian");
+  vp.classList.toggle("bg-draft", backdropMode === "draft");
+  $("btn-backdrop").classList.toggle("active", backdropMode !== "studio");
+}
+
+function toggleDock() {
+  dockCollapsed = !dockCollapsed;
+  $("main-split").classList.toggle("dock-collapsed", dockCollapsed);
+  $("btn-toggle-dock").classList.toggle("active", dockCollapsed);
+}
+
+// Interactive XYZ Orientation Gizmo — clicking axes snaps camera view.
 function renderGizmo(view: ViewMode) {
-  const axes: Record<ViewMode, Array<{ label: string; x: number; y: number; color: string }>> = {
+  type AxisDef = { label: string; x: number; y: number; color: string; snap: ViewMode };
+  const axes: Record<ViewMode, AxisDef[]> = {
     iso: [
-      { label: "X", x: 18, y: 10, color: "#f05a5a" },
-      { label: "Y", x: 0, y: -20, color: "#4dc96e" },
-      { label: "Z", x: -18, y: 10, color: "#4d9cff" },
+      { label: "X", x: 19, y: 11, color: "#ff4d5a", snap: "side" },
+      { label: "Y", x: 0, y: -22, color: "#35df90", snap: "top" },
+      { label: "Z", x: -19, y: 11, color: "#4c9dff", snap: "front" },
     ],
     front: [
-      { label: "X", x: 20, y: 0, color: "#f05a5a" },
-      { label: "Y", x: 0, y: -20, color: "#4dc96e" },
-      { label: "Z", x: 0, y: 0, color: "#4d9cff" },
+      { label: "X", x: 22, y: 0, color: "#ff4d5a", snap: "side" },
+      { label: "Y", x: 0, y: -22, color: "#35df90", snap: "top" },
+      { label: "Z", x: 0, y: 0, color: "#4c9dff", snap: "iso" },
     ],
     side: [
-      { label: "Z", x: -20, y: 0, color: "#4d9cff" },
-      { label: "Y", x: 0, y: -20, color: "#4dc96e" },
-      { label: "X", x: 0, y: 0, color: "#f05a5a" },
+      { label: "Z", x: -22, y: 0, color: "#4c9dff", snap: "front" },
+      { label: "Y", x: 0, y: -22, color: "#35df90", snap: "top" },
+      { label: "X", x: 0, y: 0, color: "#ff4d5a", snap: "iso" },
     ],
     top: [
-      { label: "X", x: 20, y: 0, color: "#f05a5a" },
-      { label: "Z", x: 0, y: 20, color: "#4d9cff" },
-      { label: "Y", x: 0, y: 0, color: "#4dc96e" },
+      { label: "X", x: 22, y: 0, color: "#ff4d5a", snap: "side" },
+      { label: "Z", x: 0, y: 22, color: "#4c9dff", snap: "front" },
+      { label: "Y", x: 0, y: 0, color: "#35df90", snap: "iso" },
     ],
   };
 
   const svg = $("vp-gizmo");
   const list = axes[view] || axes.iso;
-  const parts: string[] = [
-    `<circle cx="0" cy="0" r="24" fill="rgba(18,20,26,0.55)" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>`,
-  ];
+  const ns = "http://www.w3.org/2000/svg";
+  svg.innerHTML = "";
+
+  // Outer reticle ring
+  const bg = document.createElementNS(ns, "circle");
+  bg.setAttribute("cx", "0");
+  bg.setAttribute("cy", "0");
+  bg.setAttribute("r", "28");
+  bg.setAttribute("fill", "rgba(10,11,16,0.58)");
+  bg.setAttribute("stroke", "rgba(255,255,255,0.10)");
+  bg.setAttribute("stroke-width", "1");
+  bg.style.cursor = "pointer";
+  bg.addEventListener("click", (e) => {
+    e.stopPropagation();
+    refresh("iso", currentState?.size);
+  });
+  svg.appendChild(bg);
+
   for (const a of list) {
+    const g = document.createElementNS(ns, "g");
+    g.setAttribute("class", "gizmo-hit");
+    g.addEventListener("click", (e) => {
+      e.stopPropagation();
+      refresh(a.snap, currentState?.size);
+    });
+
     if (a.x !== 0 || a.y !== 0) {
-      parts.push(`<line x1="0" y1="0" x2="${a.x}" y2="${a.y}" stroke="${a.color}" stroke-width="2" stroke-linecap="round"/>`);
-      parts.push(`<circle cx="${a.x}" cy="${a.y}" r="5.5" fill="${a.color}"/>`);
-      parts.push(`<text x="${a.x}" y="${a.y + 2.8}" font-size="6.8" font-weight="700" font-family="ui-monospace,Consolas,monospace" text-anchor="middle" fill="#0d0f12">${a.label}</text>`);
+      const line = document.createElementNS(ns, "line");
+      line.setAttribute("x1", "0");
+      line.setAttribute("y1", "0");
+      line.setAttribute("x2", String(a.x));
+      line.setAttribute("y2", String(a.y));
+      line.setAttribute("stroke", a.color);
+      line.setAttribute("stroke-width", "2.2");
+      line.setAttribute("stroke-linecap", "round");
+      g.appendChild(line);
+
+      const dot = document.createElementNS(ns, "circle");
+      dot.setAttribute("cx", String(a.x));
+      dot.setAttribute("cy", String(a.y));
+      dot.setAttribute("r", "6.2");
+      dot.setAttribute("fill", a.color);
+      g.appendChild(dot);
+
+      const txt = document.createElementNS(ns, "text");
+      txt.setAttribute("x", String(a.x));
+      txt.setAttribute("y", String(a.y + 2.8));
+      txt.setAttribute("font-size", "7");
+      txt.setAttribute("font-weight", "800");
+      txt.setAttribute("font-family", "ui-monospace,Consolas,monospace");
+      txt.setAttribute("text-anchor", "middle");
+      txt.setAttribute("fill", "#08090c");
+      txt.textContent = a.label;
+      g.appendChild(txt);
     } else {
-      parts.push(`<circle cx="0" cy="0" r="4.2" fill="${a.color}" opacity="0.9"/>`);
+      const center = document.createElementNS(ns, "circle");
+      center.setAttribute("cx", "0");
+      center.setAttribute("cy", "0");
+      center.setAttribute("r", "4.8");
+      center.setAttribute("fill", a.color);
+      center.setAttribute("opacity", "0.95");
+      g.appendChild(center);
     }
+    svg.appendChild(g);
   }
-  svg.innerHTML = parts.join("");
 }
 
 function fmtCompact(n: number): string {
@@ -147,23 +229,23 @@ function fmtNum(n: number | undefined): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(3).replace(/\.?0+$/, "");
 }
 
+function fmtDims(aabb: AabbData | null | undefined): string {
+  if (!aabb) return "—";
+  const dx = Math.abs(aabb.max[0] - aabb.min[0]);
+  const dy = Math.abs(aabb.max[1] - aabb.min[1]);
+  const dz = Math.abs(aabb.max[2] - aabb.min[2]);
+  return `${fmtNum(dx)} × ${fmtNum(dy)} × ${fmtNum(dz)}`;
+}
+
 function setBusy(on: boolean, label?: string) {
   busy = on;
   $<HTMLButtonElement>("btn-refresh").disabled = on;
-  const busyEl = $("vp-busy");
-  const led = $("status-led");
-  led.classList.toggle("busy", on);
+  $("header-progress").classList.toggle("on", on);
+  $("status-led").classList.toggle("busy", on);
   if (on && label) {
-    busyEl.textContent = label;
-    busyEl.classList.remove("hidden");
     $("status-text").textContent = label;
   } else {
-    busyEl.classList.add("hidden");
-    if (currentState?.lastAction) {
-      $("status-text").textContent = currentState.lastAction;
-    } else {
-      $("status-text").textContent = "Ready";
-    }
+    $("status-text").textContent = currentState?.lastAction || "Ready";
   }
 }
 
@@ -180,10 +262,8 @@ function setTab(tab: TabMode) {
 
 function makeAxisRow(label: string, vec: Vec3Arr | undefined | null): HTMLElement {
   const wrap = document.createElement("div");
-  wrap.style.marginBottom = "5px";
   const k = document.createElement("div");
-  k.className = "prop-k";
-  k.style.fontSize = "10px";
+  k.className = "axis-group-lbl";
   k.textContent = label;
   wrap.appendChild(k);
 
@@ -196,9 +276,9 @@ function makeAxisRow(label: string, vec: Vec3Arr | undefined | null): HTMLElemen
   ];
   for (const [name, cls, val] of axes) {
     const cell = document.createElement("div");
-    cell.className = "axis-cell";
+    cell.className = `axis-cell ${cls}`;
     const tag = document.createElement("span");
-    tag.className = `axis-tag ${cls}`;
+    tag.className = "axis-tag";
     tag.textContent = name;
     const num = document.createElement("span");
     num.textContent = fmtNum(val);
@@ -209,6 +289,13 @@ function makeAxisRow(label: string, vec: Vec3Arr | undefined | null): HTMLElemen
   return wrap;
 }
 
+function makeMetricBox(label: string, value: string): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "metric-box";
+  box.innerHTML = `<div class="metric-lbl">${escapeHtml(label)}</div><div class="metric-val">${escapeHtml(value)}</div>`;
+  return box;
+}
+
 function renderPropsPane(state: UiState) {
   const pane = $("pane-props");
   pane.innerHTML = "";
@@ -216,20 +303,48 @@ function renderPropsPane(state: UiState) {
   const node = nodes.find((n) => n.name === selectedNode) || null;
 
   if (node) {
-    const headGroup = document.createElement("div");
-    headGroup.className = "prop-group";
-    headGroup.style.marginBottom = "6px";
-    headGroup.innerHTML = `<div class="prop-title">Object</div>`;
+    // Hero object card
+    const heroCard = document.createElement("div");
+    heroCard.className = "card";
+    heroCard.innerHTML = `
+      <div class="obj-hero">
+        <div>
+          <div class="obj-hero-name">${escapeHtml(node.name)}</div>
+          <div class="obj-hero-sub">${escapeHtml(node.parent || "SCENE ROOT")}</div>
+        </div>
+        <span class="card-tag">${escapeHtml(fmtDims(node.world_aabb || node.aabb))} m</span>
+      </div>
+    `;
+    const metrics = document.createElement("div");
+    metrics.className = "metric-grid";
+    metrics.append(
+      makeMetricBox("Tris", fmtCompact(node.flags.triangles)),
+      makeMetricBox("Verts", fmtCompact(node.flags.vertices)),
+      makeMetricBox("Edges", fmtCompact(node.flags.edges)),
+    );
+    heroCard.appendChild(metrics);
+    pane.appendChild(heroCard);
+
+    // Bounds card
+    const boundsCard = document.createElement("div");
+    boundsCard.className = "card";
+    boundsCard.innerHTML = `<div class="card-head"><span class="card-title">World Bounds</span><span class="card-tag">AABB</span></div>`;
+    boundsCard.append(
+      makeAxisRow("Minimum", node.world_aabb?.min ?? node.aabb.min),
+      makeAxisRow("Maximum", node.world_aabb?.max ?? node.aabb.max),
+    );
+    pane.appendChild(boundsCard);
+
+    // Topology health matrix
+    const topoCard = document.createElement("div");
+    topoCard.className = "card";
+    topoCard.innerHTML = `<div class="card-head"><span class="card-title">Topology Integrity</span></div>`;
     const kv = document.createElement("div");
     kv.className = "prop-kv";
     for (const [k, v] of [
-      ["Name", node.name],
-      ["Parent", node.parent || "Scene Root"],
-      ["Triangles", String(node.flags.triangles)],
-      ["Vertices", String(node.flags.vertices)],
-      ["Edges", String(node.flags.edges)],
-      ["Boundary", String(node.flags.boundary_edges)],
-      ["Non-man", `${node.flags.non_manifold_edges}e / ${node.flags.non_manifold_vertices}v`],
+      ["Boundary edges", String(node.flags.boundary_edges)],
+      ["Non-man edges", String(node.flags.non_manifold_edges)],
+      ["Non-man verts", String(node.flags.non_manifold_vertices)],
     ]) {
       const ke = document.createElement("span");
       ke.className = "prop-k";
@@ -239,22 +354,8 @@ function renderPropsPane(state: UiState) {
       ve.textContent = v;
       kv.append(ke, ve);
     }
-    headGroup.appendChild(kv);
-    pane.appendChild(headGroup);
+    topoCard.appendChild(kv);
 
-    const boundsGroup = document.createElement("div");
-    boundsGroup.className = "prop-group";
-    boundsGroup.style.marginBottom = "6px";
-    boundsGroup.innerHTML = `<div class="prop-title">Bounding Box</div>`;
-    boundsGroup.append(
-      makeAxisRow("World Min", node.world_aabb?.min),
-      makeAxisRow("World Max", node.world_aabb?.max),
-    );
-    pane.appendChild(boundsGroup);
-
-    const flagGroup = document.createElement("div");
-    flagGroup.className = "prop-group";
-    flagGroup.innerHTML = `<div class="prop-title">Topology</div>`;
     const fg = document.createElement("div");
     fg.className = "flag-grid";
     for (const [label, ok] of [
@@ -262,30 +363,45 @@ function renderPropsPane(state: UiState) {
       ["Oriented", node.flags.oriented],
       ["Manifold", node.flags.manifold],
     ] as const) {
-      const pill = document.createElement("div");
-      pill.className = `flag-pill${ok ? "" : " bad"}`;
-      pill.textContent = ok ? label : `✗ ${label}`;
-      fg.appendChild(pill);
+      const tile = document.createElement("div");
+      tile.className = `flag-tile${ok ? "" : " bad"}`;
+      tile.textContent = ok ? label : `! ${label}`;
+      fg.appendChild(tile);
     }
-    flagGroup.appendChild(fg);
-    pane.appendChild(flagGroup);
+    topoCard.appendChild(fg);
+    pane.appendChild(topoCard);
     return;
   }
 
-  // Scene-level properties when no object is selected.
-  const sceneGroup = document.createElement("div");
-  sceneGroup.className = "prop-group";
-  sceneGroup.innerHTML = `<div class="prop-title">Scene</div>`;
-  const kv = document.createElement("div");
-  kv.className = "prop-kv";
+  // Scene overview card when no object selected
   const tris = state.summary?.total_tris ?? state.scene?.total_tris ?? 0;
   const maxTris = state.summary?.max_tris ?? state.scene?.max_tris ?? 200000;
+  const objs = state.summary?.objects ?? nodes.length;
+  const overlaps = state.scene?.overlaps?.length ?? 0;
+
+  const sceneCard = document.createElement("div");
+  sceneCard.className = "card";
+  sceneCard.innerHTML = `<div class="card-head"><span class="card-title">Scene Telemetry</span><span class="card-tag">${escapeHtml(state.scene?.units ?? "m")}</span></div>`;
+  const metrics = document.createElement("div");
+  metrics.className = "metric-grid";
+  metrics.append(
+    makeMetricBox("Objects", String(objs)),
+    makeMetricBox("Tris", fmtCompact(tris)),
+    makeMetricBox("Overlaps", String(overlaps)),
+  );
+  sceneCard.appendChild(metrics);
+  pane.appendChild(sceneCard);
+
+  const metaCard = document.createElement("div");
+  metaCard.className = "card";
+  metaCard.innerHTML = `<div class="card-head"><span class="card-title">Kernel</span></div>`;
+  const kv = document.createElement("div");
+  kv.className = "prop-kv";
   for (const [k, v] of [
-    ["Objects", String(state.summary?.objects ?? nodes.length)],
-    ["Triangles", `${tris} / ${maxTris}`],
-    ["Units", state.scene?.units ?? "m"],
-    ["Overlaps", String(state.scene?.overlaps?.length ?? 0)],
+    ["Budget", `${tris} / ${maxTris}`],
+    ["Utilization", `${maxTris > 0 ? ((tris / maxTris) * 100).toFixed(2) : "0"}%`],
     ["Schema", state.scene?.schema ?? "—"],
+    ["Snapshots", String(state.snapshots.length)],
   ]) {
     const ke = document.createElement("span");
     ke.className = "prop-k";
@@ -295,27 +411,100 @@ function renderPropsPane(state: UiState) {
     ve.textContent = v;
     kv.append(ke, ve);
   }
-  sceneGroup.appendChild(kv);
-  pane.appendChild(sceneGroup);
+  metaCard.appendChild(kv);
+  pane.appendChild(metaCard);
 
   const hint = document.createElement("div");
   hint.className = "empty-note";
-  hint.textContent = "Click any object in Outliner to inspect its bounds and topology.";
+  hint.textContent = "Select an object in Scene tab to inspect bounds & topology.";
   pane.appendChild(hint);
+}
+
+function renderOutliner(state: UiState) {
+  const outliner = $("pane-outliner");
+  outliner.innerHTML = "";
+  const nodes = state.scene?.nodes ?? [];
+  const totalTris = Math.max(1, state.summary?.total_tris ?? state.scene?.total_tris ?? 1);
+
+  if (nodes.length >= 3) {
+    const sw = document.createElement("div");
+    sw.className = "search-wrap";
+    sw.innerHTML = `<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>`;
+    const input = document.createElement("input");
+    input.className = "search-input";
+    input.type = "text";
+    input.placeholder = "filter objects...";
+    input.value = outlinerFilter;
+    input.addEventListener("input", () => {
+      outlinerFilter = input.value;
+      renderOutliner(state);
+    });
+    sw.appendChild(input);
+    outliner.appendChild(sw);
+    if (document.activeElement?.className !== "search-input" && outlinerFilter) {
+      // Keep simple focus UX
+    }
+  }
+
+  const q = outlinerFilter.trim().toLowerCase();
+  const filtered = q ? nodes.filter((n) => n.name.toLowerCase().includes(q)) : nodes;
+
+  if (filtered.length === 0) {
+    const emptyNote = document.createElement("div");
+    emptyNote.className = "empty-note";
+    emptyNote.textContent = nodes.length === 0 ? "Scene is empty." : `No match for "${outlinerFilter}".`;
+    outliner.appendChild(emptyNote);
+    return;
+  }
+
+  for (const node of filtered) {
+    const row = document.createElement("div");
+    const isSelected = selectedNode === node.name;
+    row.className = `tree-row${isSelected ? " selected" : ""}`;
+    row.innerHTML = `<svg viewBox="0 0 24 24"><path d="M12 2L21 7V17L12 22L3 17V7L12 2Z"/><path d="M12 22V12M12 12L21 7M12 12L3 7"/></svg>`;
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "tree-name";
+    nameEl.textContent = node.name;
+
+    const metaEl = document.createElement("span");
+    metaEl.className = "tree-meta";
+    metaEl.textContent = `${fmtCompact(node.flags.triangles)}t`;
+
+    const pips = document.createElement("span");
+    pips.className = "topo-pips";
+    pips.title = `W:${node.flags.watertight ? "ok" : "no"} O:${node.flags.oriented ? "ok" : "no"} M:${node.flags.manifold ? "ok" : "no"}`;
+    for (const ok of [node.flags.watertight, node.flags.oriented, node.flags.manifold]) {
+      const pip = document.createElement("span");
+      pip.className = `pip${ok ? "" : " bad"}`;
+      pips.appendChild(pip);
+    }
+
+    const bar = document.createElement("div");
+    bar.className = "tree-row-bar";
+    bar.style.width = `${Math.max(4, Math.min(100, (node.flags.triangles / totalTris) * 100))}%`;
+
+    row.append(nameEl, metaEl, pips, bar);
+    row.addEventListener("click", () => {
+      selectedNode = node.name;
+      renderState(currentState);
+      setTab("props");
+    });
+    outliner.appendChild(row);
+  }
 }
 
 function renderState(state: UiState | null | undefined) {
   if (!state) return;
   currentState = state;
 
-  // Keep selection valid across scene reloads.
   const nodes = state.scene?.nodes ?? [];
   if (selectedNode && !nodes.some((n) => n.name === selectedNode)) {
     selectedNode = null;
   }
 
   const dirParts = state.dir.split(/[\\/]/);
-  $("dir-chip").textContent = dirParts[dirParts.length - 1] || state.dir;
+  $("dir-text").textContent = dirParts[dirParts.length - 1] || state.dir;
   $("dir-chip").title = state.dir;
 
   const objs = state.summary?.objects ?? nodes.length;
@@ -331,7 +520,7 @@ function renderState(state: UiState | null | undefined) {
 
   $("hud-view").textContent = state.view.toUpperCase();
   $("hud-res").textContent = `${state.size}px`;
-  $("hud-counts").textContent = `${objs} obj · ${tris} tris`;
+  $("hud-counts").textContent = `${objs} obj · ${fmtCompact(tris)} tris`;
   $("cnt-objs").textContent = String(objs);
   $("cnt-snaps").textContent = String(state.snapshots.length);
   $("status-text").textContent = state.lastAction || "Ready";
@@ -370,50 +559,16 @@ function renderState(state: UiState | null | undefined) {
   const overlaps = state.scene?.overlaps ?? [];
   const overlapBanner = $("overlap-banner");
   if (overlaps.length > 0) {
-    overlapBanner.textContent = `AABB overlap: ${overlaps.map((o) => `${o.a} ↔ ${o.b}`).join(", ")}`;
+    overlapBanner.textContent = `OVERLAP  ${overlaps.map((o) => `${o.a} ↔ ${o.b}`).join("  ·  ")}`;
     overlapBanner.classList.remove("hidden");
   } else {
     overlapBanner.classList.add("hidden");
   }
 
-  // Outliner pane
-  const outliner = $("pane-outliner");
-  outliner.innerHTML = "";
-  if (nodes.length === 0) {
-    const emptyNote = document.createElement("div");
-    emptyNote.className = "empty-note";
-    emptyNote.textContent = "Scene is empty.";
-    outliner.appendChild(emptyNote);
-  } else {
-    for (const node of nodes) {
-      const row = document.createElement("div");
-      const isSelected = selectedNode === node.name;
-      row.className = `tree-row${isSelected ? " selected" : ""}`;
-      row.innerHTML = `<svg viewBox="0 0 24 24"><path d="M12 2L21 7V17L12 22L3 17V7L12 2Z"/><path d="M12 22V12M12 12L21 7M12 12L3 7"/></svg>`;
-      const nameEl = document.createElement("span");
-      nameEl.className = "tree-name";
-      nameEl.textContent = node.name;
-      const metaEl = document.createElement("span");
-      metaEl.className = "tree-meta";
-      metaEl.textContent = `${node.flags.triangles}t`;
-      const dot = document.createElement("span");
-      const healthy = node.flags.watertight && node.flags.oriented && node.flags.manifold;
-      dot.className = `status-dot${healthy ? "" : " bad"}`;
-      dot.title = healthy ? "Watertight, oriented & manifold" : "Check topology in Properties";
-      row.append(nameEl, metaEl, dot);
-
-      row.addEventListener("click", () => {
-        selectedNode = node.name;
-        renderState(currentState);
-        setTab("props");
-      });
-      outliner.appendChild(row);
-    }
-  }
-
+  renderOutliner(state);
   renderPropsPane(state);
 
-  // Snapshots pane
+  // Snapshots timeline
   const snapList = $("snap-list");
   snapList.innerHTML = "";
   if (state.snapshots.length === 0) {
@@ -436,21 +591,21 @@ function renderState(state: UiState | null | undefined) {
     }
   }
 
-  // Activity log pane
+  // Activity log
   const logPane = $("pane-log");
   logPane.innerHTML = "";
   const items = state.activity ?? [];
   if (items.length === 0) {
     const none = document.createElement("div");
     none.className = "empty-note";
-    none.textContent = "Agent calls will appear here live.";
+    none.textContent = "Agent calls will stream here live.";
     logPane.appendChild(none);
   } else {
     for (const item of items) {
       const row = document.createElement("div");
-      row.className = "log-row";
+      row.className = `log-row${item.ok ? "" : " fail"}`;
       const tag = document.createElement("span");
-      tag.className = `log-tag${item.ok ? "" : " fail"}`;
+      tag.className = "log-tag";
       tag.textContent = item.action;
       const msg = document.createElement("span");
       msg.className = "log-msg";
@@ -522,12 +677,11 @@ document.querySelectorAll<HTMLButtonElement>("[data-size]").forEach((btn) => {
 
 // Header & rail actions
 $("btn-refresh").addEventListener("click", () => refresh());
-$("btn-grid").addEventListener("click", () => {
-  gridVisible = !gridVisible;
-  $("vp-grid").classList.toggle("off", !gridVisible);
-  $("btn-grid").classList.toggle("active", gridVisible);
-});
+$("btn-toggle-dock").addEventListener("click", () => toggleDock());
+$("btn-grid").addEventListener("click", () => cycleGrid());
+$("btn-backdrop").addEventListener("click", () => cycleBackdrop());
 $("btn-reset-cam").addEventListener("click", () => resetCamera());
+$("vp-zoom").addEventListener("click", () => resetCamera());
 $("btn-quick-snap").addEventListener("click", () => {
   const n = (currentState?.snapshots?.length ?? 0) + 1;
   saveSnapshot(`snap-${n}`);
@@ -538,17 +692,37 @@ $("snap-name").addEventListener("keydown", (e) => {
   if (e.key === "Enter") saveSnapshot();
 });
 
+// Keyboard shortcuts (ignored inside inputs)
+window.addEventListener("keydown", (e) => {
+  const tag = (e.target as HTMLElement)?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === "1") refresh("iso", currentState?.size);
+  else if (k === "2") refresh("front", currentState?.size);
+  else if (k === "3") refresh("side", currentState?.size);
+  else if (k === "4") refresh("top", currentState?.size);
+  else if (k === "g") cycleGrid();
+  else if (k === "b") cycleBackdrop();
+  else if (k === "r") resetCamera();
+  else if (k === "i") toggleDock();
+  else if (k === "s") {
+    const n = (currentState?.snapshots?.length ?? 0) + 1;
+    saveSnapshot(`snap-${n}`);
+    setTab("snaps");
+  }
+});
+
 // Pan & zoom inside viewport
 const vp = $("viewport");
 vp.addEventListener("wheel", (e) => {
   e.preventDefault();
   const factor = e.deltaY < 0 ? 1.12 : 0.89;
-  zoom = Math.max(0.4, Math.min(4, zoom * factor));
+  zoom = Math.max(0.4, Math.min(4.5, zoom * factor));
   applyStageTransform();
 }, { passive: false });
 
 vp.addEventListener("pointerdown", (e) => {
-  if ((e.target as HTMLElement).closest("button")) return;
+  if ((e.target as HTMLElement).closest("button, .vp-gizmo-wrap")) return;
   dragging = true;
   dragStartX = e.clientX - panX;
   dragStartY = e.clientY - panY;
@@ -568,7 +742,7 @@ const stopDrag = () => {
 vp.addEventListener("pointerup", stopDrag);
 vp.addEventListener("pointercancel", stopDrag);
 vp.addEventListener("dblclick", (e) => {
-  if ((e.target as HTMLElement).closest("button")) return;
+  if ((e.target as HTMLElement).closest("button, .vp-gizmo-wrap")) return;
   resetCamera();
 });
 
