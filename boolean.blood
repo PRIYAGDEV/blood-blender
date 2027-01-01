@@ -1,6 +1,6 @@
 namespace blender
 
-// Deterministic voxel-lite union and difference. The result is a remeshing at
+// Deterministic voxel-lite union, difference and intersection. The result is a remeshing at
 // the requested resolution, not an exact triangle CSG operation.
 //
 // A cell is occupied when its centre is inside the selected operand. Only faces
@@ -16,6 +16,15 @@ namespace blender
 @derive(Copy) pub enum BoolOp {
     Union
     Diff
+    Intersection
+}
+
+@derive(Show) pub enum BooleanError {
+    Invalid { message: str },
+}
+
+fn boolean_invalid(message: str) -> BooleanError {
+    BooleanError.Invalid { message: message.clone() }
 }
 
 // Integer grid dimensions and spacing, derived from the longest AABB axis.
@@ -121,6 +130,7 @@ priv fn selected_inside(a: bool, b: bool, op: BoolOp) -> bool {
     match op {
         .Union => a || b,
         .Diff => a && !b,
+        .Intersection => a && b,
     }
 }
 
@@ -387,7 +397,7 @@ priv fn emit_surface(grid: VoxelGrid, cells: Vec<bool>) -> IndexedMesh {
     out
 }
 
-/// Remesh `a` union `b`, or `a` minus `b`, on a deterministic voxel grid.
+/// Remesh `a` union `b`, `a` minus `b`, or `a` intersect `b`, on a deterministic voxel grid.
 /// Resolution is clamped to 4..=128 cells on the longest axis. Total cells are
 /// capped for bounded memory, and the exact exposed-face projection is checked
 /// against DEFAULT_MAX_TRIS before the output mesh is allocated.
@@ -401,4 +411,96 @@ pub fn apply(a: IndexedMesh, b: IndexedMesh, op: BoolOp, resolution: u32) -> Ind
         fail .BudgetExceeded { wanted, cap: DEFAULT_MAX_TRIS }
     }
     emit_surface(grid, cells)
+}
+
+fn inverse_affine(matrix: Mat4) -> Option<Mat4> {
+    let a = matrix.m[0]
+    let b = matrix.m[1]
+    let c = matrix.m[2]
+    let d = matrix.m[4]
+    let e = matrix.m[5]
+    let f = matrix.m[6]
+    let g = matrix.m[8]
+    let h = matrix.m[9]
+    let i = matrix.m[10]
+    let determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    if determinant == 0.0 || !std.f64.is_finite(determinant) {
+        return .None
+    }
+    let inverse = 1.0 / determinant
+    let m00 = (e * i - f * h) * inverse
+    let m01 = (c * h - b * i) * inverse
+    let m02 = (b * f - c * e) * inverse
+    let m10 = (f * g - d * i) * inverse
+    let m11 = (a * i - c * g) * inverse
+    let m12 = (c * d - a * f) * inverse
+    let m20 = (d * h - e * g) * inverse
+    let m21 = (b * g - a * h) * inverse
+    let m22 = (a * e - b * d) * inverse
+    let tx = matrix.m[3]
+    let ty = matrix.m[7]
+    let tz = matrix.m[11]
+    let out = Mat4 { m: [
+        m00, m01, m02, -m00 * tx - m01 * ty - m02 * tz
+        m10, m11, m12, -m10 * tx - m11 * ty - m12 * tz
+        m20, m21, m22, -m20 * tx - m21 * ty - m22 * tz
+        0.0, 0.0, 0.0, 1.0
+    ] }
+    let finite = true
+    for index in 0..16 {
+        if !std.f64.is_finite(out.m[index]) {
+            finite = false
+        }
+    }
+    if finite { .Some(out) } else { .None }
+}
+
+fn transform_boolean_mesh(source: IndexedMesh, matrix: Mat4) -> IndexedMesh fails { MeshError } {
+    let out = IndexedMesh.empty()
+    out.material_id = source.material_id
+    for index in 0..source.positions.len() {
+        let _ = out.positions.push(move matrix.transform_point(source.positions[index]))
+    }
+    for index in 0..source.normals.len() {
+        let _ = out.normals.push(move source.normals[index])
+    }
+    for index in 0..source.uvs.len() {
+        let _ = out.uvs.push(move source.uvs[index])
+    }
+    for index in 0..source.triangles.len() {
+        let _ = out.triangles.push(move source.triangles[index])
+    }
+    out.validate()?
+    out
+}
+
+pub fn apply_to_scene(move s: Scene, target: str, other: str, op: BoolOp, resolution: u32) -> Scene fails { SceneError, MeshError, BooleanError } {
+    let target_index = s.find(target) ?? {
+        fail SceneError.NotFound { name: target.clone() }
+    }
+    let other_index = s.find(other) ?? {
+        fail SceneError.NotFound { name: other.clone() }
+    }
+    if target_index == other_index {
+        fail boolean_invalid("boolean target and with object must be different")
+    }
+    s.nodes[target_index].mesh.validate()?
+    s.nodes[other_index].mesh.validate()?
+    let target_world = s.world_transform(s.nodes[target_index].name.clone())?
+    let other_world = s.world_transform(s.nodes[other_index].name.clone())?
+    let inverse = inverse_affine(target_world) ?? {
+        fail boolean_invalid("boolean target transform must be invertible")
+    }
+    let relative = inverse.mul(other_world)
+    let other_mesh = transform_boolean_mesh(s.nodes[other_index].mesh.clone(), relative)?
+    let result = apply(s.nodes[target_index].mesh.clone(), other_mesh, op, resolution)?
+    result.validate()?
+    let previous = s.nodes[target_index].mesh.triangle_count()
+    let wanted = s.total_tris() - previous + result.triangles.len()
+    if wanted > s.max_tris {
+        fail SceneError.BudgetExceeded { wanted, cap: s.max_tris }
+    }
+    result.material_id = s.nodes[target_index].mesh.material_id
+    s.nodes[target_index].mesh = result
+    s
 }

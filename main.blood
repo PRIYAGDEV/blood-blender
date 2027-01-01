@@ -310,7 +310,7 @@ fn parse_material_color(o: Options) -> u32 {
     16777216u32 + acc
 }
 
-fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError } {
+fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError, PrimitiveError } {
     let m = if kind == "cube" {
         cube(o.num("size", 2.0))?
     } else if kind == "sphere" {
@@ -323,6 +323,14 @@ fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError } {
         pyramid(o.num("size", 2.0), o.num("height", 2.0))?
     } else if kind == "plane" {
         plane(o.num("size", 2.0), o.uint("divisions", 1).to_u32())?
+    } else if kind == "capsule" {
+        capsule(o.num("radius", 1.0), o.num("height", 2.0), o.uint("segments", 24).to_u32(), o.uint("rings", 6).to_u32())?
+    } else if kind == "lathe" {
+        let text = o.get("profile") ?? {
+            fail PrimitiveError.Invalid { message: "lathe requires profile=r,y;r,y;..." }
+        }
+        let profile = parse_lathe_profile(text)?
+        lathe(profile, o.uint("segments", 24).to_u32())?
     } else {
         fail .BudgetExceeded { wanted: 0, cap: 0 }
     }
@@ -335,18 +343,19 @@ fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError } {
 
 fn run_add(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if cli.positional.len() < 2 {
-        return fail_with(.Usage, "add needs a primitive: add cube|sphere|cylinder|cone|pyramid|plane --name N", cli.json, "null")
+        return fail_with(.Usage, "add needs a primitive: add cube|sphere|cylinder|cone|pyramid|plane|capsule|lathe --name N", cli.json, "null")
     }
     let kind = cli.positional[1].clone()
-    let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane"
+    let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe"
     if !known {
-        return fail_with(.Usage, "unknown primitive '$kind'. expected cube, sphere, cylinder, cone, pyramid or plane", cli.json, "null")
+        return fail_with(.Usage, "unknown primitive '$kind'. expected cube, sphere, cylinder, cone, pyramid, plane, capsule or lathe", cli.json, "null")
     }
     let name = cli.opts.get("name") ?? kind.clone()
     let material_patch = material_patch_from_options(cli.opts) catch {
         MaterialError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null")
     }
     let mesh = make_primitive(kind, cli.opts) catch {
+        PrimitiveError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         _ => return fail_with(.InvalidMesh, "could not build primitive '$kind'", cli.json, "null")
     }
     let s = load_scene(cli.dir, cli.max_tris) catch {
@@ -499,8 +508,30 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with("{\"rendered\":\"$out\",\"view\":\"$view_text\",\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", cli.json, summary_json(s))
 }
 
+fn parse_boolean_mode(text: str) -> Option<BoolOp> {
+    if text == "union" {
+        return .Some(BoolOp.Union)
+    }
+    if text == "difference" {
+        return .Some(BoolOp.Diff)
+    }
+    if text == "intersection" {
+        return .Some(BoolOp.Intersection)
+    }
+    .None
+}
+
+fn boolean_resolution(o: Options) -> Option<u32> {
+    let text = o.get("resolution") ?? "16"
+    let value = std.num.parse_u64(text.trim()) ?? { return .None }
+    if value > 4294967295u64 {
+        return .None
+    }
+    .Some(value.to_u32())
+}
+
 // Apply one operation to the named object, replacing its mesh in place.
-fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError, MaterialError } {
+fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError, MaterialError, BooleanError } {
     let index = s.find(target) ?? {
         fail .NotFound { name: target.clone() }
     }
@@ -517,6 +548,20 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
             scale: o.vec3("scale", current.scale)
         }
         return s
+    }
+    if op == "boolean" {
+        let mode = o.get("mode") ?? ""
+        let operation = parse_boolean_mode(mode) ?? {
+            fail BooleanError.Invalid { message: "boolean mode must be union, difference or intersection" }
+        }
+        let other = o.get("with") ?? ""
+        if other.is_empty() {
+            fail BooleanError.Invalid { message: "boolean requires with=<other object name>" }
+        }
+        let resolution = boolean_resolution(o) ?? {
+            fail BooleanError.Invalid { message: "boolean resolution must be a non-negative u32 integer" }
+        }
+        return apply_to_scene(s, target, other, operation, resolution)?
     }
     let node = s.nodes[index]
     let local = node.mesh
@@ -560,18 +605,20 @@ fn run_op(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let target = cli.positional[1].clone()
     let op = cli.positional[2].clone()
-    let known = op == "transform" || op == "extrude" || op == "subdivide" || op == "bevel" || op == "material" || op == "color"
+    let known = op == "transform" || op == "extrude" || op == "subdivide" || op == "bevel" || op == "material" || op == "color" || op == "boolean"
     if !known {
-        return fail_with(.Usage, "unknown operation '$op'. expected transform, extrude, subdivide, bevel, material or color", cli.json, "null")
+        return fail_with(.Usage, "unknown operation '$op'. expected transform, extrude, subdivide, bevel, material, color or boolean", cli.json, "null")
     }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
     let before_text = scene_to_json(s)
     let updated = apply_op(move s, target, op, cli.opts) catch {
-        SceneError.NotFound { .. } => return fail_with(.NotFound, "no object named '$target'", cli.json, "null"),
+        SceneError.NotFound { name } => return fail_with(.NotFound, "no object named '$name'", cli.json, "null"),
         SceneError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+        MeshError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
         MaterialError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+        BooleanError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         _ => return fail_with(.InvalidMesh, "could not apply '$op' to '$target'", cli.json, "null"),
     }
     let budget = try { updated.check_budget()? }

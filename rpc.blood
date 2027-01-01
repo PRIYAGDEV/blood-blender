@@ -60,15 +60,6 @@ fn rpc_param_str(params: std.json.Value, key: str) -> Option<str> {
     }
 }
 
-fn rpc_param_num(params: std.json.Value, key: str, fallback: f64) -> f64 {
-    let found = params.get_view(key)
-    if found is .Some(v) {
-        v.as_f64() ?? fallback
-    } else {
-        fallback
-    }
-}
-
 fn rpc_param_uint(params: std.json.Value, key: str, fallback: u64) -> u64 {
     let found = params.get_view(key)
     if found is .Some(v) {
@@ -102,86 +93,17 @@ fn rpc_render_options(params: std.json.Value) -> Option<RenderOptions> {
     .Some(RenderOptions { shadows, ssaa })
 }
 
-fn rpc_options(params: std.json.Value) -> Options {
-    let o = Options.new()
+fn rpc_options(params: std.json.Value) -> Options fails { AgentError } {
+    let o = agent_options(params)?
     let keys = o.keys
     let values = o.values
-    let size = rpc_param_num(params, "size", 2.0)
-    let _ = keys.push(move "size")
-    let _ = values.push(move format_f64(size))
-    let radius = rpc_param_num(params, "radius", 1.0)
-    let _ = keys.push(move "radius")
-    let _ = values.push(move format_f64(radius))
-    let height = rpc_param_num(params, "height", 2.0)
-    let _ = keys.push(move "height")
-    let _ = values.push(move format_f64(height))
-    let segments = rpc_param_uint(params, "segments", 24)
-    let _ = keys.push(move "segments")
-    let seg_text = ""
-    std.text.push_u64(mut seg_text, segments)
-    let _ = values.push(move seg_text)
-    let rings = rpc_param_uint(params, "rings", 12)
-    let _ = keys.push(move "rings")
-    let ring_text = ""
-    std.text.push_u64(mut ring_text, rings)
-    let _ = values.push(move ring_text)
-    let divisions = rpc_param_uint(params, "divisions", 1)
-    let _ = keys.push(move "divisions")
-    let division_text = ""
-    std.text.push_u64(mut division_text, divisions)
-    let _ = values.push(move division_text)
-    let levels = rpc_param_uint(params, "levels", 1)
-    let _ = keys.push(move "levels")
-    let lvl_text = ""
-    std.text.push_u64(mut lvl_text, levels)
-    let _ = values.push(move lvl_text)
-    let distance = rpc_param_num(params, "distance", 0.1)
-    let _ = keys.push(move "distance")
-    let _ = values.push(move format_f64(distance))
-    let amount = rpc_param_num(params, "amount", 0.05)
-    let _ = keys.push(move "amount")
-    let _ = values.push(move format_f64(amount))
-    if params.get_view("metallic") is .Some(_) {
-        let metallic = rpc_param_num(params, "metallic", 0.0)
-        let _ = keys.push(move "metallic")
-        let _ = values.push(move format_f64(metallic))
-    }
-    if params.get_view("roughness") is .Some(_) {
-        let roughness = rpc_param_num(params, "roughness", 0.5)
-        let _ = keys.push(move "roughness")
-        let _ = values.push(move format_f64(roughness))
-    }
-    if params.get_view("emission") is .Some(_) {
-        let emission = rpc_param_num(params, "emission", 0.0)
-        let _ = keys.push(move "emission")
-        let _ = values.push(move format_f64(emission))
-    }
-    let pos = rpc_param_str(params, "pos") ?? ""
-    if pos != "" {
-        let _ = keys.push(move "pos")
-        let _ = values.push(move pos)
-    }
-    let rot = rpc_param_str(params, "rot") ?? ""
-    if rot != "" {
-        let _ = keys.push(move "rot")
-        let _ = values.push(move rot)
-    }
-    let scale = rpc_param_str(params, "scale") ?? ""
-    if scale != "" {
-        let _ = keys.push(move "scale")
-        let _ = values.push(move scale)
-    }
-    let color = rpc_param_str(params, "color") ?? ""
-    if color != "" {
-        let _ = keys.push(move "color")
-        let _ = values.push(move color)
-    }
-    let mat_id = rpc_param_uint(params, "material_id", 0)
-    if mat_id != 0 {
-        let _ = keys.push(move "material_id")
-        let mat_text = ""
-        std.text.push_u64(mut mat_text, mat_id)
-        let _ = values.push(move mat_text)
+    let transform_keys = ["pos", "rot", "scale"]
+    for key in transform_keys {
+        if params.get_view(key) is .Some(value) {
+            let text = agent_string_value(value, key)?
+            let _ = keys.push(move key.clone())
+            let _ = values.push(move text)
+        }
     }
     Options { keys, values }
 }
@@ -242,17 +164,17 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
     }
     if method == "add" {
         let kind = rpc_param_str(params, "kind") ?? rpc_param_str(params, "primitive") ?? "cube"
-        let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane"
+        let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe"
         if !known {
             return envelope_err(EnvelopeError { kind: .Usage, message: "unknown primitive '$kind'" }, "null")
         }
         let name = rpc_param_str(params, "name") ?? kind.clone()
-        let _ = agent_options(params) catch { error => return agent_error_envelope(error) }
-        let o = rpc_options(params)
+        let o = rpc_options(params) catch { error => return agent_error_envelope(error) }
         let material_patch = material_patch_from_options(o) catch {
             MaterialError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null")
         }
         let mesh = make_primitive(kind, o) catch {
+            PrimitiveError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
             _ => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not build '$kind'" }, "null")
         }
         let s = load_scene(dir, max_tris) catch {
@@ -290,15 +212,21 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         if target == "" || op == "" {
             return envelope_err(EnvelopeError { kind: .InvalidParams, message: "op needs target and op" }, "null")
         }
+        let known = op == "transform" || op == "extrude" || op == "subdivide" || op == "bevel" || op == "material" || op == "color" || op == "boolean"
+        if !known {
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "unknown operation '$op'" }, "null")
+        }
         let s = load_scene(dir, max_tris) catch {
             _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
         }
-        let _ = agent_options(params) catch { error => return agent_error_envelope(error) }
-        let o = rpc_options(params)
+        let o = rpc_options(params) catch { error => return agent_error_envelope(error) }
         let before_text = scene_to_json(s)
         let updated = apply_op(move s, target, op, o) catch {
-            SceneError.NotFound { .. } => return envelope_err(EnvelopeError { kind: .NotFound, message: "no object named '$target'" }, "null"),
+            SceneError.NotFound { name } => return envelope_err(EnvelopeError { kind: .NotFound, message: "no object named '$name'" }, "null"),
+            SceneError.BudgetExceeded { wanted, cap } => return envelope_err(EnvelopeError { kind: .BudgetExceeded, message: "triangle budget exceeded: wanted $wanted cap $cap" }, "null"),
+            MeshError.BudgetExceeded { wanted, cap } => return envelope_err(EnvelopeError { kind: .BudgetExceeded, message: "triangle budget exceeded: wanted $wanted cap $cap" }, "null"),
             MaterialError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+            BooleanError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
             _ => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not apply '$op'" }, "null"),
         }
         if !commit_scene_ok(dir, move before_text, updated) {

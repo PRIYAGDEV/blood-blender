@@ -149,9 +149,49 @@ fn agent_color_id(raw: str) -> u32 fails { AgentError } {
     16777216u32 + acc
 }
 
+fn agent_profile_error(error: PrimitiveError) -> AgentError {
+    match error {
+        .Invalid { message } => AgentError { kind: .InvalidParams, message: message.clone() },
+    }
+}
+
+fn agent_profile_text(value: std.json.Value) -> str fails { AgentError } {
+    if value.is_array() {
+        let count = value.len()
+        if count < 2 {
+            fail agent_invalid("profile must contain at least 2 [radius,y] points")
+        }
+        let text = ""
+        for i in 0..count {
+            let point = value.at_view(i) ?? { fail agent_invalid("invalid profile point at index $i") }
+            if !point.is_array() || point.len() != 2 {
+                fail agent_invalid("profile point $i must be a [radius,y] array")
+            }
+            let radius_value = point.at_view(0) ?? { fail agent_invalid("profile point $i is missing radius") }
+            let y_value = point.at_view(1) ?? { fail agent_invalid("profile point $i is missing y") }
+            let radius = agent_number_value(radius_value, "profile radius")?
+            let y = agent_number_value(y_value, "profile y")?
+            if i > 0 {
+                text.push(";")
+            }
+            let radius_text = ""
+            let y_text = ""
+            std.text.push_f64_shortest(mut radius_text, radius)
+            std.text.push_f64_shortest(mut y_text, y)
+            text.push("$radius_text,$y_text")
+        }
+        let _ = parse_lathe_profile(text) catch { error => fail agent_profile_error(error) }
+        return text
+    }
+    let text = agent_string_value(value, "profile")?
+    let _ = parse_lathe_profile(text) catch { error => fail agent_profile_error(error) }
+    text
+}
+
 fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
-    let keys = Vec.new<str>()
-    let values = Vec.new<str>()
+    let o = Options.new()
+    let keys = o.keys
+    let values = o.values
     let numeric_keys = ["size", "radius", "height", "distance", "amount", "metallic", "roughness", "emission"]
     for key in numeric_keys {
         if object.get_view(key) is .Some(value) {
@@ -160,12 +200,12 @@ fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
             let _ = values.push(move format_f64(number))
         }
     }
-    let integer_keys = ["segments", "rings", "levels", "divisions", "material_id"]
+    let integer_keys = ["segments", "rings", "levels", "divisions", "material_id", "resolution"]
     for key in integer_keys {
         if object.get_view(key) is .Some(value) {
             let number = agent_u64_value(value, key)?
-            if key == "material_id" && number > 4294967295u64 {
-                fail agent_invalid("material_id must fit in u32")
+            if (key == "material_id" || key == "resolution") && number > 4294967295u64 {
+                fail agent_invalid("$key must fit in u32")
             }
             let text = ""
             std.text.push_u64(mut text, number)
@@ -178,6 +218,19 @@ fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
         let _ = agent_color_id(color)?
         let _ = keys.push(move "color")
         let _ = values.push(move color)
+    }
+    let string_keys = ["mode", "with"]
+    for key in string_keys {
+        if object.get_view(key) is .Some(value) {
+            let text = agent_string_value(value, key)?
+            let _ = keys.push(move key.clone())
+            let _ = values.push(move text)
+        }
+    }
+    if object.get_view("profile") is .Some(value) {
+        let profile = agent_profile_text(value)?
+        let _ = keys.push(move "profile")
+        let _ = values.push(move profile)
     }
     Options { keys, values }
 }
@@ -295,11 +348,11 @@ fn agent_transform(value: std.json.Value, base: Transform) -> Transform fails { 
 }
 
 fn agent_known_kind(kind: str) -> bool {
-    kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane"
+    kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe"
 }
 
 fn agent_has_geometry_options(value: std.json.Value) -> bool {
-    let keys = ["size", "radius", "height", "segments", "rings", "divisions"]
+    let keys = ["size", "radius", "height", "segments", "rings", "divisions", "profile"]
     for key in keys {
         if value.get_view(key) is .Some(_) {
             return true
@@ -363,6 +416,7 @@ fn agent_node(value: std.json.Value, base: Option<Node>, s: Scene) -> Node fails
         existing.mesh.clone()
     } else {
         make_primitive(kind, options) catch {
+            PrimitiveError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
             _ => fail AgentError { kind: .InvalidMesh, message: "could not build primitive '$kind'" }
         }
     }

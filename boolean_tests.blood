@@ -209,3 +209,115 @@ test "boolean excessive resolution fails BudgetExceeded before output allocation
     assert_bool_valid(low)
     assert_bool_closed(low)
 }
+
+test "boolean intersection is closed deterministic and empty when disjoint" {
+    let a = cube(2.0)?
+    let b = cube(2.0)?
+    let union = apply(a, b, BoolOp.Union, 8u32)?
+    let intersection = apply(a, b, BoolOp.Intersection, 8u32)?
+    assert intersection.triangles.len() > 0
+    assert_bool_valid(intersection)
+    assert_bool_closed(intersection)
+    assert mesh_hash_with_normals(intersection) == mesh_hash_with_normals(union)
+    let disjoint = bool_test_translate(cube(2.0)?, bool_test_point(5.0, 0.0, 0.0))
+    let empty = apply(a, disjoint, BoolOp.Intersection, 8u32)?
+    assert empty.triangles.len() == 0
+    let repeated = apply(cube(2.0)?, cube(2.0)?, BoolOp.Intersection, 8u32)?
+    assert mesh_hash_with_normals(intersection) == mesh_hash_with_normals(repeated)
+}
+
+fn bool_scene_node(name: str, x: f64, mesh: IndexedMesh) -> Node {
+    Node {
+        name: name.clone()
+        parent: .None
+        transform: Transform {
+            pos: Vec3 { x, y: 0.0, z: 0.0 }
+            rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        }
+        mesh: mesh.clone()
+        material: .None
+    }
+}
+
+fn bool_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(1000)
+    s.add_material(Material {
+        name: "paint"
+        base_color: "#cc3333"
+        metallic: 0.2
+        roughness: 0.4
+        emission: 0.0
+        alpha: 1.0
+    })?
+    let target_mesh = cube(2.0)?
+    target_mesh.material_id = 42u32
+    let target = bool_scene_node("target", 10.0, target_mesh)
+    target.material = .Some("paint")
+    s.add(target)?
+    s.add(bool_scene_node("other", 10.5, cube(2.0)?))?
+    s
+}
+
+test "boolean scene apply preserves target state and uses relative transforms" {
+    let result = apply_to_scene(bool_scene()?, "target", "other", BoolOp.Union, 10u32)?
+    assert result.nodes.len() == 2
+    let target = result.nodes[0]
+    assert target.name == "target"
+    assert approx(target.transform.pos.x, 10.0, 0.0)
+    assert target.material == .Some("paint")
+    assert target.mesh.material_id == 42u32
+    assert target.mesh.aabb().max.x > 1.4
+    assert watertight(target.mesh)
+    assert watertight_oriented(target.mesh)
+    assert manifold(target.mesh)
+    let report = describe(target.mesh)
+    assert report.watertight == watertight(target.mesh)
+    assert report.manifold == manifold(target.mesh)
+    assert report.boundary_edges == 0
+    assert mesh_hash(result.nodes[1].mesh) == mesh_hash(bool_scene()?.nodes[1].mesh)
+    let repeated = apply_to_scene(bool_scene()?, "target", "other", BoolOp.Union, 10u32)?
+    assert mesh_hash_with_normals(target.mesh) == mesh_hash_with_normals(repeated.nodes[0].mesh)
+}
+
+test "boolean scene apply rejects same missing and over-budget requests" {
+    let same: Option<Scene> = try { apply_to_scene(bool_scene()?, "target", "target", BoolOp.Union, 8u32)? }
+    assert same.is_none()
+    let missing: Option<Scene> = try { apply_to_scene(bool_scene()?, "target", "ghost", BoolOp.Union, 8u32)? }
+    assert missing.is_none()
+    let limited = Scene.new(24)
+    limited.add(bool_scene_node("a", 0.0, cube(2.0)?))?
+    limited.add(bool_scene_node("b", 0.5, cube(2.0)?))?
+    let over_budget: Option<Scene> = try { apply_to_scene(limited, "a", "b", BoolOp.Union, 8u32)? }
+    assert over_budget.is_none()
+}
+
+test "boolean affine inverse roundtrips rotation scale and translation" {
+    let matrix = Mat4.from_trs(Transform {
+        pos: Vec3 { x: 3.0, y: -2.0, z: 5.0 }
+        rot_deg: Vec3 { x: 20.0, y: 30.0, z: 40.0 }
+        scale: Vec3 { x: 2.0, y: 3.0, z: 4.0 }
+    })
+    let inverse = inverse_affine(matrix) ?? {
+        assert false
+        Mat4.identity()
+    }
+    let identity = matrix.mul(inverse)
+    for row in 0..4 {
+        for col in 0..4 {
+            let expected = if row == col { 1.0 } else { 0.0 }
+            assert approx(identity.m[row * 4 + col], expected, 0.000000001)
+        }
+    }
+    let point = Vec3 { x: 0.25, y: -0.5, z: 0.75 }
+    let roundtrip = inverse.transform_point(matrix.transform_point(point))
+    assert approx(roundtrip.x, point.x, 0.000000001)
+    assert approx(roundtrip.y, point.y, 0.000000001)
+    assert approx(roundtrip.z, point.z, 0.000000001)
+    let singular = Mat4.from_trs(Transform {
+        pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        scale: Vec3 { x: 0.0, y: 1.0, z: 1.0 }
+    })
+    assert inverse_affine(singular).is_none()
+}

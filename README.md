@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 188 tests
+   blood test      # 204 tests
    blood build     # produces blender.exe
    ```
 
@@ -54,6 +54,8 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe add cylinder --name cyl1 --radius 0.8 --height 3 --dir . --json
 .\blender.exe add cone --name cone1 --radius 0.8 --height 2 --color "#ff8800" --dir . --json
 .\blender.exe add pyramid --name pyramid1 --size 2 --height 3 --color "#66ccff" --dir . --json
+.\blender.exe add capsule --name capsule1 --radius 0.65 --height 1.4 --segments 24 --rings 6 --dir . --json
+.\blender.exe add lathe --name lathe1 --profile "0,-1;1,-1;1,1;0,1" --segments 24 --dir . --json
 .\blender.exe op cube1 transform pos=1,0,0 --dir . --json
 .\blender.exe op cube1 subdivide levels=1 --dir . --json
 .\blender.exe add cube --name metal --color "#cc3333" --metallic 0.9 --roughness 0.16 --emission 0.02 --dir . --json
@@ -81,7 +83,7 @@ Each `result` is the same envelope the CLI prints. Errors use the standard codes
 
 ## Agent batch API (scene schema v2)
 
-Group A batch methods and Group B look controls are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
+Group A batch methods, Group B look controls and Group C geometry operations are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
 
 ```powershell
 '{"jsonrpc":"2.0","id":1,"method":"create_scene","params":{"materials":[{"name":"red","base_color":"#ff0000","metallic":0.1,"roughness":0.4}],"lights":[{"name":"sun","kind":"directional","direction":[0,-1,0],"energy":2}],"camera":{"pos":[6,4,6],"target":[0,0,0],"fov_deg":45},"objects":[{"name":"box","kind":"cube","size":2,"material":"red","pos":[0,1,0]}]}}',
@@ -126,13 +128,38 @@ Shadows are deterministic hard ray/triangle tests on the CPU, not soft shadow ma
 '{"jsonrpc":"2.0","id":2,"method":"render","params":{"view":"iso","out":"look.png","width":512,"height":512,"ssaa":2,"shadows":true}}' | .\blender.exe serve --dir .
 ```
 
+## Capsule, lathe and boolean geometry
+
+`capsule` and `lathe` work through CLI `add`, RPC `add`, and object entries in `create_scene`/`scene_patch`.
+
+```powershell
+.\blender.exe add capsule --name cap --radius 0.65 --height 1.4 --segments 24 --rings 6 --dir . --json
+.\blender.exe add lathe --name vase --profile "0,0;0.8,0;1,0.4;0.75,1.2;0,2" --segments 32 --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"add","params":{"kind":"lathe","name":"vase","profile":[[0,0],[0.8,0],[1,0.4],[0.75,1.2],[0,2]],"segments":32}}' | .\blender.exe serve --dir .
+```
+
+Capsule `height` is the cylindrical midsection length, so total height is `height + 2*radius`; `rings` is the latitude-band count per hemisphere. It has analytic normals and exact counts: `vertices = 2 + 2*segments*rings`, `triangles = 4*segments*rings`. The default is 24 segments and 6 rings per hemisphere.
+
+Lathe profiles contain at least two `[radius,y]` points, with no identical consecutive pair. Every value must be finite, every radius must be `>= 0`, and at least one radius must be positive. CLI uses `profile=r,y;r,y;...`; RPC accepts an array such as `[[0,0],[1,0],[1,2],[0,2]]`. Axis points become single shared pole vertices. A profile that starts and ends on the axis produces a closed solid; otherwise `inspect` reports the actual open `boundary_edges`, `watertight: false`, and `manifold: false` instead of hiding the boundary.
+
+Boolean operations replace only the target mesh and preserve its name, parent, transform, named material and material id. The other object is transformed into target-local space and remains in the scene. Each successful operation is one undoable history mutation.
+
+```powershell
+.\blender.exe add cube --name left --size 2 --dir . --json
+.\blender.exe add cube --name right --size 2 --pos 0.5,0,0 --dir . --json
+.\blender.exe op left boolean mode=union with=right resolution=12 --dir . --json
+'{"jsonrpc":"2.0","id":2,"method":"op","params":{"target":"left","op":"boolean","mode":"difference","with":"right","resolution":12}}' | .\blender.exe serve --dir .
+```
+
+`mode` accepts `union`, `difference`, or `intersection`; `resolution` defaults to 16 and is clamped to 4..128 by the voxel remesher. Cell count, output triangles and total scene triangles are budget-checked. Unknown modes, missing operands, using the same object twice, invalid resolutions and over-budget requests return clean JSON errors without changing scene or history. `inspect` computes watertight/oriented/manifold flags and boundary counts from the resulting mesh.
+
 ## Verbs
 
 | Verb | Purpose |
 |---|---|
 | `new` | Create an empty scene |
-| `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid` or `plane`, with optional TRS, truecolor, metallic, roughness and emission |
-| `op <target> <op>` | `transform`, `extrude`, `subdivide`, `bevel`, `material` or `color` an existing object; `material` accepts PBR options |
+| `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule` or `lathe`, with optional TRS, truecolor, metallic, roughness and emission |
+| `op <target> <op>` | `transform`, `extrude`, `subdivide`, `bevel`, `material`, `color` or `boolean`; `material` accepts PBR options and `boolean` accepts `mode`, `with`, `resolution` |
 | `light` | Set directional light name, direction, intensity, truecolor and shadows |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
@@ -192,9 +219,15 @@ This 512×512 render was produced headlessly with three RPC calls: `create_scene
 
 This 512×512 SSAA 2 render uses one `create_scene` call followed by two `render` calls (shadows on and off). It contains five objects, five materials, one directional light, and 1,078 triangles. The lighting PNG SHA-256 is `1ae240928a2e79c6b4800a42f9bed68b06b1a3253af498a3d4c164f7d63d0a89`; the shadows-off comparison is `3586dc8c94da43cb5b5ab284dbb0f0554190c03b198db6a218c843464fff632d`. Two fresh runs produced byte-identical responses, scene JSON, history, and both PNG files.
 
+## Group C render
+
+![Capsule, closed lathe and deterministic voxel boolean union](artifacts/group-c-geometry.png)
+
+This 512×512 SSAA 2 render uses `create_scene`, one boolean `op`, a `scene_patch` that removes the original operand, and `render`. The final scene has four objects and 2,234 triangles: capsule 576, lathe 256, boolean union 1,400, and ground 2. Capsule, lathe and boolean results all inspect as watertight and manifold with zero boundary edges. PNG SHA-256 is `d06510e0b365e6cca3417df0855a3bb0db6cf2b367e50e833b1765d7093644ea`. Two fresh runs produced byte-identical responses, scene JSON, history, and PNG.
+
 ## Known limitations
 
-- Voxel booleans (`boolean.apply` in the library) remesh at a chosen resolution. They are watertight and deterministic but not an exact B-rep. They are not exposed as a CLI `op`.
+- Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
-- `blood lint` still reports 38 pre-existing `silent_catch` / `empty_catch_swallow` / `unwired_export` warnings and `large_copy_struct` advice. Group B adds no new lint findings; Group A removed four existing `silent_catch` warnings.
+- `blood lint` still reports 37 pre-existing `silent_catch` / `empty_catch_swallow` / `unwired_export` warnings and `large_copy_struct` advice. Group C adds no new findings and resolves one existing `unwired_export` warning by wiring `boolean.apply` into production; Group A removed four existing `silent_catch` warnings.

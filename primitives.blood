@@ -52,6 +52,14 @@ const ROUNDED_SIDES: u64 = 4
 // touching real geometry.
 const RING_SNAP: f64 = 1e-9
 
+@derive(Show) pub enum PrimitiveError {
+    Invalid { message: str },
+}
+
+fn primitive_invalid(message: str) -> PrimitiveError {
+    PrimitiveError.Invalid { message: message.clone() }
+}
+
 /// Half extent of a cube or plane of `size`: size/2, so the argument means the
 /// same thing for both.
 fn half_extent(size: f64) -> f64 {
@@ -181,6 +189,54 @@ fn guard_budget(wanted: u64) -> () fails { MeshError } {
     if wanted > DEFAULT_MAX_TRIS {
         fail .BudgetExceeded { wanted, cap: DEFAULT_MAX_TRIS }
     }
+}
+
+fn validate_lathe_profile(profile: Vec<(f64, f64)>) -> () fails { PrimitiveError } {
+    if profile.len() < 2 {
+        fail primitive_invalid("profile must contain at least 2 [radius,y] points")
+    }
+    let positive = false
+    for i in 0..profile.len() {
+        let point = profile[i]
+        if !std.f64.is_finite(point.0) || !std.f64.is_finite(point.1) {
+            fail primitive_invalid("profile point $i must be finite")
+        }
+        if point.0 < 0.0 {
+            fail primitive_invalid("profile radius must be >= 0 at point $i")
+        }
+        if point.0 > 0.0 {
+            positive = true
+        }
+        if i > 0 {
+            let previous = profile[i - 1]
+            if previous.0 == point.0 && previous.1 == point.1 {
+                fail primitive_invalid("profile points must be distinct at index $i")
+            }
+        }
+    }
+    if !positive {
+        fail primitive_invalid("profile must contain at least one positive radius")
+    }
+}
+
+pub fn parse_lathe_profile(text: str) -> Vec<(f64, f64)> fails { PrimitiveError } {
+    let parts = text.split(";")
+    let profile = Vec.new<(f64, f64)>()
+    for i in 0..parts.len() {
+        let pair = parts[i].split(",")
+        if pair.len() != 2 {
+            fail primitive_invalid("profile point $i must use radius,y")
+        }
+        let radius = std.num.parse_f64(pair[0].trim()) ?? {
+            fail primitive_invalid("profile radius at point $i must be a number")
+        }
+        let y = std.num.parse_f64(pair[1].trim()) ?? {
+            fail primitive_invalid("profile y at point $i must be a number")
+        }
+        let _ = profile.push(move (radius, y))
+    }
+    validate_lathe_profile(profile)?
+    profile
 }
 
 /// Push the quad a,b,c,d as two counter-clockwise triangles, (a,b,c) and (a,c,d).
@@ -350,6 +406,133 @@ pub fn sphere(radius: f64, segments: u32, rings: u32) -> IndexedMesh fails { Mes
         let p = m.positions[vi]
         set_normal(mut m, vi, p.normalized())
         vi += 1
+    }
+    m
+}
+
+fn push_lathe_triangle(mut m: IndexedMesh, a: u32, b: u32, c: u32, reverse: bool) {
+    if reverse {
+        let _ = m.triangles.push(move Triangle { a, b: c, c: b })
+    } else {
+        let _ = m.triangles.push(move Triangle { a, b, c })
+    }
+}
+
+pub fn lathe(profile: Vec<(f64, f64)>, segments: u32) -> IndexedMesh fails { MeshError, PrimitiveError } {
+    validate_lathe_profile(profile)?
+    guard_segments(segments)?
+    let count = profile.len()
+    let offsets = Vec.new<u64>()
+    let vertex_count: u64 = 0
+    let triangle_count: u64 = 0
+    for i in 0..count {
+        let _ = offsets.push(move vertex_count)
+        if profile[i].0 == 0.0 {
+            vertex_count += 1
+        } else {
+            vertex_count += segments.to_u64()
+        }
+        if i + 1 < count {
+            let current_axis = profile[i].0 == 0.0
+            let next_axis = profile[i + 1].0 == 0.0
+            if !current_axis && !next_axis {
+                triangle_count += segments.to_u64() * 2
+            } else if !current_axis || !next_axis {
+                triangle_count += segments.to_u64()
+            }
+        }
+    }
+    guard_budget(triangle_count)?
+    let area: f64 = 0.0
+    for i in 0..count {
+        let next = (i + 1) % count
+        area += profile[i].0 * profile[next].1 - profile[next].0 * profile[i].1
+    }
+    let reverse = area < 0.0 || (area == 0.0 && profile[count - 1].1 < profile[0].1)
+    let m = IndexedMesh.empty()
+    for i in 0..count {
+        let radius = profile[i].0
+        let y = profile[i].1
+        let v = i.to_f64() / (count - 1).to_f64()
+        if radius == 0.0 {
+            let _ = m.positions.push(move Vec3 { x: 0.0, y, z: 0.0 })
+            let _ = m.uvs.push(move Vec3 { x: 0.5, y: v, z: 0.0 })
+        } else {
+            for seg in 0..segments {
+                let p = ring_point(radius, seg, segments)
+                let _ = m.positions.push(move Vec3 { x: p.x, y, z: p.z })
+                let _ = m.uvs.push(move Vec3 { x: seg.to_f64() / segments.to_f64(), y: v, z: 0.0 })
+            }
+        }
+    }
+    for i in 0..count - 1 {
+        let current_axis = profile[i].0 == 0.0
+        let next_axis = profile[i + 1].0 == 0.0
+        if current_axis && next_axis {
+            continue
+        }
+        let current = offsets[i].to_u32()
+        let next_ring = offsets[i + 1].to_u32()
+        for seg in 0..segments {
+            let following = (seg + 1u32) % segments
+            if current_axis {
+                push_lathe_triangle(mut m, current, next_ring + seg, next_ring + following, reverse)
+            } else if next_axis {
+                push_lathe_triangle(mut m, current + seg, next_ring, current + following, reverse)
+            } else {
+                push_lathe_triangle(mut m, current + seg, next_ring + following, current + following, reverse)
+                push_lathe_triangle(mut m, current + seg, next_ring + seg, next_ring + following, reverse)
+            }
+        }
+    }
+    m.recompute_normals()
+    m.validate()?
+    m
+}
+
+pub fn capsule(radius: f64, height: f64, segments: u32, rings: u32) -> IndexedMesh fails { MeshError, PrimitiveError } {
+    guard_positive(radius)?
+    guard_positive(height)?
+    guard_segments(segments)?
+    if rings < 1u32 {
+        fail MeshError.BudgetExceeded { wanted: 0, cap: DEFAULT_MAX_TRIS }
+    }
+    let segment_count = segments.to_u64()
+    let ring_count = rings.to_u64()
+    if segment_count > DEFAULT_MAX_TRIS / 4 / ring_count {
+        fail MeshError.BudgetExceeded { wanted: std.u64.MAX, cap: DEFAULT_MAX_TRIS }
+    }
+    guard_budget(segment_count * ring_count * 4)?
+    let half = half_extent(height)
+    let profile = Vec.new<(f64, f64)>()
+    let _ = profile.push(move (0.0, -half - radius))
+    let ring: u32 = 1u32
+    while ring <= rings {
+        if ring == rings {
+            let _ = profile.push(move (radius, -half))
+        } else {
+            let angle = std.f64.PI * 0.5 * ring.to_f64() / rings.to_f64()
+            let _ = profile.push(move (radius * std.f64.sin(angle), -half - radius * std.f64.cos(angle)))
+        }
+        ring += 1u32
+    }
+    let _ = profile.push(move (radius, half))
+    for ring in 1..rings {
+        let angle = std.f64.PI * 0.5 * ring.to_f64() / rings.to_f64()
+        let _ = profile.push(move (radius * std.f64.cos(angle), half + radius * std.f64.sin(angle)))
+    }
+    let _ = profile.push(move (0.0, half + radius))
+    let m = lathe(profile, segments)?
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        let normal = if p.y < -half {
+            Vec3 { x: p.x, y: p.y + half, z: p.z }.normalized()
+        } else if p.y > half {
+            Vec3 { x: p.x, y: p.y - half, z: p.z }.normalized()
+        } else {
+            Vec3 { x: p.x, y: 0.0, z: p.z }.normalized()
+        }
+        set_normal(mut m, i, normal)
     }
     m
 }

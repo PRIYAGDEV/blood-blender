@@ -134,3 +134,54 @@ test "group-b CLI render and light option parsers are strict" {
     let _ = bad_intensity.values.push(move "loud")
     assert cli_number_option(bad_intensity, "intensity", 1.0).is_none()
 }
+
+test "group-c CLI primitive options build capsule and lathe" {
+    let capsule_options = Options.new()
+    let _ = capsule_options.keys.push(move "radius")
+    let _ = capsule_options.values.push(move "0.75")
+    let _ = capsule_options.keys.push(move "height")
+    let _ = capsule_options.values.push(move "2")
+    let _ = capsule_options.keys.push(move "segments")
+    let _ = capsule_options.values.push(move "8")
+    let _ = capsule_options.keys.push(move "rings")
+    let _ = capsule_options.values.push(move "3")
+    let cap = make_primitive("capsule", capsule_options)?
+    assert cap.positions.len() == 50
+    assert cap.triangles.len() == 96
+    let lathe_options = Options.new()
+    let _ = lathe_options.keys.push(move "profile")
+    let _ = lathe_options.values.push(move "0,-1;1,-1;1,1;0,1")
+    let _ = lathe_options.keys.push(move "segments")
+    let _ = lathe_options.values.push(move "8")
+    let revolved = make_primitive("lathe", lathe_options)?
+    assert revolved.positions.len() == 18
+    assert revolved.triangles.len() == 32
+    assert watertight(revolved)
+    let parsed = parse_args(args_of(["add", "lathe", "--profile=0,-1;1,-1;1,1;0,1", "--segments", "8"]))
+    assert parsed.opts.get("profile") == .Some("0,-1;1,-1;1,1;0,1")
+    let invalid = Options.new()
+    let _ = invalid.keys.push(move "profile")
+    let _ = invalid.values.push(move "0,0;-1,1")
+    let rejected: Option<IndexedMesh> = try { make_primitive("lathe", invalid)? }
+    assert rejected.is_none()
+}
+
+test "group-c CLI boolean mode and resolution parsers are strict" {
+    assert parse_boolean_mode("union") is .Some(BoolOp.Union)
+    assert parse_boolean_mode("difference") is .Some(BoolOp.Diff)
+    assert parse_boolean_mode("intersection") is .Some(BoolOp.Intersection)
+    assert parse_boolean_mode("rotate").is_none()
+    let options = Options.new()
+    let _ = options.keys.push(move "resolution")
+    let _ = options.values.push(move "12")
+    assert boolean_resolution(options) == .Some(12u32)
+    let invalid = Options.new()
+    let _ = invalid.keys.push(move "resolution")
+    let _ = invalid.values.push(move "loud")
+    assert boolean_resolution(invalid).is_none()
+    let negative = Options.new()
+    let _ = negative.keys.push(move "resolution")
+    let _ = negative.values.push(move "-1")
+    assert boolean_resolution(negative).is_none()
+    assert boolean_resolution(Options.new()) == .Some(16u32)
+}
