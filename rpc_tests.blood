@@ -420,3 +420,102 @@ test "rpc group-c boolean errors leave scene and history byte-identical" {
         assert std.sys.Fs.read_text("limited/.history.json")? == limited_history
     }
 }
+
+test "rpc group-d export writes deterministic glTF and PLY with format precedence" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(rpc_request("1", "create_scene", r##"{"materials":[{"name":"paint","base_color":"#ff0000"}],"objects":[{"name":"cube","kind":"cube","material":"paint"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let gltf_request = rpc_request("2", "export", "{\"out\":\"scene.gltf\"}")
+        let gltf_first = handle_line(gltf_request, ".", DEFAULT_MAX_TRIS)
+        assert gltf_first.contains("\"ok\":true")
+        assert gltf_first.contains("\"format\":\"gltf\"")
+        let gltf_bytes = std.sys.Fs.read_text("scene.gltf")?
+        let _ = std.json.decode<std.json.Value>(gltf_bytes)?
+        let gltf_second = handle_line(gltf_request, ".", DEFAULT_MAX_TRIS)
+        assert gltf_first == gltf_second
+        assert std.sys.Fs.read_text("scene.gltf")? == gltf_bytes
+        let ply = handle_line(rpc_request("3", "export", "{\"out\":\"ignored.obj\",\"format\":\"ply\"}"), ".", DEFAULT_MAX_TRIS)
+        assert ply.contains("\"format\":\"ply\"")
+        assert std.sys.Fs.read_text("ignored.obj")?.starts_with("ply\nformat ascii 1.0\n")
+        let extension_ply = handle_line(rpc_request("4", "export", "{\"out\":\"scene.ply\"}"), ".", DEFAULT_MAX_TRIS)
+        assert extension_ply.contains("\"format\":\"ply\"")
+        let obj = handle_line(rpc_request("5", "export", "{\"out\":\"scene.obj\"}"), ".", DEFAULT_MAX_TRIS)
+        assert obj.contains("\"format\":\"obj\"")
+        assert std.sys.Fs.read_text("scene.obj")?.starts_with("# blood-blender export")
+        let invalid = handle_line(rpc_request("6", "export", "{\"out\":\"bad.stl\",\"format\":\"stl\"}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert invalid.contains("invalid_params")
+        assert !std.sys.Fs.exists("bad.stl")?
+        let wrong_type = handle_line(rpc_request("7", "export", "{\"out\":\"bad.gltf\",\"format\":7}"), ".", DEFAULT_MAX_TRIS)
+        assert wrong_type.contains("\"ok\":false")
+        assert wrong_type.contains("invalid_params")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+    }
+}
+
+test "rpc group-d OBJ import is deterministic and one undoable mutation" {
+    provide { std.sys.MemFs } {
+        let text = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\nf -4/-4/-1 -3/-3/-1 -2/-2/-1 -1/-1/-1\n"
+        std.sys.Fs.make_dir_all("a")?
+        std.sys.Fs.make_dir_all("b")?
+        std.sys.write_text("quad.obj", text)?
+        let request = rpc_request("1", "import", "{\"path\":\"quad.obj\",\"name\":\"imported\"}")
+        let first = handle_line(request, "a", DEFAULT_MAX_TRIS)
+        let second = handle_line(request, "b", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        assert first == second
+        assert std.sys.Fs.read_text("a/scene.json")? == std.sys.Fs.read_text("b/scene.json")?
+        assert std.sys.Fs.read_text("a/.history.json")? == std.sys.Fs.read_text("b/.history.json")?
+        let scene_after = std.sys.Fs.read_text("a/scene.json")?
+        let imported = load_scene("a", DEFAULT_MAX_TRIS)?
+        assert imported.nodes.len() == 1
+        assert imported.nodes[0].name == "imported"
+        assert imported.nodes[0].mesh.positions.len() == 4
+        assert imported.nodes[0].mesh.triangles.len() == 2
+        assert approx(imported.nodes[0].mesh.normals[0].z, 1.0, 0.0)
+        let status = history_status("a")?
+        assert status.0 == 1 && status.1 == 0
+        let undone = handle_line(rpc_request("2", "undo", "{}"), "a", DEFAULT_MAX_TRIS)
+        assert undone.contains("\"ok\":true")
+        assert load_scene("a", DEFAULT_MAX_TRIS)?.nodes.len() == 0
+        let redone = handle_line(rpc_request("3", "redo", "{}"), "a", DEFAULT_MAX_TRIS)
+        assert redone.contains("\"ok\":true")
+        assert std.sys.Fs.read_text("a/scene.json")? == scene_after
+    }
+}
+
+test "rpc group-d OBJ import errors leave scene and history untouched" {
+    provide { std.sys.MemFs } {
+        let initial = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"base\"}"), ".", DEFAULT_MAX_TRIS)
+        assert initial.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        std.sys.write_text("bad.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 2 3\n")?
+        std.sys.write_text("quad.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")?
+        let cases = [
+            ("{\"path\":\"missing.obj\"}", "io"),
+            ("{\"path\":\"bad.obj\"}", "invalid_params"),
+            ("{\"path\":\"quad.obj\",\"name\":\"base\"}", "duplicate_name")
+        ]
+        for i in 0..cases.len() {
+            let response = handle_line(rpc_request("2", "import", cases[i].0), ".", DEFAULT_MAX_TRIS)
+            assert response.contains("\"ok\":false")
+            assert response.contains(cases[i].1)
+            assert std.sys.Fs.read_text("scene.json")? == scene_before
+            assert std.sys.Fs.read_text(".history.json")? == history_before
+        }
+        let limited = handle_line(rpc_request("3", "create_scene", "{\"max_tris\":1,\"objects\":[]}"), "limited", DEFAULT_MAX_TRIS)
+        assert limited.contains("\"ok\":true")
+        std.sys.write_text("limited/quad.obj", "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n")?
+        let limited_scene = std.sys.Fs.read_text("limited/scene.json")?
+        let limited_history = std.sys.Fs.read_text("limited/.history.json")?
+        let over_budget = handle_line(rpc_request("4", "import", "{\"path\":\"limited/quad.obj\"}"), "limited", DEFAULT_MAX_TRIS)
+        assert over_budget.contains("\"ok\":false")
+        assert over_budget.contains("budget_exceeded")
+        assert std.sys.Fs.read_text("limited/scene.json")? == limited_scene
+        assert std.sys.Fs.read_text("limited/.history.json")? == limited_history
+    }
+}

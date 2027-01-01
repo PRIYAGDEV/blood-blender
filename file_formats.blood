@@ -1,0 +1,301 @@
+namespace blender
+
+@derive(Copy) pub enum ExportFormat {
+    Obj
+    Gltf
+    Ply
+}
+
+@derive(Show) pub enum FileFormatError {
+    Invalid { message: str },
+}
+
+fn file_invalid(message: str) -> FileFormatError {
+    FileFormatError.Invalid { message: message.clone() }
+}
+
+pub fn parse_export_format(text: str) -> Option<ExportFormat> {
+    let lower = std.text.ascii_lower_str(text)
+    if lower == "obj" {
+        return .Some(ExportFormat.Obj)
+    }
+    if lower == "gltf" {
+        return .Some(ExportFormat.Gltf)
+    }
+    if lower == "ply" {
+        return .Some(ExportFormat.Ply)
+    }
+    .None
+}
+
+pub fn export_format_for_path(path: str, explicit: Option<str>) -> Option<ExportFormat> {
+    if explicit is .Some(value) {
+        return parse_export_format(value)
+    }
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".gltf") {
+        return .Some(ExportFormat.Gltf)
+    }
+    if lower.ends_with(".ply") {
+        return .Some(ExportFormat.Ply)
+    }
+    .Some(ExportFormat.Obj)
+}
+
+pub fn export_format_name(format: ExportFormat) -> str {
+    match format {
+        .Obj => "obj",
+        .Gltf => "gltf",
+        .Ply => "ply",
+    }
+}
+
+fn file_json_string(value: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut bytes, value)
+    bytes.to_str() ?? "\"\""
+}
+
+fn file_float(value: f64) -> str {
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, value)
+    out
+}
+
+fn file_mesh_error(name: str, error: MeshError) -> FileFormatError {
+    match error {
+        .IndexOutOfRange { at } => file_invalid("node '$name' has an index out of range at triangle $at"),
+        .DegenerateTriangle { at } => file_invalid("node '$name' has a degenerate triangle at $at"),
+        .NonFiniteVertex { at } => file_invalid("node '$name' has a non-finite vertex at $at"),
+        .BudgetExceeded { wanted, cap } => file_invalid("node '$name' exceeds triangle budget: wanted $wanted cap $cap"),
+    }
+}
+
+fn file_validate_mesh(name: str, mesh: IndexedMesh) -> () fails { FileFormatError } {
+    mesh.validate() catch { error => fail file_mesh_error(name, error) }
+}
+
+fn file_world_normal(world: Mat4, normal: Vec3) -> Vec3 {
+    Vec3 {
+        x: world.m[0] * normal.x + world.m[1] * normal.y + world.m[2] * normal.z,
+        y: world.m[4] * normal.x + world.m[5] * normal.y + world.m[6] * normal.z,
+        z: world.m[8] * normal.x + world.m[9] * normal.y + world.m[10] * normal.z,
+    }.normalized()
+}
+
+pub fn export_scene_ply(s: Scene) -> str fails { SceneError, FileFormatError } {
+    let vertex_count: u64 = 0
+    let face_count: u64 = 0
+    for i in 0..s.nodes.len() {
+        vertex_count += s.nodes[i].mesh.positions.len()
+        face_count += s.nodes[i].mesh.triangles.len()
+    }
+    let out = "ply\nformat ascii 1.0\ncomment blood-blender export\n"
+    out.push("element vertex $vertex_count\n")
+    out.push("property float x\nproperty float y\nproperty float z\n")
+    out.push("element face $face_count\n")
+    out.push("property list uchar uint vertex_indices\nend_header\n")
+    for i in 0..s.nodes.len() {
+        let name = s.nodes[i].name.clone()
+        let mesh = s.nodes[i].mesh
+        file_validate_mesh(name, mesh)?
+        let world = s.world_transform(name)?
+        for vertex in 0..mesh.positions.len() {
+            let point = world.transform_point(mesh.positions[vertex])
+            if !point.is_finite() {
+                fail file_invalid("node '$name' has non-finite export geometry")
+            }
+            let x = format_f64(point.x)
+            let y = format_f64(point.y)
+            let z = format_f64(point.z)
+            out.push("$x $y $z\n")
+        }
+    }
+    let base: u64 = 0
+    for i in 0..s.nodes.len() {
+        let mesh = s.nodes[i].mesh
+        for triangle in 0..mesh.triangles.len() {
+            let t = mesh.triangles[triangle]
+            let a = t.a.to_u64() + base
+            let b = t.b.to_u64() + base
+            let c = t.c.to_u64() + base
+            out.push("3 $a $b $c\n")
+        }
+        base += mesh.positions.len()
+    }
+    out
+}
+
+fn gltf_push_item(move out: str, item: str) -> str {
+    if out.len() > 1 {
+        out.push(",")
+    }
+    out.push(item)
+    out
+}
+
+fn gltf_buffer_view(offset: u64, length: u64, target: u64) -> str {
+    "{\"buffer\":0,\"byteOffset\":$offset,\"byteLength\":$length,\"target\":$target}"
+}
+
+fn gltf_accessor(buffer_view: u64, component_type: u64, count: u64, kind: str, bounds: Option<Aabb>) -> str {
+    let out = "{\"bufferView\":$buffer_view,\"componentType\":$component_type,\"count\":$count,\"type\":\"$kind\""
+    if bounds is .Some(box) {
+        let min_x = file_float(box.min.x)
+        let min_y = file_float(box.min.y)
+        let min_z = file_float(box.min.z)
+        let max_x = file_float(box.max.x)
+        let max_y = file_float(box.max.y)
+        let max_z = file_float(box.max.z)
+        out.push(",\"min\":[$min_x,$min_y,$min_z],\"max\":[$max_x,$max_y,$max_z]")
+    }
+    out.push("}")
+    out
+}
+
+pub fn export_scene_gltf(s: Scene) -> str fails { SceneError, FileFormatError } {
+    let buffer = Vec.new<u8>()
+    let buffer_views = "["
+    let accessors = "["
+    let meshes = "["
+    let nodes = "["
+    let materials = "["
+    let scene_nodes = "["
+    let view_count: u64 = 0
+    let accessor_count: u64 = 0
+    let export_index: u64 = 0
+    for i in 0..s.nodes.len() {
+        let name = s.nodes[i].name.clone()
+        let mesh = s.nodes[i].mesh
+        file_validate_mesh(name, mesh)?
+        let world = s.world_transform(name)?
+        if mesh.positions.len() == 0 || mesh.triangles.len() == 0 {
+            continue
+        }
+        let position_view = view_count
+        let position_accessor = accessor_count
+        let position_offset = buffer.len()
+        let min_x: f64 = 0.0
+        let min_y: f64 = 0.0
+        let min_z: f64 = 0.0
+        let max_x: f64 = 0.0
+        let max_y: f64 = 0.0
+        let max_z: f64 = 0.0
+        for vertex in 0..mesh.positions.len() {
+            let point = world.transform_point(mesh.positions[vertex])
+            if !point.is_finite() {
+                fail file_invalid("node '$name' has non-finite export geometry")
+            }
+            let x = point.x.to_f32()
+            let y = point.y.to_f32()
+            let z = point.z.to_f32()
+            buffer.push_u32_le(x.to_bits())
+            buffer.push_u32_le(y.to_bits())
+            buffer.push_u32_le(z.to_bits())
+            let fx = x.to_f64()
+            let fy = y.to_f64()
+            let fz = z.to_f64()
+            if vertex == 0 {
+                min_x = fx
+                min_y = fy
+                min_z = fz
+                max_x = fx
+                max_y = fy
+                max_z = fz
+            } else {
+                min_x = std.f64.min(min_x, fx)
+                min_y = std.f64.min(min_y, fy)
+                min_z = std.f64.min(min_z, fz)
+                max_x = std.f64.max(max_x, fx)
+                max_y = std.f64.max(max_y, fy)
+                max_z = std.f64.max(max_z, fz)
+            }
+        }
+        let position_length = buffer.len() - position_offset
+        buffer_views = gltf_push_item(move buffer_views, gltf_buffer_view(position_offset, position_length, 34962))
+        view_count += 1
+        let bounds = Aabb {
+            min: Vec3 { x: min_x, y: min_y, z: min_z }
+            max: Vec3 { x: max_x, y: max_y, z: max_z }
+        }
+        accessors = gltf_push_item(move accessors, gltf_accessor(position_view, 5126, mesh.positions.len(), "VEC3", .Some(bounds)))
+        accessor_count += 1
+        let normal_view = view_count
+        let normal_accessor = accessor_count
+        let normal_offset = buffer.len()
+        for vertex in 0..mesh.positions.len() {
+            let source = if vertex < mesh.normals.len() {
+                mesh.normals[vertex]
+            } else {
+                Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            }
+            let normal = file_world_normal(world, source)
+            if !normal.is_finite() {
+                fail file_invalid("node '$name' has non-finite export normals")
+            }
+            buffer.push_u32_le(normal.x.to_f32().to_bits())
+            buffer.push_u32_le(normal.y.to_f32().to_bits())
+            buffer.push_u32_le(normal.z.to_f32().to_bits())
+        }
+        let normal_length = buffer.len() - normal_offset
+        buffer_views = gltf_push_item(move buffer_views, gltf_buffer_view(normal_offset, normal_length, 34962))
+        view_count += 1
+        accessors = gltf_push_item(move accessors, gltf_accessor(normal_view, 5126, mesh.positions.len(), "VEC3", .None))
+        accessor_count += 1
+        let index_view = view_count
+        let index_accessor = accessor_count
+        let index_offset = buffer.len()
+        for triangle in 0..mesh.triangles.len() {
+            let t = mesh.triangles[triangle]
+            buffer.push_u32_le(t.a)
+            buffer.push_u32_le(t.b)
+            buffer.push_u32_le(t.c)
+        }
+        let index_length = buffer.len() - index_offset
+        buffer_views = gltf_push_item(move buffer_views, gltf_buffer_view(index_offset, index_length, 34963))
+        view_count += 1
+        accessors = gltf_push_item(move accessors, gltf_accessor(index_view, 5125, mesh.triangles.len() * 3, "SCALAR", .None))
+        accessor_count += 1
+        let name_json = file_json_string(name)
+        let mesh_json = "{\"name\":$name_json,\"primitives\":[{\"attributes\":{\"POSITION\":$position_accessor,\"NORMAL\":$normal_accessor},\"indices\":$index_accessor,\"material\":$export_index}]}"
+        meshes = gltf_push_item(move meshes, mesh_json)
+        let node_json = "{\"name\":$name_json,\"mesh\":$export_index}"
+        nodes = gltf_push_item(move nodes, node_json)
+        scene_nodes = gltf_push_item(move scene_nodes, "$export_index")
+        let material_name = if s.nodes[i].material is .Some(named) {
+            named.clone()
+        } else {
+            "${name}__material"
+        }
+        let material_name_json = file_json_string(material_name)
+        let material = resolved_material(s, i)
+        let red = file_float(material.base.x)
+        let green = file_float(material.base.y)
+        let blue = file_float(material.base.z)
+        let material_json = "{\"name\":$material_name_json,\"pbrMetallicRoughness\":{\"baseColorFactor\":[$red,$green,$blue,1]}}"
+        materials = gltf_push_item(move materials, material_json)
+        export_index += 1
+    }
+    buffer_views.push("]")
+    accessors.push("]")
+    meshes.push("]")
+    nodes.push("]")
+    materials.push("]")
+    scene_nodes.push("]")
+    let byte_length = buffer.len()
+    let encoded = std.enc.base64_str(buffer.view_of(), .Standard)
+    let out = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"blood-blender\"},\"scene\":0,\"scenes\":[{\"nodes\":$scene_nodes}],\"nodes\":$nodes,\"meshes\":$meshes,\"materials\":$materials,\"buffers\":["
+    if byte_length > 0 {
+        out.push("{\"byteLength\":$byte_length,\"uri\":\"data:application/octet-stream;base64,$encoded\"}")
+    }
+    out.push("],\"bufferViews\":$buffer_views,\"accessors\":$accessors}")
+    out
+}
+
+pub fn export_scene_format(s: Scene, format: ExportFormat) -> str fails { SceneError, FileFormatError } {
+    match format {
+        .Obj => export_scene_obj(s)?,
+        .Gltf => export_scene_gltf(s)?,
+        .Ply => export_scene_ply(s)?,
+    }
+}

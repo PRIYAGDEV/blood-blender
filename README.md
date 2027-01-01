@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 204 tests
+   blood test      # 218 tests
    blood build     # produces blender.exe
    ```
 
@@ -63,7 +63,11 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe light --name key --direction=-0.5,-1,-0.25 --intensity 1.7 --color "#fff2df" --shadows on --dir . --json
 .\blender.exe inspect --dir . --json
 .\blender.exe render --view iso --out iso.png --ssaa 2 --shadows on --dir . --json
+.\blender.exe import quad.obj --name quad --dir . --json
 .\blender.exe export --out out.obj --dir . --json
+.\blender.exe export --out scene.gltf --dir . --json
+.\blender.exe export --out scene.ply --dir . --json
+.\blender.exe export --out forced.obj --format ply --dir . --json
 ```
 
 `inspect` reports each object's AABB, world AABB, vertex/triangle counts, watertight/oriented/manifold flags, and pairwise AABB overlap warnings.
@@ -83,7 +87,7 @@ Each `result` is the same envelope the CLI prints. Errors use the standard codes
 
 ## Agent batch API (scene schema v2)
 
-Group A batch methods, Group B look controls and Group C geometry operations are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
+Group A batch methods, Group B look controls, Group C geometry operations and Group D file formats are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
 
 ```powershell
 '{"jsonrpc":"2.0","id":1,"method":"create_scene","params":{"materials":[{"name":"red","base_color":"#ff0000","metallic":0.1,"roughness":0.4}],"lights":[{"name":"sun","kind":"directional","direction":[0,-1,0],"energy":2}],"camera":{"pos":[6,4,6],"target":[0,0,0],"fov_deg":45},"objects":[{"name":"box","kind":"cube","size":2,"material":"red","pos":[0,1,0]}]}}',
@@ -153,6 +157,34 @@ Boolean operations replace only the target mesh and preserve its name, parent, t
 
 `mode` accepts `union`, `difference`, or `intersection`; `resolution` defaults to 16 and is clamped to 4..128 by the voxel remesher. Cell count, output triangles and total scene triangles are budget-checked. Unknown modes, missing operands, using the same object twice, invalid resolutions and over-budget requests return clean JSON errors without changing scene or history. `inspect` computes watertight/oriented/manifold flags and boundary counts from the resulting mesh.
 
+## File formats
+
+### OBJ import
+
+`import` reads a Wavefront OBJ and adds one object in a single undoable mutation. CLI accepts a positional path or `--file`; RPC accepts `path` (or `file`) and an optional `name`. The default object name is the file basename without its extension. Input and output paths follow the existing process-working-directory convention; `--dir` selects the scene directory.
+
+```powershell
+.\blender.exe import quad.obj --name quad --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"import","params":{"path":"quad.obj","name":"quad"}}' | .\blender.exe serve --dir .
+```
+
+The parser supports `v`, `vt`, `vn` and `f`, including `v/vt/vn`, `v//vn`, polygon fan triangulation, inline comments and positive or negative indices. Distinct `(position, texture, normal)` tuples are welded in first-use order so independent OBJ indices are preserved. Missing UVs default to zero and missing normals are computed; supplied normals are preserved and normalized. Missing files, invalid UTF-8, malformed records, bad indices and degenerate faces return clean JSON errors without changing scene or history.
+
+### glTF and PLY export
+
+`export --format gltf` writes deterministic glTF 2.0 JSON with one embedded base64 buffer. Positions and normals are little-endian float32, indices are little-endian uint32, and accessors include position bounds. Geometry is flattened into world space in node order, and each primitive references a material `baseColorFactor` resolved from the node's named or legacy material. Empty geometry nodes are skipped. No external `.bin` file or network access is needed.
+
+`export --format ply` writes deterministic ASCII PLY with `vertex` and `face` elements, world-space positions and cumulative face indices across nodes.
+
+```powershell
+.\blender.exe export --out scene.gltf --dir . --json
+.\blender.exe export --out scene.ply --dir . --json
+.\blender.exe export --out forced.obj --format ply --dir . --json
+'{"jsonrpc":"2.0","id":2,"method":"export","params":{"out":"scene.gltf","format":"gltf"}}' | .\blender.exe serve --dir .
+```
+
+An explicit `--format` (`obj`, `gltf` or `ply`) always wins, even when it conflicts with the output extension. Without it, `.gltf` and `.ply` select those formats case-insensitively; `.obj`, unknown extensions and missing extensions default to OBJ for backward compatibility. Export responses include the resolved `format`. Repeating an export from the same scene produces byte-identical OBJ, glTF and PLY files.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -160,12 +192,13 @@ Boolean operations replace only the target mesh and preserve its name, parent, t
 | `new` | Create an empty scene |
 | `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule` or `lathe`, with optional TRS, truecolor, metallic, roughness and emission |
 | `op <target> <op>` | `transform`, `extrude`, `subdivide`, `bevel`, `material`, `color` or `boolean`; `material` accepts PBR options and `boolean` accepts `mode`, `with`, `resolution` |
+| `import <file.obj>` | Import OBJ positions, UVs, normals and polygon faces as one undoable object addition |
 | `light` | Set directional light name, direction, intensity, truecolor and shadows |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
 | `render` | Software-render a view (`front`, `side`, `top`, `iso`) to PNG (`--view`, `--out`, `--width`, `--height`, `--ssaa`, `--shadows`; default 512×512, SSAA 2) |
-| `export` | Write a Wavefront OBJ file |
+| `export` | Write deterministic OBJ, embedded-buffer glTF 2.0 or ASCII PLY; explicit `--format` wins, then extension |
 | `serve` | JSON-RPC over stdin/stdout |
 
 Global options: `--json`, `--dir DIR`, `--max-tris N`. Operation parameters may be written as bare `key=value`, e.g. `op cube1 transform pos=1,0,0`.
@@ -230,4 +263,4 @@ This 512×512 SSAA 2 render uses `create_scene`, one boolean `op`, a `scene_patc
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
-- `blood lint` still reports 37 pre-existing `silent_catch` / `empty_catch_swallow` / `unwired_export` warnings and `large_copy_struct` advice. Group C adds no new findings and resolves one existing `unwired_export` warning by wiring `boolean.apply` into production; Group A removed four existing `silent_catch` warnings.
+- `blood lint` still reports 36 pre-existing `silent_catch` / `empty_catch_swallow` / `unwired_export` warnings and `large_copy_struct` advice. Group D adds no new findings and resolves one existing `run_export` `silent_catch` warning; Group C resolved one `boolean.apply` warning and Group A removed four existing `silent_catch` warnings.

@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op light inspect snapshot rollback render export serve"
+const VERBS: str = "new add op import light inspect snapshot rollback render export serve"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -448,13 +448,47 @@ fn run_inspect(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with(report, cli.json, summary_json(s))
 }
 
+fn run_import(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = if cli.positional.len() > 1 {
+        cli.positional[1].clone()
+    } else {
+        cli.opts.get("file") ?? ""
+    }
+    if path.is_empty() {
+        return fail_with(.Usage, "import needs an OBJ path: import <file.obj> [--name N]", cli.json, "null")
+    }
+    let name = cli.opts.get("name") ?? obj_default_name(path)
+    let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    let updated = import_obj_scene(s, path, name) catch {
+        ObjError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+        SceneError.DuplicateName { name } => return fail_with(.DuplicateName, "an object named '$name' already exists", cli.json, "null"),
+        SceneError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+        SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => return fail_with(.InvalidScene, "could not import OBJ into scene", cli.json, "null"),
+        std.sys.IoError { .. } => return fail_with(.Io, "could not read OBJ '$path'", cli.json, "null"),
+        std.Malformed { .. } => return fail_with(.InvalidParams, "OBJ '$path' is not valid UTF-8", cli.json, "null"),
+    }
+    if !commit_scene_ok(cli.dir, move before_text, updated) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    let escaped_name = json_escape(name)
+    let escaped_path = json_escape(path)
+    ok_with("{\"imported\":\"$escaped_name\",\"path\":\"$escaped_path\"}", cli.json, summary_json(updated))
+}
+
 fn run_export(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let out = cli.opts.get("out") ?? "out.obj"
+    let format = export_format_for_path(out, cli.opts.get("format")) ?? {
+        return fail_with(.Usage, "format must be obj, gltf or ply", cli.json, "null")
+    }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
-    let text = export_scene_obj(s) catch {
-        _ => return fail_with(.InvalidScene, "could not export scene", cli.json, "null")
+    let text = export_scene_format(s, format) catch {
+        FileFormatError.Invalid { message } => return fail_with(.InvalidScene, message, cli.json, "null"),
+        SceneError.BudgetExceeded { .. } | SceneError.DuplicateName { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => return fail_with(.InvalidScene, "could not export scene", cli.json, "null"),
     }
     make_parent_dirs(out) catch {
         error => return fail_with(.Io, "could not create parent directory for '$out': $error", cli.json, "null")
@@ -462,7 +496,9 @@ fn run_export(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     std.sys.write_text(out, text) catch {
         _ => return fail_with(.Io, "could not write '$out'", cli.json, "null")
     }
-    ok_with("{\"exported\":\"$out\"}", cli.json, summary_json(s))
+    let escaped_out = json_escape(out)
+    let format_name = export_format_name(format)
+    ok_with("{\"exported\":\"$escaped_out\",\"format\":\"$format_name\"}", cli.json, summary_json(s))
 }
 
 fn parse_view(text: str) -> Option<View> {
@@ -689,6 +725,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_export(cli)
     } else if verb == "op" {
         run_op(cli)
+    } else if verb == "import" {
+        run_import(cli)
     } else if verb == "snapshot" {
         run_snapshot(cli)
     } else if verb == "rollback" {
