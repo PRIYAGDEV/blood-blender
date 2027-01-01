@@ -1,0 +1,221 @@
+namespace blender
+
+const MAX_DIMENSION: u32 = 2048
+const BACKGROUND_R: u8 = 24u8
+const BACKGROUND_G: u8 = 28u8
+const BACKGROUND_B: u8 = 36u8
+const AMBIENT: f64 = 0.18
+const DEPTH_TINT: f64 = 0.12
+
+@derive(Copy) struct Vertex {
+    p: ScreenPoint
+    world: Vec3
+}
+
+fn invalid_input() -> MeshError {
+    MeshError.BudgetExceeded { wanted: 0, cap: DEFAULT_MAX_TRIS }
+}
+
+fn check_dimensions(width: u32, height: u32) -> () fails { MeshError } {
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        fail .BudgetExceeded {
+            wanted: width.to_u64() * height.to_u64()
+            cap: MAX_DIMENSION.to_u64() * MAX_DIMENSION.to_u64()
+        }
+    }
+}
+
+fn scene_bounds(s: Scene) -> Aabb fails { MeshError } {
+    if s.nodes.len() == 0 {
+        return Aabb {
+            min: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            max: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        }
+    }
+    let first = try { s.world_aabb(s.nodes[0].name)? } catch {
+        SceneError.BudgetExceeded { .. } | SceneError.DuplicateName { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } => {
+            fail invalid_input()
+        },
+    }
+    let box = first
+    for i in 1..s.nodes.len() {
+        let next = try { s.world_aabb(s.nodes[i].name)? } catch {
+            SceneError.BudgetExceeded { .. } | SceneError.DuplicateName { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } => {
+                fail invalid_input()
+            },
+        }
+        box = box.union(next)
+    }
+    if !box.is_valid() { fail .NonFiniteVertex { at: 0 } }
+    box
+}
+
+fn world_matrix(s: Scene, name: str) -> Mat4 fails { MeshError } {
+    try { s.world_transform(name)? } catch {
+        SceneError.BudgetExceeded { .. } | SceneError.DuplicateName { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } => {
+            fail invalid_input()
+        },
+    }
+}
+
+fn edge(a: ScreenPoint, b: ScreenPoint, x: f64, y: f64) -> f64 {
+    (x - a.x) * (b.y - a.y) - (y - a.y) * (b.x - a.x)
+}
+
+/// For a clockwise triangle in screen space, an edge is top-left when it goes
+/// left, or goes up while remaining horizontal. This gives each shared edge to
+/// exactly one of its two adjacent triangles.
+fn top_left(a: ScreenPoint, b: ScreenPoint) -> bool {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    dy < 0.0 || (dy == 0.0 && dx < 0.0)
+}
+
+fn covered(a: ScreenPoint, b: ScreenPoint, x: f64, y: f64) -> bool {
+    let value = edge(a, b, x, y)
+    value > 0.0 || (value == 0.0 && top_left(a, b))
+}
+
+fn byte_channel(x: f64) -> u8 {
+    std.f64.clamp(x, 0.0, 255.0).round().to_u8()
+}
+
+fn shaded_pixel(normal: Vec3, depth: f64, material_id: u32) -> (u8, u8, u8) {
+    let light = Vec3 { x: 0.4, y: 0.8, z: 0.6 }.normalized()
+    let diffuse = std.f64.max(normal.normalized().dot(light), 0.0)
+    let brightness = std.f64.min(AMBIENT + (1.0 - AMBIENT) * diffuse, 1.0)
+    let tint = 1.0 - DEPTH_TINT * (1.0 - depth)
+    let base_r = 150.0 + material_id.to_f64() % 61.0
+    let base_g = 174.0 + material_id.to_f64() % 47.0
+    let base_b = 205.0 + material_id.to_f64() % 37.0
+    (
+        byte_channel(base_r * brightness * tint),
+        byte_channel(base_g * brightness * tint),
+        byte_channel(base_b * brightness * tint)
+    )
+}
+
+fn write_pixel(move pixels: Vec<u8>, index: u64, color: (u8, u8, u8)) -> Vec<u8> {
+    pixels[index] = color.0
+    pixels[index + 1] = color.1
+    pixels[index + 2] = color.2
+    pixels[index + 3] = 255u8
+    pixels
+}
+
+fn raster_triangle(
+    move pixels: Vec<u8>
+    move depths: Vec<f64>
+    a: Vertex
+    b: Vertex
+    c: Vertex
+    camera: Camera
+    material_id: u32
+    width: u64
+    height: u64
+) -> (Vec<u8>, Vec<f64>) {
+    let area = edge(a.p, b.p, c.p.x, c.p.y)
+    if area <= 0.0 || !std.f64.is_finite(area) {
+        return (pixels, depths)
+    }
+    let face = b.world.sub(a.world).cross(c.world.sub(a.world)).normalized()
+    if face.dot(camera.forward) <= 0.0 {
+        return (pixels, depths)
+    }
+    let min_x = std.f64.max(std.f64.floor(std.f64.min(a.p.x, std.f64.min(b.p.x, c.p.x))), 0.0)
+    let max_x = std.f64.min(std.f64.ceil(std.f64.max(a.p.x, std.f64.max(b.p.x, c.p.x))), width.to_f64() - 1.0)
+    let min_y = std.f64.max(std.f64.floor(std.f64.min(a.p.y, std.f64.min(b.p.y, c.p.y))), 0.0)
+    let max_y = std.f64.min(std.f64.ceil(std.f64.max(a.p.y, std.f64.max(b.p.y, c.p.y))), height.to_f64() - 1.0)
+    let color = shaded_pixel(face, camera.depth_fraction((a.p.depth + b.p.depth + c.p.depth) / 3.0), material_id)
+    let x = min_x
+    while x <= max_x {
+        let y = min_y
+        while y <= max_y {
+            let px = x + 0.5
+            let py = y + 0.5
+            if covered(a.p, b.p, px, py) && covered(b.p, c.p, px, py) && covered(c.p, a.p, px, py) {
+                let wa = edge(b.p, c.p, px, py) / area
+                let wb = edge(c.p, a.p, px, py) / area
+                let wc = edge(a.p, b.p, px, py) / area
+                let depth = a.p.depth * wa + b.p.depth * wb + c.p.depth * wc
+                let index = y.to_u64() * width + x.to_u64()
+                if depth > depths[index] {
+                    depths[index] = depth
+                    pixels = write_pixel(move pixels, index * 4, color)
+                }
+            }
+            y += 1.0
+        }
+        x += 1.0
+    }
+    (pixels, depths)
+}
+
+fn raster_node(
+    s: Scene
+    node_index: u64
+    camera: Camera
+    move pixels: Vec<u8>
+    move depths: Vec<f64>
+    width: u64
+    height: u64
+) -> (Vec<u8>, Vec<f64>) fails { MeshError } {
+    let mesh = s.nodes[node_index].mesh
+    mesh.validate_topology()?
+    let world = world_matrix(s, s.nodes[node_index].name.clone())?
+    let transformed = Vec.with_capacity<Vertex>(mesh.positions.len())
+    for i in 0..mesh.positions.len() {
+        let point = world.transform_point(mesh.positions[i])
+        if !point.is_finite() { fail .NonFiniteVertex { at: i } }
+        let _ = transformed.push(move Vertex { p: camera.project(point), world: point })
+    }
+    for i in 0..mesh.triangles.len() {
+        let t = mesh.triangles[i]
+        let result = raster_triangle(
+            move pixels
+            move depths
+            transformed[t.a.to_u64()]
+            transformed[t.b.to_u64()]
+            transformed[t.c.to_u64()]
+            camera
+            mesh.material_id
+            width
+            height
+        )
+        pixels = result.0
+        depths = result.1
+    }
+    (pixels, depths)
+}
+
+/// Render every scene node with deterministic orthographic projection, winding
+/// culling, flat Lambert lighting and a closer-is-larger f64 depth buffer.
+pub fn render(s: Scene, v: View, width: u32, height: u32) -> image.Image fails { MeshError } {
+    check_dimensions(width, height)?
+    let pixel_count = width.to_u64() * height.to_u64()
+    let pixels = Vec.filled<u8>(pixel_count * 4, 255u8)
+    for i in 0..pixel_count {
+        pixels[i * 4] = BACKGROUND_R
+        pixels[i * 4 + 1] = BACKGROUND_G
+        pixels[i * 4 + 2] = BACKGROUND_B
+    }
+    let depths = Vec.filled<f64>(pixel_count, std.f64.NEG_INFINITY)
+    let view_camera = Camera.new(v, width, height, scene_bounds(s)?)
+    let w = width.to_u64()
+    let h = height.to_u64()
+    for i in 0..s.nodes.len() {
+        let result = raster_node(s, i, view_camera, move pixels, move depths, w, h)?
+        pixels = result.0
+        depths = result.1
+    }
+    image.Image { w: width, h: height, pixels }
+}
+
+/// Render and encode RGBA8 as PNG. Encoding failures use the same stable
+/// invalid-input MeshError as invalid scene graphs, keeping this API's error set.
+pub fn render_png(s: Scene, v: View, width: u32, height: u32) -> Vec<u8> fails { MeshError } {
+    let rendered = render(s, v, width, height)?
+    try { image.png.encode(rendered)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail invalid_input(),
+    }
+}

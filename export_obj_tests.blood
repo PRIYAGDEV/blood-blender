@@ -1,0 +1,111 @@
+namespace blender
+
+fn obj_test_count_lines(text: str, prefix: str) -> u64 {
+    let count: u64 = 0
+    for line in text.lines() {
+        if line.starts_with(prefix) {
+            count += 1
+        }
+    }
+    count
+}
+
+fn obj_test_check_face(line: str, vertex_count: u64) {
+    let fields = line.split(" ")
+    assert fields.len() == 4
+    assert fields[0] == "f"
+    for corner in 1..fields.len() {
+        let indices = fields[corner].split("/")
+        assert indices.len() == 3
+        let position_index = std.num.parse_u64(indices[0]) ?? 0
+        let texture_index = std.num.parse_u64(indices[1]) ?? 0
+        let normal_index = std.num.parse_u64(indices[2]) ?? 0
+        assert position_index >= 1 && position_index <= vertex_count
+        assert texture_index >= 1 && texture_index <= vertex_count
+        assert normal_index >= 1 && normal_index <= vertex_count
+        assert position_index == texture_index
+        assert texture_index == normal_index
+    }
+}
+
+fn obj_test_transform(x: f64, y: f64, z: f64) -> Transform {
+    Transform {
+        pos: Vec3 { x, y, z }
+        rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    }
+}
+
+fn obj_test_node(name: str, transform: Transform, mesh: IndexedMesh) -> Node {
+    Node {
+        name: name.clone()
+        parent: .None
+        transform
+        mesh: mesh.clone()
+    }
+}
+
+test "OBJ cube export emits ordered complete channels and valid a/t/n faces" {
+    let m = cube(2.0)?
+    let text = export_mesh_obj("cube", m)
+    let lines = text.lines()
+    assert lines.len() == 38
+    assert lines[0] == "# blood-blender export"
+    assert lines[1] == "o cube"
+    assert obj_test_count_lines(text, "v ") == 8
+    assert obj_test_count_lines(text, "vt ") == 8
+    assert obj_test_count_lines(text, "vn ") == 8
+    assert obj_test_count_lines(text, "f ") == 12
+    for i in 2..10 {
+        assert lines[i].starts_with("v ")
+    }
+    for i in 10..18 {
+        assert lines[i].starts_with("vt ")
+    }
+    for i in 18..26 {
+        assert lines[i].starts_with("vn ")
+    }
+    for i in 26..lines.len() {
+        assert lines[i].starts_with("f ")
+        obj_test_check_face(lines[i], 8)
+    }
+}
+
+test "OBJ mesh export is byte-identical across repeated calls" {
+    let m = cube(2.0)?
+    let first = export_mesh_obj("cube", m)
+    let second = export_mesh_obj("cube", m)
+    assert first == second
+}
+
+test "OBJ scene export preserves node order offsets indices and transforms vertices" {
+    let s = Scene.new(100)
+    s.add(obj_test_node("first", obj_test_transform(0.0, 0.0, 0.0), cube(2.0)?))?
+    s.add(obj_test_node("second", obj_test_transform(10.0, 20.0, 30.0), cube(2.0)?))?
+    let text = export_scene_obj(s)?
+    assert obj_test_count_lines(text, "o ") == 2
+    assert obj_test_count_lines(text, "v ") == 16
+    assert obj_test_count_lines(text, "vt ") == 16
+    assert obj_test_count_lines(text, "vn ") == 16
+    assert obj_test_count_lines(text, "f ") == 24
+    let expected = ["o first", "o second"]
+    let object_count: u64 = 0
+    let translated_vertex = false
+    for line in text.lines() {
+        if line.starts_with("o ") {
+            assert object_count < expected.len()
+            assert line == expected[object_count]
+            object_count += 1
+        }
+        if line == "v 9 19 29" {
+            translated_vertex = true
+        }
+    }
+    assert object_count == 2
+    assert translated_vertex
+    // The second cube starts after eight vertices, so its first triangle
+    // (0,4,7) becomes the file-global OBJ triangle (9,13,16).
+    assert text.contains("f 9/9/9 13/13/13 16/16/16")
+    let second = export_scene_obj(s)?
+    assert text == second
+}

@@ -1,0 +1,137 @@
+namespace blender
+
+fn raster_transform(x: f64, y: f64, z: f64) -> Transform {
+    Transform {
+        pos: Vec3 { x, y, z }
+        rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    }
+}
+
+fn test_scene_node(name: str, x: f64, mesh: IndexedMesh) -> Node {
+    Node {
+        name: name.clone()
+        parent: .None
+        transform: raster_transform(x, 0.0, 0.0)
+        mesh: mesh.clone()
+    }
+}
+
+fn raster_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(100)
+    s.add(test_scene_node("cube", -1.5, cube(2.0)?))?
+    s.add(test_scene_node("cylinder", 1.5, cylinder(0.8, 3.0, 12u32, true)?))?
+    s
+}
+
+fn same_bytes(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn non_background_count(image: image.Image) -> u64 {
+    let count: u64 = 0
+    for i in 0..image.pixels.len() / 4 {
+        if image.pixels[i * 4] != 24u8 || image.pixels[i * 4 + 1] != 28u8 || image.pixels[i * 4 + 2] != 36u8 {
+            count += 1
+        }
+    }
+    count
+}
+
+test "raster iso rendering is deterministic and draws geometry" {
+    let s = raster_scene()?
+    let first = render(s, .Iso, 128u32, 128u32)?
+    let second = render(s, .Iso, 128u32, 128u32)?
+    assert first.w == 128u32
+    assert first.h == 128u32
+    assert first.pixels.len() == 128 * 128 * 4
+    assert same_bytes(first.pixels, second.pixels)
+    let drawn = non_background_count(first)
+    if drawn == 0 { let _ = dbg("raster drew no pixels") }
+    assert drawn > 0
+    for i in 0..first.pixels.len() / 4 {
+        assert first.pixels[i * 4 + 3] == 255u8
+    }
+}
+
+test "raster empty scene is uniform background" {
+    let image = render(Scene.new(100), .Iso, 32u32, 24u32)?
+    assert image.w == 32u32
+    assert image.h == 24u32
+    assert image.pixels.len() == 32 * 24 * 4
+    for i in 0..image.pixels.len() / 4 {
+        assert image.pixels[i * 4] == 24u8
+        assert image.pixels[i * 4 + 1] == 28u8
+        assert image.pixels[i * 4 + 2] == 36u8
+        assert image.pixels[i * 4 + 3] == 255u8
+    }
+}
+
+test "raster rejects zero and oversized dimensions" {
+    let wide = try { render(Scene.new(100), .Front, 4096u32, 128u32)? }
+    assert wide.is_err()
+    let zero = try { render(Scene.new(100), .Front, 0u32, 128u32)? }
+    assert zero.is_err()
+    let tall = try { render(Scene.new(100), .Front, 128u32, 2049u32)? }
+    assert tall.is_err()
+}
+
+test "raster all views have requested dimensions and visible geometry" {
+    let s = raster_scene()?
+    let views: [View; 4] = [View.Front, View.Side, View.Top, View.Iso]
+    for i in 0..views.len() {
+        let image = render(s, views[i], 96u32, 80u32)?
+        assert image.w == 96u32
+        assert image.h == 80u32
+        assert image.pixels.len() == 96 * 80 * 4
+        assert non_background_count(image) > 0
+    }
+}
+
+test "raster png starts with png magic" {
+    let bytes = render_png(raster_scene()?, .Iso, 64u32, 64u32)?
+    assert bytes.len() > 8
+    assert bytes[0] == 137u8
+    assert bytes[1] == 80u8
+    assert bytes[2] == 78u8
+    assert bytes[3] == 71u8
+    assert bytes[4] == 13u8
+    assert bytes[5] == 10u8
+    assert bytes[6] == 26u8
+    assert bytes[7] == 10u8
+}
+
+test "camera directions and projection stay inside fixed margin" {
+    assert approx(view_direction(.Front).x, 0.0, 0.0)
+    assert approx(view_direction(.Front).y, 0.0, 0.0)
+    assert approx(view_direction(.Front).z, 1.0, 0.0)
+    assert approx(view_direction(.Side).x, 1.0, 0.0)
+    assert approx(view_direction(.Side).y, 0.0, 0.0)
+    assert approx(view_direction(.Side).z, 0.0, 0.0)
+    assert approx(view_direction(.Top).x, 0.0, 0.0)
+    assert approx(view_direction(.Top).y, 1.0, 0.0)
+    assert approx(view_direction(.Top).z, 0.0, 0.0)
+    let iso = view_direction(.Iso)
+    assert approx(iso.length(), 1.0, 0.000000001)
+    let box = Aabb {
+        min: Vec3 { x: -2.0, y: -1.0, z: -3.0 }
+        max: Vec3 { x: 2.0, y: 1.0, z: 3.0 }
+    }
+    let camera = Camera.new(.Iso, 128u32, 128u32, box)
+    for corner in 0..8 {
+        let p = Vec3 {
+            x: if corner & 1 == 0 { box.min.x } else { box.max.x }
+            y: if corner & 2 == 0 { box.min.y } else { box.max.y }
+            z: if corner & 4 == 0 { box.min.z } else { box.max.z }
+        }
+        let screen = camera.project(p)
+        assert screen.x >= 128.0 * CAMERA_MARGIN - 0.000001
+        assert screen.x <= 128.0 * (1.0 - CAMERA_MARGIN) + 0.000001
+        assert screen.y >= 128.0 * CAMERA_MARGIN - 0.000001
+        assert screen.y <= 128.0 * (1.0 - CAMERA_MARGIN) + 0.000001
+    }
+}

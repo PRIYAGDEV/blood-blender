@@ -1,0 +1,72 @@
+namespace blender
+
+// Deterministic Wavefront OBJ output. Every ordering comes from Vec index order;
+// no Map/Set iteration, clocks, or RNG participate in the text.
+
+fn obj_push_line(move out: str, line: str) -> str {
+    if !out.is_empty() {
+        out.push("\n")
+    }
+    out.push(line)
+    out
+}
+
+fn obj_zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+// Append one object using OBJ's file-global, 1-based indices. `base` is the
+// number of vertices emitted by earlier objects; positions, UVs and normals are
+// parallel, so the same offset applies to all three index channels.
+fn obj_append_mesh(move out: str, name: str, m: IndexedMesh, world: Mat4, base: u64) -> str {
+    out = obj_push_line(move out, "o $name")
+    for i in 0..m.positions.len() {
+        let p = world.transform_point(m.positions[i])
+        let x = format_f64(p.x)
+        let y = format_f64(p.y)
+        let z = format_f64(p.z)
+        out = obj_push_line(move out, "v $x $y $z")
+    }
+    for i in 0..m.positions.len() {
+        let uv = if i < m.uvs.len() { m.uvs[i] } else { obj_zero() }
+        let u = format_f64(uv.x)
+        let v = format_f64(uv.y)
+        out = obj_push_line(move out, "vt $u $v")
+    }
+    for i in 0..m.positions.len() {
+        let n = if i < m.normals.len() { m.normals[i] } else { obj_zero() }
+        let x = format_f64(n.x)
+        let y = format_f64(n.y)
+        let z = format_f64(n.z)
+        out = obj_push_line(move out, "vn $x $y $z")
+    }
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let a = t.a.to_u64() + base + 1
+        let b = t.b.to_u64() + base + 1
+        let c = t.c.to_u64() + base + 1
+        out = obj_push_line(move out, "f $a/$a/$a $b/$b/$b $c/$c/$c")
+    }
+    out
+}
+
+/// Export one mesh as a complete OBJ object, with one position, texture
+/// coordinate and normal record per vertex and three indices on every face corner.
+pub fn export_mesh_obj(name: str, m: IndexedMesh) -> str {
+    let out = "# blood-blender export"
+    obj_append_mesh(move out, name, m, Mat4.identity(), 0)
+}
+
+/// Export nodes in insertion order. Positions are transformed into world space;
+/// face indices include the cumulative offset of all previously emitted nodes.
+pub fn export_scene_obj(s: Scene) -> str fails { SceneError } {
+    let out = "# blood-blender export"
+    let base: u64 = 0
+    for i in 0..s.nodes.len() {
+        let name = s.nodes[i].name.clone()
+        let world = s.world_transform(name)?
+        out = obj_append_mesh(move out, name, s.nodes[i].mesh, world, base)
+        base += s.nodes[i].mesh.positions.len()
+    }
+    out
+}

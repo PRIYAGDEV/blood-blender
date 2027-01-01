@@ -1,0 +1,134 @@
+namespace blender
+
+/// Fixed orthographic viewing directions. The direction points from the scene
+/// towards the viewer, so larger depth is closer to the viewer.
+@derive(Copy) pub enum View {
+    Front
+    Side
+    Top
+    Iso
+}
+
+pub const CAMERA_MARGIN: f64 = 0.08
+
+/// A screen-space point and its view depth. Depth is measured along the viewing
+/// direction: a larger value is nearer the camera.
+@derive(Copy) pub struct ScreenPoint {
+    pub x: f64
+    pub y: f64
+    pub depth: f64
+}
+
+/// Orthographic camera fitted to a scene AABB. Screen coordinates use pixel
+/// centres, with +X right and +Y down. The projection preserves aspect ratio.
+@derive(Copy) pub struct Camera {
+    pub right: Vec3
+    pub up: Vec3
+    pub forward: Vec3
+    pub center: Vec3
+    pub scale: f64
+    pub width: f64
+    pub height: f64
+    pub depth_min: f64
+    pub depth_max: f64
+}
+
+pub fn view_direction(v: View) -> Vec3 {
+    match v {
+        .Front => Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        .Side => Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        .Top => Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        .Iso => Vec3 { x: 1.0, y: 1.0, z: 1.0 }.normalized(),
+    }
+}
+
+fn camera_up(v: View) -> Vec3 {
+    match v {
+        .Top => Vec3 { x: 0.0, y: 0.0, z: -1.0 },
+        _ => Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+    }
+}
+
+fn corner_at(box: Aabb, corner: u64) -> Vec3 {
+    Vec3 {
+        x: if corner & 1 == 0 { box.min.x } else { box.max.x },
+        y: if corner & 2 == 0 { box.min.y } else { box.max.y },
+        z: if corner & 4 == 0 { box.min.z } else { box.max.z },
+    }
+}
+
+/// Fit all eight AABB corners with an 8% margin on every side. A degenerate
+/// scene extent is given a small nonzero extent so its projection stays finite.
+pub fn Camera.new(v: View, width: u32, height: u32, box: Aabb) -> Camera {
+    let forward = view_direction(v)
+    let right = camera_up(v).cross(forward).normalized()
+    let up = forward.cross(right).normalized()
+    let center = box.min.add(box.max).scale(0.5)
+    let min_x: f64 = 0.0
+    let max_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let max_y: f64 = 0.0
+    let min_depth: f64 = 0.0
+    let max_depth: f64 = 0.0
+    for corner in 0..8 {
+        let delta = corner_at(box, corner).sub(center)
+        let x = delta.dot(right)
+        let y = delta.dot(up)
+        let depth = delta.dot(forward)
+        if corner == 0 {
+            min_x = x
+            max_x = x
+            min_y = y
+            max_y = y
+            min_depth = depth
+            max_depth = depth
+        } else {
+            min_x = std.f64.min(min_x, x)
+            max_x = std.f64.max(max_x, x)
+            min_y = std.f64.min(min_y, y)
+            max_y = std.f64.max(max_y, y)
+            min_depth = std.f64.min(min_depth, depth)
+            max_depth = std.f64.max(max_depth, depth)
+        }
+    }
+    let extent_x = std.f64.max(max_x - min_x, 1e-9)
+    let extent_y = std.f64.max(max_y - min_y, 1e-9)
+    let usable_width = width.to_f64() * (1.0 - 2.0 * CAMERA_MARGIN)
+    let usable_height = height.to_f64() * (1.0 - 2.0 * CAMERA_MARGIN)
+    let scale = std.f64.min(usable_width / extent_x, usable_height / extent_y)
+    let offset_x = (min_x + max_x) * 0.5
+    let offset_y = (min_y + max_y) * 0.5
+    let projected_center = center.add(right.scale(offset_x)).add(up.scale(offset_y))
+    Camera {
+        right
+        up
+        forward
+        center: projected_center
+        scale
+        width: width.to_f64()
+        height: height.to_f64()
+        depth_min: min_depth
+        depth_max: max_depth
+    }
+}
+
+/// Project a world point. The unused projected extents in the camera are kept
+/// out of this operation so every point uses exactly the same arithmetic.
+pub fn Camera.project(c: Camera, p: Vec3) -> ScreenPoint {
+    let delta = p.sub(c.center)
+    ScreenPoint {
+        x: c.width * 0.5 + delta.dot(c.right) * c.scale,
+        y: c.height * 0.5 - delta.dot(c.up) * c.scale,
+        depth: delta.dot(c.forward),
+    }
+}
+
+/// Normalized depth tint coordinate, clamped to 0..1 for points inside the box.
+pub fn Camera.depth_fraction(c: Camera, depth: f64) -> f64 {
+    let extent = c.depth_max - c.depth_min
+    if extent > 0.0 {
+        std.f64.clamp((depth - c.depth_min) / extent, 0.0, 1.0)
+    } else {
+        0.5
+    }
+}
