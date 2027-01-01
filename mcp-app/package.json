@@ -1,0 +1,18 @@
+{
+  "name": "blood-blender-mcp-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP App side-pane studio UI for blood-blender",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

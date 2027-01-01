@@ -186,7 +186,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         std.sys.write_text(out, text) catch {
             _ => return envelope_err(EnvelopeError { kind: .Io, message: "could not write '$out'" }, "null")
         }
-        envelope_ok("{\"exported\":\"$out\"}", summary_json(s))
+        envelope_ok("{\"exported\":\"${json_escape(out)}\"}", summary_json(s))
     } else if method == "snapshot" {
         let name = rpc_param_str(params, "name") ?? ""
         let s = load_scene(dir, max_tris) catch {
@@ -219,7 +219,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         std.sys.Fs.write(out, png) catch {
             _ => return envelope_err(EnvelopeError { kind: .Io, message: "could not write '$out'" }, "null")
         }
-        envelope_ok("{\"rendered\":\"$out\",\"view\":\"$view_text\"}", summary_json(s))
+        envelope_ok("{\"rendered\":\"${json_escape(out)}\",\"view\":\"$view_text\"}", summary_json(s))
     } else if method == "rollback" {
         let name = rpc_param_str(params, "name") ?? ""
         let restored = snapshot_read(dir, name) catch {

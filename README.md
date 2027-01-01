@@ -94,6 +94,27 @@ Exit codes: `0` success, `1` operational failure, `2` usage error.
 
 Scene state persists at `<dir>/scene.json`, so separate invocations share a scene. Snapshots are stored under `<dir>/.snapshots/`.
 
+## Side-pane Studio UI (MCP App)
+
+`mcp-app/` ships an [MCP App](https://github.com/modelcontextprotocol/ext-apps) (SEP-1865) wrapping `blender.exe serve` so users can watch their agent build in real time inside the agent app's side pane (or inline / full-page sidebar).
+
+It displays:
+- Live rendered PNG preview with **`iso` / `front` / `side` / `top`** camera switching and **`256` / `512` / `768`** resolution toggles
+- Triangle budget meter (`total_tris / max_tris`)
+- Interactive object list with vertex/triangle/edge counts, local/world AABBs, and `watertight` / `oriented` / `manifold` badges
+- Pairwise AABB **overlap warning** banners
+- Quick **Snapshot / Rollback** controls and live agent activity feed
+
+To build and use locally with Antigravity:
+
+```powershell
+cd mcp-app
+npm install
+npm run build   # writes self-contained dist/viewport.html
+```
+
+Register `mcp-app/server.mjs` in a plugin's `mcp_config.json` (with `BLOOD_BLENDER_BIN` and `BLOOD_BLENDER_DIR` pointing at your `blender.exe` and workspace directory), then open **Blood Blender** from the side pane **+** menu or ask your agent to call `open_viewport`.
+
 ## Known limitations
 
 - Voxel booleans (`boolean.apply` in the library) remesh at a chosen resolution. They are watertight and deterministic but not an exact B-rep. They are not exposed as a CLI `op`.
