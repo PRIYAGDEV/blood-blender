@@ -46,7 +46,7 @@ try {
   await call("scene_render_frame", request);
   assert.ok(first.equals(readFileSync(join(root, "posed.png"))));
   const stored = JSON.parse(readFileSync(join(root, "scene.json"), "utf8"));
-  assert.equal(stored.schema_version, 9);
+  assert.equal(stored.schema_version, 10);
   assert.equal(stored.nodes[0].bones.length, 1);
   assert.equal(stored.nodes[0].skin.length, 8);
   assert.equal(stored.nodes[0].pose_keyframes.length, 2);

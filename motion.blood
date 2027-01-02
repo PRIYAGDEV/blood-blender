@@ -197,7 +197,8 @@ pub fn motion_sample_scene(move s: Scene, frame: u64) -> Scene fails { MotionErr
             }
         }
     }
-    rig_apply_pose(move s, frame)?
+    let posed = rig_apply_pose(move s, frame)?
+    physics_apply_frame(move posed, frame)?
 }
 
 pub fn motion_render_png(

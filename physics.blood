@@ -1,0 +1,296 @@
+namespace blender
+
+pub const PHYSICS_DT: f64 = 1.0 / 24.0
+pub const PHYSICS_MAX_FRAME: u64 = 100_000
+pub const PHYSICS_BAKE_MAX_KEYS: u64 = 10_000
+
+pub struct RigidBody {
+    pub node: str
+    pub mass: f64
+    pub velocity: Vec3
+    pub angular_velocity: Vec3
+    pub gravity: bool = true
+    pub restitution: f64 = 0.2
+    pub fixed: bool = false
+}
+
+pub struct ClothSim {
+    pub node: str
+    pub pinned: Vec<u32>
+    pub gravity: bool = true
+    pub damping: f64 = 0.98
+    pub stiffness: f64 = 0.5
+}
+
+fn physics_node(s: Scene, name: str) -> Option<u64> {
+    s.find(name)
+}
+
+pub fn physics_validate(s: Scene) -> () fails { ModelError } {
+    for i in 0..s.bodies.len() {
+        let body = s.bodies[i]
+        if physics_node(s, body.node.clone()).is_none() {
+            fail model_invalid("rigid body references a missing node")
+        }
+        if !std.f64.is_finite(body.mass) || body.mass <= 0.0 || !body.velocity.is_finite() || !body.angular_velocity.is_finite() {
+            fail model_invalid("rigid body needs positive finite mass and finite velocities")
+        }
+        if !std.f64.is_finite(body.restitution) || body.restitution < 0.0 || body.restitution > 1.0 {
+            fail model_invalid("restitution must be between 0 and 1")
+        }
+        for j in 0..i {
+            if s.bodies[j].node == body.node {
+                fail model_invalid("duplicate rigid body for node '${body.node}'")
+            }
+        }
+    }
+    for i in 0..s.cloth.len() {
+        let cloth = s.cloth[i]
+        let index = physics_node(s, cloth.node.clone()) ?? { fail model_invalid("cloth references a missing node") }
+        if !std.f64.is_finite(cloth.damping) || cloth.damping < 0.0 || cloth.damping > 1.0 || !std.f64.is_finite(cloth.stiffness) || cloth.stiffness < 0.0 || cloth.stiffness > 1.0 {
+            fail model_invalid("cloth damping and stiffness must be between 0 and 1")
+        }
+        for pin in cloth.pinned {
+            if pin.to_u64() >= s.nodes[index].mesh.positions.len() {
+                fail model_invalid("cloth pin references a missing vertex")
+            }
+        }
+        for j in 0..i {
+            if s.cloth[j].node == cloth.node {
+                fail model_invalid("duplicate cloth simulator for node '${cloth.node}'")
+            }
+        }
+    }
+}
+
+pub fn physics_upsert_body(move s: Scene, body: RigidBody) -> Scene fails { ModelError } {
+    let replaced = false
+    for i in 0..s.bodies.len() {
+        if s.bodies[i].node == body.node {
+            s.bodies[i] = body.clone()
+            replaced = true
+        }
+    }
+    if !replaced {
+        let _ = s.bodies.push(move body.clone())
+    }
+    physics_validate(s.clone())?
+    s
+}
+
+pub fn physics_upsert_cloth(move s: Scene, cloth: ClothSim) -> Scene fails { ModelError } {
+    let replaced = false
+    for i in 0..s.cloth.len() {
+        if s.cloth[i].node == cloth.node {
+            s.cloth[i] = cloth.clone()
+            replaced = true
+        }
+    }
+    if !replaced {
+        let _ = s.cloth.push(move cloth.clone())
+    }
+    physics_validate(s.clone())?
+    s
+}
+
+fn physics_pinned(pinned: Vec<u32>, vertex: u64) -> bool {
+    for i in 0..pinned.len() {
+        if pinned[i].to_u64() == vertex {
+            return true
+        }
+    }
+    false
+}
+
+fn physics_body_frame(s: Scene, body: RigidBody, frame: u64) -> Transform fails { MotionError } {
+    let index = physics_node(s, body.node.clone()) ?? { fail motion_invalid("rigid body references a missing node") }
+    let transform = s.nodes[index].transform
+    let position = transform.pos
+    let rotation = transform.rot_deg
+    let velocity = body.velocity
+    let angular = body.angular_velocity
+    if body.fixed {
+        return transform
+    }
+    for _ in 0..frame {
+        if body.gravity {
+            velocity.y -= 9.81 * PHYSICS_DT
+        }
+        position = position.add(velocity.scale(PHYSICS_DT))
+        rotation = rotation.add(angular.scale(PHYSICS_DT))
+        if position.y < 0.0 {
+            position.y = 0.0
+            if velocity.y < 0.0 {
+                velocity.y = -velocity.y * body.restitution
+            }
+        }
+    }
+    Transform { pos: position, rot_deg: rotation, scale: transform.scale }
+}
+
+fn physics_cloth_frame(s: Scene, cloth: ClothSim, frame: u64) -> IndexedMesh fails { MotionError } {
+    let index = physics_node(s, cloth.node.clone()) ?? { fail motion_invalid("cloth references a missing node") }
+    let rest = s.nodes[index].mesh.clone()
+    let current = rest.positions.clone()
+    let previous = rest.positions.clone()
+    let acceleration = if cloth.gravity { -9.81 * PHYSICS_DT * PHYSICS_DT } else { 0.0 }
+    for _ in 0..frame {
+        for vertex in 0..current.len() {
+            if physics_pinned(cloth.pinned.clone(), vertex) {
+                current[vertex] = rest.positions[vertex]
+                previous[vertex] = rest.positions[vertex]
+                continue
+            }
+            let velocity = current[vertex].sub(previous[vertex]).scale(cloth.damping)
+            previous[vertex] = current[vertex]
+            current[vertex] = current[vertex].add(velocity)
+            current[vertex].y += acceleration
+        }
+        for _ in 0..4u64 {
+            for triangle in 0..rest.triangles.len() {
+                let t = rest.triangles[triangle]
+                let edges = [(t.a, t.b), (t.b, t.c), (t.c, t.a)]
+                for edge in edges {
+                    let a = edge.0.to_u64()
+                    let b = edge.1.to_u64()
+                    let a_pinned = physics_pinned(cloth.pinned.clone(), a)
+                    let b_pinned = physics_pinned(cloth.pinned.clone(), b)
+                    if a_pinned && b_pinned {
+                        continue
+                    }
+                    let delta = current[b].sub(current[a])
+                    let distance = delta.length()
+                    if distance <= 1e-12 {
+                        continue
+                    }
+                    let rest_distance = rest.positions[b].sub(rest.positions[a]).length()
+                    let share = if !a_pinned && !b_pinned { 0.5 } else { 1.0 }
+                    let correction = (distance - rest_distance) / distance * cloth.stiffness * share
+                    if !a_pinned {
+                        current[a] = current[a].add(delta.scale(correction))
+                    }
+                    if !b_pinned {
+                        current[b] = current[b].sub(delta.scale(correction))
+                    }
+                }
+            }
+        }
+        let ground = s.nodes[index].transform.pos.y
+        for vertex in 0..current.len() {
+            if !physics_pinned(cloth.pinned.clone(), vertex) && current[vertex].y + ground < 0.0 {
+                current[vertex].y = -ground
+            }
+        }
+    }
+    let out = rest
+    out.positions = current
+    out.recompute_normals()
+    out
+}
+
+pub fn physics_apply_frame(move s: Scene, frame: u64) -> Scene fails { MotionError } {
+    physics_validate(s.clone()) catch {
+        error => fail motion_invalid(model_error_message(error)),
+    }
+    if frame == 0u64 || (s.bodies.is_empty() && s.cloth.is_empty()) {
+        return s
+    }
+    if frame > PHYSICS_MAX_FRAME {
+        fail motion_invalid("physics frame exceeds 100000")
+    }
+    for i in 0..s.bodies.len() {
+        let body = s.bodies[i]
+        let index = physics_node(s, body.node.clone()) ?? { fail motion_invalid("rigid body references a missing node") }
+        s.nodes[index].transform = physics_body_frame(s.clone(), body, frame)?
+    }
+    for i in 0..s.cloth.len() {
+        let cloth = s.cloth[i]
+        let index = physics_node(s, cloth.node.clone()) ?? { fail motion_invalid("cloth references a missing node") }
+        s.nodes[index].mesh = physics_cloth_frame(s.clone(), cloth, frame)?
+    }
+    s
+}
+
+pub fn physics_bake_body(move s: Scene, name: str, start: u64, end: u64) -> Scene fails { MotionError } {
+    physics_validate(s.clone()) catch {
+        error => fail motion_invalid(model_error_message(error)),
+    }
+    if s.find(name.clone()).is_none() {
+        fail motion_missing("no object named '$name'")
+    }
+    let body_index: Option<u64> = .None
+    for i in 0..s.bodies.len() {
+        if s.bodies[i].node == name {
+            body_index = .Some(i)
+        }
+    }
+    let index = body_index ?? { fail motion_missing("no rigid body for object '$name'") }
+    if end < start {
+        fail motion_invalid("physics bake end frame must be >= start frame")
+    }
+    if end > PHYSICS_MAX_FRAME {
+        fail motion_invalid("physics frame exceeds 100000")
+    }
+    if end - start + 1u64 > PHYSICS_BAKE_MAX_KEYS {
+        fail motion_invalid("physics bake is limited to 10000 keyframes")
+    }
+    let body = s.bodies[index].clone()
+    let frame = start
+    while true {
+        let transform = physics_body_frame(s.clone(), body.clone(), frame)?
+        s = motion_set_keyframe(move s, name.clone(), frame, transform, .Some("linear"), .Some("once"))?
+        if frame == end {
+            break
+        }
+        frame += 1u64
+    }
+    let bodies = Vec.new<RigidBody>()
+    for i in 0..s.bodies.len() {
+        if i != index {
+            let _ = bodies.push(s.bodies[i].clone())
+        }
+    }
+    s.bodies = bodies
+    s
+}
+
+pub fn physics_bodies_to_json(bodies: Vec<RigidBody>) -> str {
+    let out = "["
+    for i in 0..bodies.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"node\":")
+        push_json_string(mut out, bodies[i].node)
+        let mass = format_f64(bodies[i].mass)
+        let restitution = format_f64(bodies[i].restitution)
+        let gravity = inspect_bool(bodies[i].gravity)
+        let fixed = inspect_bool(bodies[i].fixed)
+        out.push(",\"mass\":$mass,\"velocity\":")
+        push_json_vec3(mut out, bodies[i].velocity)
+        out.push(",\"angular_velocity\":")
+        push_json_vec3(mut out, bodies[i].angular_velocity)
+        out.push(",\"gravity\":$gravity,\"restitution\":$restitution,\"fixed\":$fixed}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn physics_cloth_to_json(items: Vec<ClothSim>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"node\":")
+        push_json_string(mut out, items[i].node)
+        out.push(",\"pinned\":[")
+        for j in 0..items[i].pinned.len() {
+            if j > 0u64 { out.push(",") }
+            let vertex = items[i].pinned[j]
+            out.push("$vertex")
+        }
+        let gravity = inspect_bool(items[i].gravity)
+        let damping = format_f64(items[i].damping)
+        let stiffness = format_f64(items[i].stiffness)
+        out.push("],\"gravity\":$gravity,\"damping\":$damping,\"stiffness\":$stiffness}")
+    }
+    out.push("]")
+    out
+}

@@ -161,7 +161,7 @@ test "particle scene JSON round trips and legacy scenes default to no emitters" 
     let _ = emitter.materials.push(move "blue")
     let _ = s.particles.push(move emitter)
     let encoded = scene_to_json(s)
-    assert encoded.contains("\"schema_version\":9")
+    assert encoded.contains("\"schema_version\":10")
     assert encoded.contains("\"particles\":[")
     let restored = scene_from_json(encoded)?
     assert restored.particles.len() == 1

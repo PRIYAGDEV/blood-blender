@@ -146,7 +146,7 @@ test "refraction material patch and schema v8 round trip preserve legacy default
     let material = s.materials[0]
     assert material.transmission == 0.85 && material.ior == 1.33 && material.thickness == 0.6
     let encoded = scene_to_json(s)
-    assert encoded.contains("\"schema_version\":9")
+    assert encoded.contains("\"schema_version\":10")
     assert encoded.contains("\"transmission\":0.85")
     assert encoded.contains("\"ior\":1.33")
     assert encoded.contains("\"thickness\":0.6")

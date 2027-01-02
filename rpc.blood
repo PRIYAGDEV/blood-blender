@@ -441,6 +441,104 @@ fn rpc_render_frame(params: std.json.Value, dir: str, max_tris: u64) -> str need
     envelope_ok("{\"rendered\":\"${json_escape(out)}\",\"frame\":$frame,\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light,\"quality\":$quality}", summary_json(s))
 }
 
+fn rpc_physics_pinned(params: std.json.Value) -> Vec<u32> fails { AgentError } {
+    let out = Vec.new<u32>()
+    if params.get_view("pinned") is .Some(value) {
+        if value.is_array() {
+            for i in 0..value.len() {
+                let raw = value.at_view(i) ?? { fail agent_invalid("invalid cloth pin") }
+                let vertex = agent_u64_value(raw, "pinned vertex")?
+                if vertex > 4294967295u64 {
+                    fail agent_invalid("cloth pin must fit in u32")
+                }
+                let _ = out.push(vertex.to_u32())
+            }
+        } else {
+            let text = agent_string_value(value, "pinned")?
+            if !text.is_empty() {
+                let parts = text.split(",")
+                for part in parts {
+                    let vertex = std.num.parse_u64(part.trim()) catch {
+                        _ => fail agent_invalid("pinned expects vertex indices")
+                    }
+                    if vertex > 4294967295u64 {
+                        fail agent_invalid("cloth pin must fit in u32")
+                    }
+                    let _ = out.push(vertex.to_u32())
+                }
+            }
+        }
+    }
+    out
+}
+
+fn rpc_physics_bake(params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    let target = rpc_param_str(params, "node") ?? rpc_param_str(params, "target") ?? ""
+    if target.is_empty() {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "physics bake needs a node" }, "null")
+    }
+    let start = agent_u64_field(params, "start", 0u64) catch { error => return agent_error_envelope(error) }
+    if start > PHYSICS_MAX_FRAME {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "physics frame exceeds 100000" }, "null")
+    }
+    let default_end = if start + 24u64 > PHYSICS_MAX_FRAME { PHYSICS_MAX_FRAME } else { start + 24u64 }
+    let end = agent_u64_field(params, "end", default_end) catch { error => return agent_error_envelope(error) }
+    let s = load_scene_ok(dir, max_tris) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+    }
+    let before_text = scene_to_json(s)
+    let updated = physics_bake_body(move s, target.clone(), start, end) catch {
+        error => return motion_error_envelope(error)
+    }
+    if !commit_scene_ok(dir, move before_text, updated) {
+        return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene" }, "null")
+    }
+    let keys = end - start + 1u64
+    envelope_ok("{\"updated\":\"${json_escape(target)}\",\"action\":\"bake\",\"start\":$start,\"end\":$end,\"keys\":$keys}", summary_json(updated))
+}
+
+fn rpc_physics(params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    let action = rpc_param_str(params, "action") ?? rpc_param_str(params, "op") ?? ""
+    if action != "body" && action != "cloth" && action != "bake" {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "physics action must be body, cloth or bake" }, "null")
+    }
+    if action == "bake" {
+        return rpc_physics_bake(params, dir, max_tris)
+    }
+    let target = rpc_param_str(params, "node") ?? rpc_param_str(params, "target") ?? ""
+    if target.is_empty() {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "physics $action needs a node" }, "null")
+    }
+    let s = load_scene_ok(dir, max_tris) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+    }
+    if s.find(target.clone()).is_none() {
+        return envelope_err(EnvelopeError { kind: .NotFound, message: "no object named '$target'" }, "null")
+    }
+    let before_text = scene_to_json(s)
+    let updated = if action == "body" {
+        let mass = agent_number_field(params, "mass", 1.0) catch { error => return agent_error_envelope(error) }
+        let velocity = agent_vec3_field(params, "velocity", zero_vec()) catch { error => return agent_error_envelope(error) }
+        let angular = agent_vec3_field(params, "angular_velocity", zero_vec()) catch { error => return agent_error_envelope(error) }
+        let gravity = agent_bool_field(params, "gravity", true) catch { error => return agent_error_envelope(error) }
+        let restitution = agent_number_field(params, "restitution", 0.2) catch { error => return agent_error_envelope(error) }
+        let fixed = agent_bool_field(params, "fixed", false) catch { error => return agent_error_envelope(error) }
+        physics_upsert_body(move s, RigidBody { node: target.clone(), mass: mass, velocity: velocity, angular_velocity: angular, gravity: gravity, restitution: restitution, fixed: fixed })?
+    } else {
+        let pinned = rpc_physics_pinned(params) catch { error => return agent_error_envelope(error) }
+        let gravity = agent_bool_field(params, "gravity", true) catch { error => return agent_error_envelope(error) }
+        let damping = agent_number_field(params, "damping", 0.98) catch { error => return agent_error_envelope(error) }
+        let stiffness = agent_number_field(params, "stiffness", 0.5) catch { error => return agent_error_envelope(error) }
+        physics_upsert_cloth(move s, ClothSim { node: target.clone(), pinned: pinned, gravity: gravity, damping: damping, stiffness: stiffness })?
+    } catch {
+        error => return envelope_err(EnvelopeError { kind: .InvalidParams, message: model_error_message(error) }, "null"),
+    }
+    if !commit_scene_ok(dir, move before_text, updated) {
+        return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene" }, "null")
+    }
+    envelope_ok("{\"updated\":\"${json_escape(target)}\",\"action\":\"$action\"}", summary_json(updated))
+}
+
 fn rpc_rig(params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
     let action = rpc_param_str(params, "action") ?? rpc_param_str(params, "op") ?? ""
     if action == "ik" {
@@ -565,6 +663,9 @@ fn rpc_particle(method: str, params: std.json.Value, dir: str, max_tris: u64) ->
 
 // Execute one method against the scene in `dir`. Returns the envelope text.
 fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    if method == "physics" {
+        return rpc_physics(params, dir, max_tris)
+    }
     if method == "rig" {
         return rpc_rig(params, dir, max_tris)
     }
@@ -850,7 +951,7 @@ pub fn handle_line(line: str, dir: str, max_tris: u64) -> str needs { std.sys.Fs
         return rpc_error(id, RPC_INVALID_REQUEST, "method must be a string")
     }
     let params = request.get_view("params") ?? rpc_null_id()
-    let known = method_name == "new" || method_name == "light" || method_name == "add" || method_name == "op" || method_name == "import" || method_name == "keyframe" || method_name == "keyframe_set" || method_name == "keyframe_list" || method_name == "keyframe_delete" || method_name == "render_frame" || method_name == "render-frame" || method_name == "inspect" || method_name == "export" || method_name == "snapshot" || method_name == "rollback" || method_name == "render" || method_name == "rig" || method_name == "create_scene" || method_name == "scene_patch" || method_name == "scene_diff" || method_name == "auto_layout" || method_name == "undo" || method_name == "redo" || method_name == "history" || method_name == "particle" || method_name == "particle_set" || method_name == "particle_list" || method_name == "particle_delete"
+    let known = method_name == "new" || method_name == "light" || method_name == "add" || method_name == "op" || method_name == "import" || method_name == "keyframe" || method_name == "keyframe_set" || method_name == "keyframe_list" || method_name == "keyframe_delete" || method_name == "render_frame" || method_name == "render-frame" || method_name == "inspect" || method_name == "export" || method_name == "snapshot" || method_name == "rollback" || method_name == "render" || method_name == "rig" || method_name == "physics" || method_name == "create_scene" || method_name == "scene_patch" || method_name == "scene_diff" || method_name == "auto_layout" || method_name == "undo" || method_name == "redo" || method_name == "history" || method_name == "particle" || method_name == "particle_set" || method_name == "particle_list" || method_name == "particle_delete"
     if !known {
         if !has_id {
             return ""

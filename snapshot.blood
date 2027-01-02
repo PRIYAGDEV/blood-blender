@@ -179,6 +179,26 @@ struct SnapshotParticle {
 }
 
 @derive(std.Json)
+struct SnapshotRigidBody {
+    node: str
+    mass: f64
+    velocity: SnapshotVec3
+    angular_velocity: SnapshotVec3
+    gravity: bool = true
+    restitution: f64 = 0.2
+    fixed: bool = false
+}
+
+@derive(std.Json)
+struct SnapshotCloth {
+    node: str
+    pinned: Vec<u32> = []
+    gravity: bool = true
+    damping: f64 = 0.98
+    stiffness: f64 = 0.5
+}
+
+@derive(std.Json)
 struct SnapshotDocument {
     schema_version: u64 = 1
     max_tris: u64
@@ -189,6 +209,8 @@ struct SnapshotDocument {
     camera: Option<SnapshotCamera> = .None
     settings: Option<SnapshotSettings> = .None
     particles: Vec<SnapshotParticle> = []
+    bodies: Vec<SnapshotRigidBody> = []
+    cloth: Vec<SnapshotCloth> = []
 }
 
 fn malformed_snapshot() -> SceneError {
@@ -445,6 +467,14 @@ pub fn scene_to_json(s: Scene) -> str {
     if !s.particles.is_empty() {
         out.push(",\"particles\":")
         out.push(particles_to_json(s.particles))
+    }
+    if !s.bodies.is_empty() {
+        out.push(",\"bodies\":")
+        out.push(physics_bodies_to_json(s.bodies))
+    }
+    if !s.cloth.is_empty() {
+        out.push(",\"cloth\":")
+        out.push(physics_cloth_to_json(s.cloth))
     }
     out.push(",\"nodes\":[")
     for i in 0..s.nodes.len() {
@@ -777,6 +807,29 @@ pub fn scene_from_json(text: str) -> Scene fails { SceneError } {
             _ => fail malformed_snapshot(),
         }
         let _ = s.particles.push(move emitter)
+    }
+    for stored in move doc.bodies {
+        let _ = s.bodies.push(RigidBody {
+            node: stored.node
+            mass: stored.mass
+            velocity: snapshot_vec(stored.velocity)
+            angular_velocity: snapshot_vec(stored.angular_velocity)
+            gravity: stored.gravity
+            restitution: stored.restitution
+            fixed: stored.fixed
+        })
+    }
+    for stored in move doc.cloth {
+        let _ = s.cloth.push(ClothSim {
+            node: stored.node
+            pinned: stored.pinned
+            gravity: stored.gravity
+            damping: stored.damping
+            stiffness: stored.stiffness
+        })
+    }
+    physics_validate(s.clone()) catch {
+        _ => fail malformed_snapshot(),
     }
     s
 }

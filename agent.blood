@@ -574,6 +574,9 @@ fn agent_scene_error(error: SceneError) -> AgentError {
 
 fn agent_validate_scene(s: Scene) -> () fails { AgentError } {
     s.check_budget() catch { error => fail agent_scene_error(error) }
+    physics_validate(s.clone()) catch {
+        error => fail agent_invalid(model_error_message(error)),
+    }
     for i in 0..s.materials.len() {
         refraction_validate_values(s.materials[i].transmission, s.materials[i].ior, s.materials[i].thickness) catch {
             error => fail agent_invalid(refraction_error_message(error)),

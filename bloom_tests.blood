@@ -157,7 +157,7 @@ test "bloom scene settings round trip with schema v6 and legacy defaults" {
     s.settings.bloom_radius = 7.0
     s.settings.bloom_intensity = 1.75
     let encoded = scene_to_json(s)
-    assert encoded.contains("\"schema_version\":9")
+    assert encoded.contains("\"schema_version\":10")
     assert encoded.contains("\"bloom_threshold\":0.45")
     assert encoded.contains("\"bloom_radius\":7")
     assert encoded.contains("\"bloom_intensity\":1.75")

@@ -613,6 +613,38 @@ server.registerTool(
 );
 
 server.registerTool(
+  "scene_physics",
+  {
+    title: "Deterministic Physics",
+    description: "Configure fixed-timestep rigid-body or pinned cloth simulation, or bake a rigid body to linear keyframes.",
+    inputSchema: {
+      action: z.enum(["body", "cloth", "bake"]),
+      node: z.string(),
+      start: z.number().int().nonnegative().optional(),
+      end: z.number().int().nonnegative().optional(),
+      mass: z.number().positive().optional(),
+      velocity: vec3Schema.optional(),
+      angular_velocity: vec3Schema.optional(),
+      gravity: z.boolean().optional(),
+      restitution: z.number().min(0).max(1).optional(),
+      fixed: z.boolean().optional(),
+      pinned: z.array(z.number().int().nonnegative()).optional(),
+      damping: z.number().min(0).max(1).optional(),
+      stiffness: z.number().min(0).max(1).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ action, dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "physics", { action, ...rest });
+    recordActivity("physics", res?.ok ? `Physics ${action}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Physics ${action}` : "Physics failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
   "scene_rig",
   {
     title: "Skeletal Rig and IK",

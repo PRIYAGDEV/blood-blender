@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op import light particle rig inspect snapshot rollback keyframe render render-frame export serve proof-scene"
+const VERBS: str = "new add op import light particle rig physics inspect snapshot rollback keyframe render render-frame export serve proof-scene"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -1341,6 +1341,126 @@ fn run_rig(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with("{\"updated\":\"${json_escape(target)}\",\"action\":\"$action\"}", cli.json, summary_json(s))
 }
 
+fn cli_physics_pinned(o: Options) -> Option<Vec<u32>> {
+    let out = Vec.new<u32>()
+    let text = o.get("pinned") ?? ""
+    if text.is_empty() {
+        return .Some(out)
+    }
+    let parts = text.split(",")
+    for part in parts {
+        let value = std.num.parse_u64(part.trim()) ?? { return .None }
+        if value > 4294967295u64 {
+            return .None
+        }
+        let _ = out.push(move value.to_u32())
+    }
+    .Some(out)
+}
+
+fn cli_physics_bake_frame(cli: Cli, index: u64, key: str, fallback: u64) -> Option<u64> {
+    let text = if cli.positional.len() > index {
+        cli.positional[index].clone()
+    } else {
+        cli.opts.get(key) ?? ""
+    }
+    if text.is_empty() {
+        return .Some(fallback)
+    }
+    let frame = std.num.parse_u64(text.trim()) ?? { return .None }
+    .Some(frame)
+}
+
+fn run_physics_bake(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let target = if cli.positional.len() > 2 { cli.positional[2].clone() } else { cli.opts.get("node") ?? "" }
+    if target.is_empty() {
+        return fail_with(.InvalidParams, "physics bake needs a node", cli.json, "null")
+    }
+    let start = cli_physics_bake_frame(cli, 3, "start", 0u64) ?? {
+        return fail_with(.InvalidParams, "start must be a non-negative integer", cli.json, "null")
+    }
+    if start > PHYSICS_MAX_FRAME {
+        return fail_with(.InvalidParams, "physics frame exceeds 100000", cli.json, "null")
+    }
+    let default_end = if start + 24u64 > PHYSICS_MAX_FRAME { PHYSICS_MAX_FRAME } else { start + 24u64 }
+    let end = cli_physics_bake_frame(cli, 4, "end", default_end) ?? {
+        return fail_with(.InvalidParams, "end must be a non-negative integer", cli.json, "null")
+    }
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    let updated = physics_bake_body(move s, target.clone(), start, end) catch {
+        error => return fail_motion_with(error, cli.json)
+    }
+    if !commit_scene_ok(cli.dir, move before_text, updated) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    let keys = end - start + 1u64
+    ok_with("{\"updated\":\"${json_escape(target)}\",\"action\":\"bake\",\"start\":$start,\"end\":$end,\"keys\":$keys}", cli.json, summary_json(updated))
+}
+
+fn run_physics(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 2 {
+        return fail_with(.Usage, "physics needs body, cloth or bake", cli.json, "null")
+    }
+    let action = cli.positional[1].clone()
+    if action != "body" && action != "cloth" && action != "bake" {
+        return fail_with(.Usage, "physics action must be body, cloth or bake", cli.json, "null")
+    }
+    if action == "bake" {
+        return run_physics_bake(cli)
+    }
+    let target = if cli.positional.len() > 2 { cli.positional[2].clone() } else { cli.opts.get("node") ?? "" }
+    if target.is_empty() {
+        return fail_with(.InvalidParams, "physics $action needs a node", cli.json, "null")
+    }
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    if s.find(target.clone()).is_none() {
+        return fail_with(.NotFound, "no object named '$target'", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    let updated = if action == "body" {
+        let gravity = cli_bool_option(cli.opts, "gravity", true) ?? {
+            return fail_with(.InvalidParams, "gravity expects a boolean", cli.json, "null")
+        }
+        let fixed = cli_bool_option(cli.opts, "fixed", false) ?? {
+            return fail_with(.InvalidParams, "fixed expects a boolean", cli.json, "null")
+        }
+        physics_upsert_body(move s, RigidBody {
+            node: target.clone()
+            mass: cli.opts.num("mass", 1.0)
+            velocity: cli.opts.vec3("velocity", zero3())
+            angular_velocity: cli.opts.vec3("angular_velocity", zero3())
+            gravity: gravity
+            restitution: cli.opts.num("restitution", 0.2)
+            fixed: fixed
+        })?
+    } else {
+        let pinned = cli_physics_pinned(cli.opts) ?? {
+            return fail_with(.InvalidParams, "pinned expects comma-separated u32 vertex indices", cli.json, "null")
+        }
+        let gravity = cli_bool_option(cli.opts, "gravity", true) ?? {
+            return fail_with(.InvalidParams, "gravity expects a boolean", cli.json, "null")
+        }
+        physics_upsert_cloth(move s, ClothSim {
+            node: target.clone()
+            pinned: pinned
+            gravity: gravity
+            damping: cli.opts.num("damping", 0.98)
+            stiffness: cli.opts.num("stiffness", 0.5)
+        })?
+    } catch {
+        error => return fail_with(.InvalidParams, model_error_message(error), cli.json, "null"),
+    }
+    if !commit_scene_ok(cli.dir, move before_text, updated) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    ok_with("{\"updated\":\"${json_escape(target)}\",\"action\":\"$action\"}", cli.json, summary_json(updated))
+}
+
 fn render_name_list(names: Vec<str>) -> str {
     let out = "["
     let i: u64 = 0
@@ -1444,6 +1564,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_light(cli)
     } else if verb == "rig" {
         run_rig(cli)
+    } else if verb == "physics" {
+        run_physics(cli)
     } else if verb == "particle" {
         run_particle(cli)
     } else if verb == "inspect" {

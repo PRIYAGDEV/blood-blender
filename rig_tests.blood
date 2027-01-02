@@ -83,7 +83,7 @@ test "rig schema v9 round trip and legacy defaults" {
     let s = Scene.new(DEFAULT_MAX_TRIS)
     s.add(node)?
     let encoded = scene_to_json(s)
-    assert encoded.contains("\"schema_version\":9")
+    assert encoded.contains("\"schema_version\":10")
     assert encoded.contains("\"bones\":")
     assert encoded.contains("\"skin\":")
     assert encoded.contains("\"pose_keyframes\":")
@@ -122,7 +122,7 @@ test "rig RPC mutations pose renders and invalid input rollback" {
         assert repeated.contains("\"ok\":true")
         assert png == std.sys.Fs.read("posed.png")?
         let stored = load_scene(".", DEFAULT_MAX_TRIS)?
-        assert stored.schema_version == 9u64
+        assert stored.schema_version == 10u64
         assert stored.nodes[0].bones.len() == 1u64
         assert stored.nodes[0].skin.len() == 8u64
         assert stored.nodes[0].pose_keyframes.len() == 2u64

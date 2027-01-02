@@ -163,9 +163,11 @@ pub struct Scene {
     pub camera: SceneCamera
     pub settings: SceneSettings
     pub particles: Vec<ParticleEmitter> = []
+    pub bodies: Vec<RigidBody> = []
+    pub cloth: Vec<ClothSim> = []
 }
 
-pub const SCENE_SCHEMA_VERSION: u64 = 9
+pub const SCENE_SCHEMA_VERSION: u64 = 10
 const MAX_PARENT_DEPTH: u64 = 64
 
 /// Which projection a render should use. Kept as a value rather than a pair of
@@ -224,6 +226,8 @@ pub fn Scene.new(max_tris: u64) -> Scene {
         camera: default_scene_camera()
         settings: default_scene_settings()
         particles: Vec.new<ParticleEmitter>()
+        bodies: Vec.new<RigidBody>()
+        cloth: Vec.new<ClothSim>()
     }
 }
 
