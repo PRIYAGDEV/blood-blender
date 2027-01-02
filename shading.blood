@@ -143,6 +143,9 @@ pub fn quality_render_options() -> RenderOptions {
         tone_map: .Aces
         shadow_bias: SHADOW_DEFAULT_BIAS_TEXELS
         legacy_lighting: false
+        bloom_threshold: defaults.bloom_threshold
+        bloom_radius: defaults.bloom_radius
+        bloom_intensity: defaults.bloom_intensity
     }
 }
 

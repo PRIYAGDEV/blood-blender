@@ -117,11 +117,25 @@ fn rpc_render_options(params: std.json.Value) -> Option<RenderOptions> {
         tone_map: rpc_tone_map(params, base.tone_map) ?? { return .None }
         shadow_bias: rpc_number(params, "shadow_bias", base.shadow_bias) ?? { return .None }
         legacy_lighting: legacy
+        bloom_threshold: rpc_number(params, "bloom_threshold", base.bloom_threshold) ?? { return .None }
+        bloom_radius: rpc_number(params, "bloom_radius", base.bloom_radius) ?? { return .None }
+        bloom_intensity: rpc_number(params, "bloom_intensity", base.bloom_intensity) ?? { return .None }
     }
     check_render_options(options) catch {
         ShadingError.Invalid { .. } => return .None,
     }
     .Some(options)
+}
+
+fn rpc_scene_bloom_options(params: std.json.Value, settings: SceneSettings, base: RenderOptions) -> Option<RenderOptions> {
+    let updated = base
+    updated.bloom_threshold = rpc_number(params, "bloom_threshold", settings.bloom_threshold) ?? { return .None }
+    updated.bloom_radius = rpc_number(params, "bloom_radius", settings.bloom_radius) ?? { return .None }
+    updated.bloom_intensity = rpc_number(params, "bloom_intensity", settings.bloom_intensity) ?? { return .None }
+    check_render_options(updated) catch {
+        ShadingError.Invalid { .. } => return .None,
+    }
+    .Some(updated)
 }
 
 /// Optional finite number from a JSON object. Absent keeps `fallback`; present
@@ -388,10 +402,13 @@ fn rpc_render_frame(params: std.json.Value, dir: str, max_tris: u64) -> str need
     let width = rpc_param_uint(params, "width", 512).to_u32()
     let height = rpc_param_uint(params, "height", 512).to_u32()
     let options = rpc_render_options(params) ?? {
-        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4" }, "null")
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render options; shadows expects a boolean, ssaa 1/2/4, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4" }, "null")
     }
     let s = load_scene_ok(dir, max_tris) ?? {
         return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+    }
+    let options = rpc_scene_bloom_options(params, s.settings, options) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid bloom options; threshold expects 0..1, radius 0..32 and intensity 0..4" }, "null")
     }
     let request = rpc_camera_request(params, s, width, height) catch {
         CameraError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
@@ -413,8 +430,9 @@ fn rpc_render_frame(params: std.json.Value, dir: str, max_tris: u64) -> str need
     let ssaa = options.ssaa
     let shadows = inspect_bool(options.shadows)
     let light = light_state_json(active_directional_light(s))
+    let quality = render_options_json(options)
     let view = camera_state_json(request)
-    envelope_ok("{\"rendered\":\"${json_escape(out)}\",\"frame\":$frame,\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", summary_json(s))
+    envelope_ok("{\"rendered\":\"${json_escape(out)}\",\"frame\":$frame,\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light,\"quality\":$quality}", summary_json(s))
 }
 
 fn rpc_particle(method: str, params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
@@ -685,10 +703,13 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
             }
         }
         let options = rpc_render_options(params) ?? {
-            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, shadow_bias 0-16 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, and sky_color/ground_color use #rrggbb" }, "null")
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, shadow_bias 0-16 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, sky_color/ground_color use #rrggbb, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4" }, "null")
         }
         let s = load_scene(dir, max_tris) catch {
             _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+        }
+        let options = rpc_scene_bloom_options(params, s.settings, options) ?? {
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid bloom options; threshold expects 0..1, radius 0..32 and intensity 0..4" }, "null")
         }
         let request = rpc_camera_request(params, s, width, height) catch {
             CameraError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),

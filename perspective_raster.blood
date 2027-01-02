@@ -258,6 +258,7 @@ pub fn render_perspective(s: Scene, camera: PerspectiveCamera, width: u32, heigh
         pixels[i * 4 + 2] = ((sums[i * 3 + 2] + sample_count / 2) / sample_count).to_u8()
         pixels[i * 4 + 3] = 255u8
     }
+    let pixels = apply_bloom(move pixels, width, height, options)
     image.Image { w: width, h: height, pixels }
 }
 

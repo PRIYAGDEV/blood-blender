@@ -30,6 +30,9 @@ const BACKGROUND_B: u8 = 36u8
     /// ambient, no environment term, no tone mapping. Defaulted on so that
     /// `blender render` stays byte-identical until a scene opts in.
     pub legacy_lighting: bool = true
+    pub bloom_threshold: f64 = 0.85
+    pub bloom_radius: f64 = 4.0
+    pub bloom_intensity: f64 = 0.0
 }
 
 /// Packed id of pure white: the base tag plus rgb 0xFFFFFF.
@@ -63,6 +66,9 @@ pub fn default_render_options() -> RenderOptions {
         tone_map: .Fiction
         shadow_bias: SHADOW_DEFAULT_BIAS_TEXELS
         legacy_lighting: true
+        bloom_threshold: 0.85
+        bloom_radius: 4.0
+        bloom_intensity: 0.0
     }
 }
 
@@ -342,6 +348,7 @@ pub fn shadow_sample_options(options: RenderOptions) -> ShadowSampleOptions {
 /// `render_with_options` (instead of only in the CLI) means the CLI and the
 /// JSON-RPC surface reject exactly the same values.
 pub fn check_render_options(options: RenderOptions) -> () fails { ShadingError } {
+    check_bloom_values(options.bloom_threshold, options.bloom_radius, options.bloom_intensity)?
     if !std.f64.is_finite(options.shadow_radius) || options.shadow_radius < 0.0 || options.shadow_radius > 32.0 {
         fail .Invalid { message: "shadow_radius must be a number between 0 and 32 texels" }
     }
@@ -359,6 +366,9 @@ pub fn check_render_options(options: RenderOptions) -> () fails { ShadingError }
 }
 
 pub fn render_with_options(s: Scene, v: View, width: u32, height: u32, options: RenderOptions) -> image.Image fails { MeshError } {
+    check_render_options(options) catch {
+        ShadingError.Invalid { .. } => fail invalid_input(),
+    }
     check_dimensions(width, height, options.ssaa)?
     let pixel_count = width.to_u64() * height.to_u64()
     let view_camera = Camera.new(v, width, height, scene_bounds(s)?)
@@ -390,6 +400,7 @@ pub fn render_with_options(s: Scene, v: View, width: u32, height: u32, options: 
         pixels[i * 4 + 2] = ((sums[i * 3 + 2] + sample_count / 2) / sample_count).to_u8()
         pixels[i * 4 + 3] = 255u8
     }
+    let pixels = apply_bloom(move pixels, width, height, options)
     image.Image { w: width, h: height, pixels }
 }
 

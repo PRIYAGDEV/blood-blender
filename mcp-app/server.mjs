@@ -350,13 +350,14 @@ server.registerTool(
       lights: z.array(z.record(z.any())).optional(),
       particles: z.array(z.record(z.any())).optional(),
       camera: z.record(z.any()).optional(),
+      settings: z.record(z.any()).optional(),
       units: z.string().optional(),
       max_tris: z.number().int().positive().optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
   },
-  async ({ objects, nodes, materials, lights, particles, camera, units, max_tris, dir }) => {
+  async ({ objects, nodes, materials, lights, particles, camera, settings, units, max_tris, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
     const params = {};
     if (objects !== undefined) params.objects = objects;
@@ -365,6 +366,7 @@ server.registerTool(
     if (lights !== undefined) params.lights = lights;
     if (particles !== undefined) params.particles = particles;
     if (camera !== undefined) params.camera = camera;
+    if (settings !== undefined) params.settings = settings;
     if (units !== undefined) params.units = units;
     if (max_tris !== undefined) params.max_tris = max_tris;
     const res = await client.call(targetDir, "create_scene", params);
@@ -390,6 +392,7 @@ server.registerTool(
       remove_lights: z.array(z.string()).optional(),
       remove_particles: z.array(z.string()).optional(),
       camera: z.record(z.any()).optional(),
+      settings: z.record(z.any()).optional(),
       units: z.string().optional(),
       max_tris: z.number().int().positive().optional(),
       dir: dirSchema,
@@ -591,6 +594,9 @@ server.registerTool(
       height: z.number().int().min(64).max(2048).optional(),
       ssaa: z.union([z.literal(1), z.literal(2), z.literal(4)]).optional(),
       shadows: z.boolean().optional(),
+      bloom_threshold: z.number().min(0).max(1).optional(),
+      bloom_radius: z.number().min(0).max(32).optional(),
+      bloom_intensity: z.number().min(0).max(4).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
@@ -739,7 +745,7 @@ server.registerTool(
   "scene_render",
   {
     title: "Render Scene View",
-    description: "Render to PNG. Orthographic presets (front/side/top/iso) or a full perspective camera (pos/target/fov or focal mm/roll/near/far), with SSAA (1/2/4), shadows, and the filmic quality knobs (tone map, exposure, ambient, shadow radius/bias, sky/ground colours).",
+    description: "Render to PNG. Orthographic presets or a full perspective camera, with SSAA, shadows, filmic quality knobs, and deterministic post-tone-mapping bloom threshold/radius/intensity.",
     inputSchema: {
       view: viewSchema,
       out: z.string().optional(),
@@ -764,6 +770,9 @@ server.registerTool(
       shadow_bias: z.number().min(0).max(16).optional(),
       sky_color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
       ground_color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
+      bloom_threshold: z.number().min(0).max(1).optional(),
+      bloom_radius: z.number().min(0).max(32).optional(),
+      bloom_intensity: z.number().min(0).max(4).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,

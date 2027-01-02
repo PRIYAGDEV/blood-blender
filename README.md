@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 366 tests
+   blood test      # 374 tests
    blood build     # produces blender.exe
    ```
 
@@ -91,7 +91,7 @@ Missing `--dir` directories and missing parent directories for `--out` are creat
 
 Each `result` is the same envelope the CLI prints. Errors use the standard codes: `-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32602` invalid params. Notifications (no `id`) are executed but not answered.
 
-## Agent batch API (scene schema v5)
+## Agent batch API (scene schema v6)
 
 Group A batch methods, Group B look controls, Group C geometry operations, Group D file formats and Group E motion controls are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
 
@@ -110,9 +110,9 @@ Group A batch methods, Group B look controls, Group C geometry operations, Group
 | `undo` / `redo` | Restore exact prior scene bytes. New mutations clear the redo branch. |
 | `history` | Return current undo/redo counts. |
 
-Undo/redo covers batch calls and existing `new`, `add`, `op`, `import`, `keyframe set`/`delete`, `particle set`/`delete`, `light`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 5`; legacy v1 through v4 documents load with defaults for newer fields, including an empty particle-emitter list. Future schema versions are rejected with a JSON error.
+Undo/redo covers batch calls and existing `new`, `add`, `op`, `import`, `keyframe set`/`delete`, `particle set`/`delete`, `light`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 6`; legacy v1 through v5 documents load with defaults for newer fields, including an empty particle-emitter list and disabled bloom. Future schema versions are rejected with a JSON error.
 
-Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials persist `metallic`, `roughness`, `emission`, and `alpha`; lights persist kind/position/direction/color/energy, and the scene persists its camera. Scene schema remains version 5: legacy scene and light records still load, and a missing light `shadows` field defaults to `true`.
+Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials persist `metallic`, `roughness`, `emission`, and `alpha`; lights persist kind/position/direction/color/energy, and the scene persists its camera. Scene schema remains version 6: legacy scene and light records still load, and a missing light `shadows` field defaults to `true`.
 
 ## Lighting, materials and anti-aliasing
 
@@ -195,7 +195,7 @@ Animation kernel (`animation.blood`): `sample_keyframes(keys, frame, easing)` sa
 
 ## Animation and frame rendering
 
-Animation tracks are optional per-node scene fields: `keyframes` contains `{frame, transform}` records, while `easing` and `loop_mode` configure the track. Missing fields default to `[]`, `linear`, and `once`, so legacy scene JSON loads unchanged and animation-free nodes keep their existing encoding. Scene schema remains version 5.
+Animation tracks are optional per-node scene fields: `keyframes` contains `{frame, transform}` records, while `easing` and `loop_mode` configure the track. Missing fields default to `[]`, `linear`, and `once`, so legacy scene JSON loads unchanged and animation-free nodes keep their existing encoding. Scene schema remains version 6.
 
 A keyframe may also carry optional `metallic`, `roughness` and `alpha` values (each 0..1) alongside `transform` and the `emission` multiplier. A channel a key does not carry leaves the material's authored value in force, so scenes without material keys render byte-identically to before. Sampling interpolates each channel across the keys that carry it, with the track easing and the same `once`/`loop`/`pingpong` frame mapping as transform sampling (`sample_material_channels`); a channel no key carries samples as absent. Posed overrides are per-node and never edit the shared material. Metallic and roughness feed the existing shading path; alpha is carried through to the resolved material for the renderer (pixel-level transparency blending is separate future work).
 
@@ -225,7 +225,7 @@ A short agent workflow is one scene call, two keyframe calls, and one pose rende
 
 `render-frame` samples every track into a temporary posed copy and renders it without saving that pose or adding history. The stored scene and `.history.json` remain byte-identical, and repeating the same frame produces byte-identical responses and PNG files.
 
-## Deterministic particle systems (schema v5)
+## Deterministic particle systems (schema v5+)
 
 Particle emitters are stored in the optional top-level `particles` array. Legacy scenes without that array load with no emitters. `create_scene` accepts `particles`, `scene_patch` upserts them and accepts `remove_particles`, and `scene_diff` reports emitter additions, removals and changes.
 
@@ -253,7 +253,29 @@ Rendering expands live particles into temporary 8-segment, 4-ring sphere instanc
 
 ![Deterministic surface particle emitter rendering glowing instanced spheres](proof/milestone-1-particles.png)
 
-This 512×512 SSAA 2 frame uses a 64-particle surface emitter with two materials, seed 42, velocity and gravity at frame 12. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `23dcff05dc2d634139699dce7a988659524ac72e739d7b673d09a439a2c2ff1b`; scene SHA-256: `2a8d6d23dbfbe3cf882355f2fa488f7ea172ab5b3311219b21c3cde21853daf5`. The reproducible input is [proof/milestone-1-particles.scene.json](proof/milestone-1-particles.scene.json). Blood checks pass with 366/366 tests.
+This 512×512 SSAA 2 frame uses a 64-particle surface emitter with two materials, seed 42, velocity and gravity at frame 12. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `23dcff05dc2d634139699dce7a988659524ac72e739d7b673d09a439a2c2ff1b`; scene SHA-256: `2a8d6d23dbfbe3cf882355f2fa488f7ea172ab5b3311219b21c3cde21853daf5`. The reproducible input is [proof/milestone-1-particles.scene.json](proof/milestone-1-particles.scene.json). Blood checks pass with 374/374 tests.
+
+## Deterministic bloom and glare (schema v6)
+
+Bloom is a post-compositing pass applied after surface tone mapping and after SSAA resolves to the final RGB image. It runs identically for orthographic and perspective renders. The default `bloom_intensity: 0` bypasses the pass completely, preserving earlier render bytes; legacy scene settings default to the same disabled state.
+
+```powershell
+.\blender.exe render --out bloom.png --bloom_threshold 0.55 --bloom_radius 8 --bloom_intensity 2 --ssaa 2 --dir . --json
+```
+
+| Setting | Range | Behavior |
+|---|---|---|
+| `bloom_threshold` | 0..1 | Luma above this value contributes to the bright pass; higher values restrict glare to brighter pixels. |
+| `bloom_radius` | 0..32 pixels | Radius of the deterministic separable blur; larger values spread glare farther. |
+| `bloom_intensity` | 0..4 | Additive glare strength; 0 is an exact bypass. |
+
+The bright pass uses fixed integer luma and channel arithmetic. Horizontal and vertical prefix-sum blurs walk pixels in a fixed order, and the final additive combine clamps to RGB8 without changing alpha. There is no host RNG, clock, GPU or map iteration. The settings persist in `scene.json` through `create_scene` and `scene_patch`; CLI and RPC render calls accept matching overrides, and MCP exposes them on `scene_render` and `scene_render_frame`. Render responses report the three values actually used. Invalid values return clean JSON errors.
+
+### Milestone 2 proof
+
+![Deterministic post-tone-mapping bloom around an emissive sphere](proof/milestone-2-bloom.png)
+
+This 512×512 SSAA 2 ACES render uses threshold 0.55, radius 8 and intensity 2. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `5933582976a297716ecf41de1396ed68d2c497a3f5daa2856c3ecd83d7024ce8`; scene SHA-256: `8de999ba46571e624b82ca3626865d82f1af94c71cd3d513b07bcd581cbb819f`. The reproducible input is [proof/milestone-2-bloom.scene.json](proof/milestone-2-bloom.scene.json). Blood checks pass with 374/374 tests.
 
 ## Verbs
 
@@ -269,7 +291,7 @@ This 512×512 SSAA 2 frame uses a 64-particle surface emitter with two materials
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
 | `keyframe set\|list\|delete <node> [frame]` | Set, list, or delete per-node transform keys with optional track easing and loop mode; `set` also patches `--metallic`/`--roughness`/`--alpha` material channels (0..1) |
-| `render` | Software-render a view (`front`, `side`, `top`, `iso`) to PNG (`--view`, `--out`, `--width`, `--height`, `--ssaa`, `--shadows`; default 512×512, SSAA 2) |
+| `render` | Software-render a view to PNG with camera, SSAA, shadows, tone mapping and deterministic bloom controls; default 512×512, SSAA 2 |
 | `render-frame <frame>` | Sample animation tracks and particle ages, then render without mutating scene or history |
 | `export` | Write deterministic OBJ, embedded-buffer glTF 2.0, ASCII PLY or ASCII STL; explicit `--format` wins, then extension |
 | `serve` | JSON-RPC over stdin/stdout |

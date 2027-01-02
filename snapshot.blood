@@ -110,6 +110,9 @@ struct SnapshotSettings {
     roll_deg: Option<f64> = .None
     near: Option<f64> = .None
     far: Option<f64> = .None
+    bloom_threshold: Option<f64> = .None
+    bloom_radius: Option<f64> = .None
+    bloom_intensity: Option<f64> = .None
 }
 
 @derive(std.Json)
@@ -514,7 +517,10 @@ pub fn settings_to_json(settings: SceneSettings) -> str {
     let roll = format_f64(settings.roll_deg)
     let near = format_f64(settings.near)
     let far = format_f64(settings.far)
-    "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"exposure\":$exposure,\"tone_map\":\"$tone\",\"shadow_bias\":$bias,\"legacy_lighting\":$legacy,\"orthographic\":$orthographic,\"focal_length_mm\":$focal,\"roll_deg\":$roll,\"near\":$near,\"far\":$far}"
+    let bloom_threshold = format_f64(settings.bloom_threshold)
+    let bloom_radius = format_f64(settings.bloom_radius)
+    let bloom_intensity = format_f64(settings.bloom_intensity)
+    "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"exposure\":$exposure,\"tone_map\":\"$tone\",\"shadow_bias\":$bias,\"legacy_lighting\":$legacy,\"orthographic\":$orthographic,\"focal_length_mm\":$focal,\"roll_deg\":$roll,\"near\":$near,\"far\":$far,\"bloom_threshold\":$bloom_threshold,\"bloom_radius\":$bloom_radius,\"bloom_intensity\":$bloom_intensity}"
 }
 
 /// Apply a partially-present `settings` block on top of `fallback`. Absent keys
@@ -556,6 +562,9 @@ fn snapshot_settings_values(doc: SnapshotSettings, fallback: SceneSettings) -> S
         roll_deg: doc.roll_deg ?? fallback.roll_deg
         near: doc.near ?? fallback.near
         far: doc.far ?? fallback.far
+        bloom_threshold: doc.bloom_threshold ?? fallback.bloom_threshold
+        bloom_radius: doc.bloom_radius ?? fallback.bloom_radius
+        bloom_intensity: doc.bloom_intensity ?? fallback.bloom_intensity
     }
     check_scene_settings(settings) catch {
         ShadingError.Invalid { .. } => fail malformed_snapshot(),

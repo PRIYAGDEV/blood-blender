@@ -380,6 +380,9 @@ pub fn agent_settings(value: std.json.Value, base: SceneSettings) -> SceneSettin
         roll_deg: agent_number_field(value, "roll_deg", start.roll_deg)?
         near: agent_number_field(value, "near", start.near)?
         far: agent_number_field(value, "far", start.far)?
+        bloom_threshold: agent_number_field(value, "bloom_threshold", start.bloom_threshold)?
+        bloom_radius: agent_number_field(value, "bloom_radius", start.bloom_radius)?
+        bloom_intensity: agent_number_field(value, "bloom_intensity", start.bloom_intensity)?
     }
     check_scene_settings(settings) catch {
         ShadingError.Invalid { message } => fail agent_invalid(message),
@@ -592,6 +595,9 @@ pub fn agent_create_scene(params: std.json.Value, max_tris: u64) -> Scene fails 
     if params.get_view("camera") is .Some(camera) {
         s.camera = agent_camera(camera, s.camera)?
     }
+    if params.get_view("settings") is .Some(settings) {
+        s.settings = agent_settings(settings, s.settings)?
+    }
     let objects: Option<view std.json.Value> = if params.get_view("objects") is .Some(list) {
         .Some(list)
     } else {
@@ -753,6 +759,9 @@ pub fn agent_patch_scene(move s: Scene, params: std.json.Value) -> Scene fails {
     }
     if root.get_view("camera") is .Some(camera) {
         s.camera = agent_camera(camera, s.camera)?
+    }
+    if root.get_view("settings") is .Some(settings) {
+        s.settings = agent_settings(settings, s.settings)?
     }
     if root.get_view("remove_objects") is .Some(list) {
         let names = agent_string_list(list, "remove_objects")?

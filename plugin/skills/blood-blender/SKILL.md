@@ -12,11 +12,11 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 
 ## Available tools (`ServerName: "blood-blender_studio"`)
 
-### Scene & Batch (Schema v5)
+### Scene & Batch (Schema v6)
 - `open_viewport` — open/refresh the single side-pane studio (`{ dir?, view?, size? }`)
 - `scene_new` — create or reset `scene.json` (`{ dir? }`)
-- `scene_create` — **1-call atomic scene build** (`{ objects?, materials?, lights?, particles?, camera?, units?, max_tris?, dir? }`)
-- `scene_patch` — incremental upsert/remove (`{ objects?, materials?, lights?, particles?, camera?, remove_objects?, remove_materials?, remove_lights?, remove_particles?, dir? }`)
+- `scene_create` — **1-call atomic scene build** (`{ objects?, materials?, lights?, particles?, camera?, settings?, units?, max_tris?, dir? }`)
+- `scene_patch` — incremental upsert/remove (`{ objects?, materials?, lights?, particles?, camera?, settings?, remove_objects?, remove_materials?, remove_lights?, remove_particles?, dir? }`)
 - `scene_diff` — diff current scene or explicit `{ before, after }`
 - `scene_auto_layout` — `grid`, `align`, or `snap_to_ground` (`{ mode, columns?, gap?, axis?, align?, at?, ground?, objects?, dir? }`)
 - `scene_undo` / `scene_redo` / `scene_history` — persistent undo/redo across calls (`.history.json`)
@@ -28,9 +28,9 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 
 ### Inspection, Rendering & Animation
 - `scene_inspect` — AABBs, world AABBs, topology flags (`watertight`/`oriented`/`manifold`), and pairwise AABB overlap warnings
-- `scene_render` — render `front`/`side`/`top`/`iso` PNG with `ssaa` (`1|2|4`) and `shadows` (`true|false`)
+- `scene_render` — render PNG with `ssaa` (`1|2|4`), `shadows`, perspective/quality controls, and deterministic post-tone-mapping `bloom_threshold` (0..1), `bloom_radius` (0..32), `bloom_intensity` (0..4)
 - `scene_keyframe` — `set`, `list`, or `delete` animation keyframes with easing & loop modes
-- `scene_render_frame` — render deterministic frame `N` of the scene animation and particle ages (`{ frame, out?, view?, width?, height?, ssaa?, shadows?, dir? }`)
+- `scene_render_frame` — render deterministic frame `N` of the scene animation and particle ages, with optional bloom threshold/radius/intensity (`{ frame, out?, view?, width?, height?, ssaa?, shadows?, bloom_threshold?, bloom_radius?, bloom_intensity?, dir? }`)
 - `scene_particle` — `set`, `list`, or `delete` a seeded emitter (`kind: point|sphere|box|surface`, `count`, `lifetime`, `velocity`, `gravity`, `size_min`/`size_max`, `materials`, `seed`); particles render as instanced spheres
 
 ### Files & Snapshots

@@ -190,7 +190,7 @@ fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Opti
     shading_validate_options(o) catch {
         ShadingError.Invalid { .. } => return .None,
     }
-    .Some(RenderOptions {
+    let options = RenderOptions {
         shadows
         ssaa
         shadow_radius: cli_number_option(o, "shadow_radius", base.shadow_radius) ?? { return .None }
@@ -201,7 +201,14 @@ fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Opti
         tone_map: cli_tone_map_option(o, base.tone_map) ?? { return .None }
         shadow_bias: cli_number_option(o, "shadow_bias", base.shadow_bias) ?? { return .None }
         legacy_lighting: legacy
-    })
+        bloom_threshold: cli_number_option(o, "bloom_threshold", base.bloom_threshold) ?? { return .None }
+        bloom_radius: cli_number_option(o, "bloom_radius", base.bloom_radius) ?? { return .None }
+        bloom_intensity: cli_number_option(o, "bloom_intensity", base.bloom_intensity) ?? { return .None }
+    }
+    check_render_options(options) catch {
+        ShadingError.Invalid { .. } => return .None,
+    }
+    .Some(options)
 }
 
 /// Render options with only `shadows` and `ssaa` set, every quality knob at its
@@ -223,6 +230,9 @@ pub fn legacy_options(shadows: bool, ssaa: u32) -> RenderOptions {
         tone_map: defaults.tone_map
         shadow_bias: defaults.shadow_bias
         legacy_lighting: defaults.legacy_lighting
+        bloom_threshold: defaults.bloom_threshold
+        bloom_radius: defaults.bloom_radius
+        bloom_intensity: defaults.bloom_intensity
     }
 }
 
@@ -768,7 +778,10 @@ pub fn render_options_json(options: RenderOptions) -> str {
     let sky = id_to_color(options.sky_color)
     let ground = id_to_color(options.ground_color)
     let legacy = inspect_bool(options.legacy_lighting)
-    "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"exposure\":$exposure,\"shadow_bias\":$bias,\"tone_map\":\"$tone\",\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"legacy_lighting\":$legacy}"
+    let bloom_threshold = format_f64(options.bloom_threshold)
+    let bloom_radius = format_f64(options.bloom_radius)
+    let bloom_intensity = format_f64(options.bloom_intensity)
+    "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"exposure\":$exposure,\"shadow_bias\":$bias,\"tone_map\":\"$tone\",\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"legacy_lighting\":$legacy,\"bloom_threshold\":$bloom_threshold,\"bloom_radius\":$bloom_radius,\"bloom_intensity\":$bloom_intensity}"
 }
 
 /// Write the sci-fi control-room proof scene.
@@ -803,7 +816,7 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
     let options = cli_render_options(cli.opts, Option<SceneSettings>.Some(s.settings.clone())) ?? {
-        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, and sky_color/ground_color use #rrggbb", cli.json, "null")
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, sky_color/ground_color use #rrggbb, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4", cli.json, "null")
     }
     let request = cli_camera_request(cli, s, width, height) catch {
         CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
@@ -968,7 +981,7 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let width = cli.opts.uint("width", 512).to_u32()
     let height = cli.opts.uint("height", 512).to_u32()
     let options = cli_render_options(cli.opts, Option<SceneSettings>.None) ?? {
-        return fail_with(.Usage, "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4", cli.json, "null")
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa 1/2/4, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4", cli.json, "null")
     }
     let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
         return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
@@ -977,7 +990,7 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     // exists only to reject a malformed flag before the scene is touched, so a
     // usage error still wins over a scene error.
     let options = cli_render_options(cli.opts, Option<SceneSettings>.Some(s.settings.clone())) ?? {
-        return fail_with(.Usage, "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4", cli.json, "null")
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa 1/2/4, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4", cli.json, "null")
     }
     let request = cli_camera_request(cli, s, width, height) catch {
         CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
@@ -999,9 +1012,10 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let ssaa = options.ssaa
     let shadows = inspect_bool(options.shadows)
     let light = light_state_json(active_directional_light(s))
+    let quality = render_options_json(options)
     let escaped_out = json_escape(out)
     let view = camera_state_json(request)
-    ok_with("{\"rendered\":\"$escaped_out\",\"frame\":$frame,\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", cli.json, summary_json(s))
+    ok_with("{\"rendered\":\"$escaped_out\",\"frame\":$frame,\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light,\"quality\":$quality}", cli.json, summary_json(s))
 }
 
 fn cli_particle_materials(o: Options, base: Vec<str>) -> Option<Vec<str>> {

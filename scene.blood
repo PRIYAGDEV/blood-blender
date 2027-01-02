@@ -101,6 +101,9 @@ pub struct SceneSettings {
     pub roll_deg: f64 = 0.0
     pub near: f64 = DEFAULT_NEAR
     pub far: f64 = DEFAULT_FAR
+    pub bloom_threshold: f64 = 0.85
+    pub bloom_radius: f64 = 4.0
+    pub bloom_intensity: f64 = 0.0
 }
 
 pub fn default_scene_settings() -> SceneSettings {
@@ -118,6 +121,9 @@ pub fn default_scene_settings() -> SceneSettings {
         roll_deg: 0.0
         near: DEFAULT_NEAR
         far: DEFAULT_FAR
+        bloom_threshold: 0.85
+        bloom_radius: 4.0
+        bloom_intensity: 0.0
     }
 }
 
@@ -133,7 +139,7 @@ pub struct Scene {
     pub particles: Vec<ParticleEmitter> = []
 }
 
-pub const SCENE_SCHEMA_VERSION: u64 = 5
+pub const SCENE_SCHEMA_VERSION: u64 = 6
 const MAX_PARENT_DEPTH: u64 = 64
 
 /// Which projection a render should use. Kept as a value rather than a pair of
