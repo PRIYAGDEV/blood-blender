@@ -30,9 +30,9 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 
 ### Inspection, Rendering & Animation
 - `scene_inspect` — AABBs, world AABBs, topology flags (`watertight`/`oriented`/`manifold`), and pairwise AABB overlap warnings
-- `scene_render` — render PNG with `ssaa` (`1|2|4`), `shadows`, perspective/quality controls, and deterministic post-tone-mapping `bloom_threshold` (0..1), `bloom_radius` (0..32), `bloom_intensity` (0..4)
+- `scene_render` — render PNG with `ssaa` (`1|2|4`), `shadows`, perspective/quality controls, deterministic post-tone-mapping `bloom_threshold` (0..1), `bloom_radius` (0..32), `bloom_intensity` (0..4), or opt-in `path_tracing` with `path_samples` (1..32), `path_seed`, `path_bounces` (1..6), `denoise`, and `dof_aperture`/`dof_focus_distance`
 - `scene_keyframe` — `set`, `list`, or `delete` animation keyframes with easing & loop modes
-- `scene_render_frame` — render deterministic frame `N` of the scene animation, rig poses, physics, and particle ages, with optional bloom threshold/radius/intensity (`{ frame, out?, view?, width?, height?, ssaa?, shadows?, bloom_threshold?, bloom_radius?, bloom_intensity?, dir? }`)
+- `scene_render_frame` — render deterministic frame `N` of the scene animation, rig poses, physics, and particle ages, with optional bloom and the same path-tracing/DOF controls as `scene_render`, plus `motion_blur` and `motion_shutter` (0..1) for five-tap temporal accumulation; path effects require `path_tracing: true` and total primary work is capped at 4,000,000 samples
 - `scene_rig` — `set` bones, `skin` vertex weights, `pose` bone keyframes, or `ik` deterministic two-bone IK; supports parented FK and normalized multi-weight skinning
 - `scene_particle` — `set`, `list`, or `delete` a seeded emitter (`kind: point|sphere|box|surface`, `count`, `lifetime`, `velocity`, `gravity`, `size_min`/`size_max`, `materials`, `seed`); particles render as instanced spheres
 - `scene_physics` — `body` configures fixed-24-fps semi-implicit Euler point-body ground physics (`mass`, `velocity`, `angular_velocity`, `gravity`, `restitution`, `fixed`); `cloth` configures deterministic Verlet cloth (`pinned`, `gravity`, `damping`, `stiffness`); `bake` writes inclusive `start..end` rigid-body transforms to linear keyframes and removes the live body to prevent double evaluation

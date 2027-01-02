@@ -204,6 +204,15 @@ fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Opti
         bloom_threshold: cli_number_option(o, "bloom_threshold", base.bloom_threshold) ?? { return .None }
         bloom_radius: cli_number_option(o, "bloom_radius", base.bloom_radius) ?? { return .None }
         bloom_intensity: cli_number_option(o, "bloom_intensity", base.bloom_intensity) ?? { return .None }
+        path_tracing: cli_bool_option(o, "path_tracing", base.path_tracing) ?? { return .None }
+        path_samples: cli_u64_option(o, "path_samples", base.path_samples) ?? { return .None }
+        path_seed: cli_u64_option(o, "path_seed", base.path_seed) ?? { return .None }
+        path_bounces: cli_u64_option(o, "path_bounces", base.path_bounces) ?? { return .None }
+        denoise: cli_bool_option(o, "denoise", base.denoise) ?? { return .None }
+        motion_blur: cli_bool_option(o, "motion_blur", base.motion_blur) ?? { return .None }
+        motion_shutter: cli_number_option(o, "motion_shutter", base.motion_shutter) ?? { return .None }
+        dof_aperture: cli_number_option(o, "dof_aperture", base.dof_aperture) ?? { return .None }
+        dof_focus_distance: cli_number_option(o, "dof_focus_distance", base.dof_focus_distance) ?? { return .None }
     }
     check_render_options(options) catch {
         ShadingError.Invalid { .. } => return .None,
@@ -233,6 +242,15 @@ pub fn legacy_options(shadows: bool, ssaa: u32) -> RenderOptions {
         bloom_threshold: defaults.bloom_threshold
         bloom_radius: defaults.bloom_radius
         bloom_intensity: defaults.bloom_intensity
+        path_tracing: defaults.path_tracing
+        path_samples: defaults.path_samples
+        path_seed: defaults.path_seed
+        path_bounces: defaults.path_bounces
+        denoise: defaults.denoise
+        motion_blur: defaults.motion_blur
+        motion_shutter: defaults.motion_shutter
+        dof_aperture: defaults.dof_aperture
+        dof_focus_distance: defaults.dof_focus_distance
     }
 }
 
@@ -756,9 +774,13 @@ pub fn render_camera_png_frame(move s: Scene, request: CameraRequest, width: u32
         error => fail camera_invalid(particle_error_message(error)),
     }
     let png: Option<Vec<u8>> = try {
-        match request.projection {
-            .Orthographic => render_png_with_options(expanded, request.view, width, height, options)?
-            .Perspective => render_perspective_png(expanded, request.camera, width, height, options)?
+        if options.path_tracing {
+            pathtrace_render_png(expanded, request, width, height, options)?
+        } else {
+            match request.projection {
+                .Orthographic => render_png_with_options(expanded, request.view, width, height, options)?
+                .Perspective => render_perspective_png(expanded, request.camera, width, height, options)?
+            }
         }
     }
     match png {
@@ -768,6 +790,14 @@ pub fn render_camera_png_frame(move s: Scene, request: CameraRequest, width: u32
 }
 
 pub fn render_camera_png(s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions) -> Vec<u8> fails { CameraError } {
+    if options.path_tracing && options.motion_blur && options.motion_shutter > 0.0 {
+        return motion_render_camera_png(s.clone(), 0u64, request, width, height, options) catch {
+            MotionError.Invalid { message } => fail camera_invalid(message),
+            MotionError.NotFound { message } => fail camera_invalid(message),
+            MotionError.InvalidCamera { message } => fail camera_invalid(message),
+            MeshError.IndexOutOfRange { .. } | MeshError.DegenerateTriangle { .. } | MeshError.NonFiniteVertex { .. } | MeshError.BudgetExceeded { .. } => fail camera_invalid("could not render temporal path-tracing scenes"),
+        }
+    }
     render_camera_png_frame(s.clone(), request, width, height, options, 0)?
 }
 
@@ -793,7 +823,16 @@ pub fn render_options_json(options: RenderOptions) -> str {
     let bloom_threshold = format_f64(options.bloom_threshold)
     let bloom_radius = format_f64(options.bloom_radius)
     let bloom_intensity = format_f64(options.bloom_intensity)
-    "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"exposure\":$exposure,\"shadow_bias\":$bias,\"tone_map\":\"$tone\",\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"legacy_lighting\":$legacy,\"bloom_threshold\":$bloom_threshold,\"bloom_radius\":$bloom_radius,\"bloom_intensity\":$bloom_intensity}"
+    let path_tracing = inspect_bool(options.path_tracing)
+    let path_samples = options.path_samples
+    let path_seed = options.path_seed
+    let path_bounces = options.path_bounces
+    let denoise = inspect_bool(options.denoise)
+    let motion_blur = inspect_bool(options.motion_blur)
+    let motion_shutter = format_f64(options.motion_shutter)
+    let dof_aperture = format_f64(options.dof_aperture)
+    let dof_focus_distance = format_f64(options.dof_focus_distance)
+    "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"exposure\":$exposure,\"shadow_bias\":$bias,\"tone_map\":\"$tone\",\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"legacy_lighting\":$legacy,\"bloom_threshold\":$bloom_threshold,\"bloom_radius\":$bloom_radius,\"bloom_intensity\":$bloom_intensity,\"path_tracing\":$path_tracing,\"path_samples\":$path_samples,\"path_seed\":$path_seed,\"path_bounces\":$path_bounces,\"denoise\":$denoise,\"motion_blur\":$motion_blur,\"motion_shutter\":$motion_shutter,\"dof_aperture\":$dof_aperture,\"dof_focus_distance\":$dof_focus_distance}"
 }
 
 /// Write the sci-fi control-room proof scene.
@@ -828,7 +867,7 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
     let options = cli_render_options(cli.opts, Option<SceneSettings>.Some(s.settings.clone())) ?? {
-        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, sky_color/ground_color use #rrggbb, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4", cli.json, "null")
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, sky_color/ground_color use #rrggbb, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4, path_samples 1-32, path_bounces 1-6, motion_shutter 0-1, dof_aperture 0-1, dof_focus_distance >0; denoise/motion_blur/dof require path_tracing", cli.json, "null")
     }
     let request = cli_camera_request(cli, s, width, height) catch {
         CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
@@ -996,7 +1035,7 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let width = cli.opts.uint("width", 512).to_u32()
     let height = cli.opts.uint("height", 512).to_u32()
     let options = cli_render_options(cli.opts, Option<SceneSettings>.None) ?? {
-        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa 1/2/4, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4", cli.json, "null")
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa 1/2/4, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4, path_samples 1-32, path_bounces 1-6, motion_shutter 0-1, dof_aperture 0-1, dof_focus_distance >0; denoise/motion_blur/dof require path_tracing", cli.json, "null")
     }
     let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
         return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
@@ -1005,7 +1044,7 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     // exists only to reject a malformed flag before the scene is touched, so a
     // usage error still wins over a scene error.
     let options = cli_render_options(cli.opts, Option<SceneSettings>.Some(s.settings.clone())) ?? {
-        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa 1/2/4, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4", cli.json, "null")
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa 1/2/4, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4, path_samples 1-32, path_bounces 1-6, motion_shutter 0-1, dof_aperture 0-1, dof_focus_distance >0; denoise/motion_blur/dof require path_tracing", cli.json, "null")
     }
     let request = cli_camera_request(cli, s, width, height) catch {
         CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),

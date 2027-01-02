@@ -296,6 +296,17 @@ const APP_ONLY_META = {
 const dirSchema = z.string().optional().describe("Workspace directory containing scene.json");
 const viewSchema = z.enum(["front", "side", "top", "iso"]).optional().describe("Camera view");
 const vec3Schema = z.union([z.string(), z.array(z.number()).length(3)]);
+const pathTraceRenderSchema = {
+  path_tracing: z.boolean().optional(),
+  path_samples: z.number().int().min(1).max(32).optional(),
+  path_seed: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  path_bounces: z.number().int().min(1).max(6).optional(),
+  denoise: z.boolean().optional(),
+  motion_blur: z.boolean().optional(),
+  motion_shutter: z.number().min(0).max(1).optional(),
+  dof_aperture: z.number().min(0).max(1).optional(),
+  dof_focus_distance: z.number().positive().optional(),
+};
 
 server.registerTool(
   "open_viewport",
@@ -585,7 +596,7 @@ server.registerTool(
   "scene_render_frame",
   {
     title: "Render Animation Frame",
-    description: "Render deterministic frame N of the scene animation to PNG.",
+    description: "Render deterministic frame N with optional fixed-seed path tracing, HDR denoising, five-tap motion blur, and depth of field.",
     inputSchema: {
       frame: z.number().int().min(0),
       view: viewSchema,
@@ -597,6 +608,7 @@ server.registerTool(
       bloom_threshold: z.number().min(0).max(1).optional(),
       bloom_radius: z.number().min(0).max(32).optional(),
       bloom_intensity: z.number().min(0).max(4).optional(),
+      ...pathTraceRenderSchema,
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
@@ -841,7 +853,7 @@ server.registerTool(
   "scene_render",
   {
     title: "Render Scene View",
-    description: "Render to PNG. Orthographic presets or a full perspective camera, with SSAA, shadows, filmic quality knobs, and deterministic post-tone-mapping bloom threshold/radius/intensity.",
+    description: "Render to PNG with orthographic/perspective cameras, SSAA, shadows, filmic quality, deterministic bloom, or opt-in fixed-seed path tracing with HDR denoising and depth of field.",
     inputSchema: {
       view: viewSchema,
       out: z.string().optional(),
@@ -869,6 +881,7 @@ server.registerTool(
       bloom_threshold: z.number().min(0).max(1).optional(),
       bloom_radius: z.number().min(0).max(32).optional(),
       bloom_intensity: z.number().min(0).max(4).optional(),
+      ...pathTraceRenderSchema,
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,

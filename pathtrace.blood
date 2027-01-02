@@ -1,0 +1,498 @@
+namespace blender
+
+pub const PATHTRACE_MAX_WORK: u64 = 4_000_000
+
+const PATHTRACE_EPSILON: f64 = 0.0001
+
+struct PathTriangle {
+    a: Vec3
+    b: Vec3
+    c: Vec3
+    na: Vec3
+    nb: Vec3
+    nc: Vec3
+    ua: Vec3
+    ub: Vec3
+    uc: Vec3
+    material: ResolvedMaterial
+    texture: Option<TextureMapping>
+}
+
+@derive(Copy)
+struct PathHit {
+    index: u64
+    distance: f64
+    u: f64
+    v: f64
+}
+
+@derive(Copy)
+struct PathRay {
+    origin: Vec3
+    direction: Vec3
+}
+
+@derive(Copy)
+struct PathCamera {
+    projection: Projection
+    orthographic: Camera
+    perspective: ViewBasis
+    near: f64
+}
+
+fn path_mul(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+fn path_byte(value: f64) -> u8 {
+    std.f64.clamp(value * 255.0, 0.0, 255.0).round().to_u8()
+}
+
+fn path_sample_clamp(value: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f64.clamp(value.x, 0.0, 8.0),
+        y: std.f64.clamp(value.y, 0.0, 8.0),
+        z: std.f64.clamp(value.z, 0.0, 8.0),
+    }
+}
+
+@overflow(wrap)
+fn path_random(state: u64) -> (u64, u64) {
+    let current = if state == 0u64 { 0x9e3779b9u64 } else { state }
+    current ^= current >> 12
+    current ^= current << 25
+    current ^= current >> 27
+    let value = current * 2685821657736338717u64
+    (current, value)
+}
+
+fn path_unit(state: u64) -> (u64, f64) {
+    let next = path_random(state)
+    let value = (next.1 >> 11).to_f64() / 9007199254740992.0
+    (next.0, value)
+}
+
+fn path_bounds(s: Scene) -> Aabb fails { CameraError } {
+    if s.nodes.is_empty() {
+        return Aabb { min: zero_vec(), max: zero_vec() }
+    }
+    let first = s.world_aabb(s.nodes[0].name.clone()) catch {
+        _ => fail camera_invalid("could not compute path-tracing scene bounds")
+    }
+    let bounds = first
+    for i in 1..s.nodes.len() {
+        let next = s.world_aabb(s.nodes[i].name.clone()) catch {
+            _ => fail camera_invalid("could not compute path-tracing scene bounds")
+        }
+        bounds = bounds.union(next)
+    }
+    bounds
+}
+
+fn path_vector(matrix: Mat4, value: Vec3) -> Vec3 {
+    Vec3 {
+        x: matrix.m[0] * value.x + matrix.m[1] * value.y + matrix.m[2] * value.z,
+        y: matrix.m[4] * value.x + matrix.m[5] * value.y + matrix.m[6] * value.z,
+        z: matrix.m[8] * value.x + matrix.m[9] * value.y + matrix.m[10] * value.z,
+    }
+}
+
+fn path_triangles(s: Scene) -> Vec<PathTriangle> fails { CameraError } {
+    let out = Vec.new<PathTriangle>()
+    for node_index in 0..s.nodes.len() {
+        let mesh = s.nodes[node_index].mesh.clone()
+        mesh.validate_topology() catch {
+            _ => fail camera_invalid("path tracing received an invalid mesh")
+        }
+        let world = s.world_transform(s.nodes[node_index].name.clone()) catch {
+            _ => fail camera_invalid("could not resolve a path-tracing node transform")
+        }
+        let material = resolved_material(s, node_index)
+        let texture = resolved_texture(s, node_index)
+        let positions = Vec.with_capacity<Vec3>(mesh.positions.len())
+        let normals = Vec.with_capacity<Vec3>(mesh.positions.len())
+        for i in 0..mesh.positions.len() {
+            let point = world.transform_point(mesh.positions[i])
+            if !point.is_finite() {
+                fail camera_invalid("path tracing received a non-finite vertex")
+            }
+            let _ = positions.push(move point)
+            let normal = if i < mesh.normals.len() { path_vector(world, mesh.normals[i]).normalized() } else { zero_vec() }
+            let _ = normals.push(move normal)
+        }
+        for i in 0..mesh.triangles.len() {
+            let triangle = mesh.triangles[i]
+            let ia = triangle.a.to_u64()
+            let ib = triangle.b.to_u64()
+            let ic = triangle.c.to_u64()
+            let a = positions[ia]
+            let b = positions[ib]
+            let c = positions[ic]
+            let face = b.sub(a).cross(c.sub(a)).normalized()
+            let na = if normals[ia].length() > 0.0 { normals[ia] } else { face }
+            let nb = if normals[ib].length() > 0.0 { normals[ib] } else { face }
+            let nc = if normals[ic].length() > 0.0 { normals[ic] } else { face }
+            let _ = out.push(PathTriangle {
+                a
+                b
+                c
+                na
+                nb
+                nc
+                ua: if ia < mesh.uvs.len() { mesh.uvs[ia] } else { zero_vec() }
+                ub: if ib < mesh.uvs.len() { mesh.uvs[ib] } else { zero_vec() }
+                uc: if ic < mesh.uvs.len() { mesh.uvs[ic] } else { zero_vec() }
+                material
+                texture: texture.clone()
+            })
+        }
+    }
+    out
+}
+
+fn path_intersect(triangle: PathTriangle, origin: Vec3, direction: Vec3) -> Option<(f64, f64, f64)> {
+    let edge1 = triangle.b.sub(triangle.a)
+    let edge2 = triangle.c.sub(triangle.a)
+    let p = direction.cross(edge2)
+    let determinant = edge1.dot(p)
+    if determinant > -1e-9 && determinant < 1e-9 {
+        return .None
+    }
+    let inverse = 1.0 / determinant
+    let offset = origin.sub(triangle.a)
+    let u = offset.dot(p) * inverse
+    if u < 0.0 || u > 1.0 {
+        return .None
+    }
+    let q = offset.cross(edge1)
+    let v = direction.dot(q) * inverse
+    if v < 0.0 || u + v > 1.0 {
+        return .None
+    }
+    let distance = edge2.dot(q) * inverse
+    if distance <= PATHTRACE_EPSILON || !std.f64.is_finite(distance) {
+        return .None
+    }
+    .Some((distance, u, v))
+}
+
+fn path_nearest(triangles: Vec<PathTriangle>, origin: Vec3, direction: Vec3, max_distance: f64) -> Option<PathHit> {
+    let found: Option<PathHit> = .None
+    let nearest = max_distance
+    for i in 0..triangles.len() {
+        let hit = path_intersect(triangles[i].clone(), origin, direction)
+        if hit is .Some(value) {
+            if value.0 < nearest {
+                nearest = value.0
+                found = .Some(PathHit { index: i, distance: value.0, u: value.1, v: value.2 })
+            }
+        }
+    }
+    found
+}
+
+fn path_environment(direction: Vec3, options: RenderOptions) -> Vec3 {
+    hemisphere_ambient_color(direction.normalized(), options).scale(options.ambient_intensity)
+}
+
+fn path_basis(normal: Vec3) -> (Vec3, Vec3) {
+    let helper = if std.f64.abs(normal.y) < 0.95 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+    let tangent = normal.cross(helper).normalized()
+    let bitangent = normal.cross(tangent).normalized()
+    (tangent, bitangent)
+}
+
+fn path_diffuse_direction(normal: Vec3, state: u64) -> (Vec3, u64) {
+    let first = path_unit(state)
+    let second = path_unit(first.0)
+    let radius = std.f64.sqrt(first.1)
+    let angle = 2.0 * std.f64.PI * second.1
+    let x = radius * std.f64.cos(angle)
+    let y = radius * std.f64.sin(angle)
+    let z = std.f64.sqrt(std.f64.max(1.0 - first.1, 0.0))
+    let basis = path_basis(normal)
+    let direction = basis.0.scale(x).add(basis.1.scale(y)).add(normal.scale(z)).normalized()
+    (direction, second.0)
+}
+
+fn path_perturb(direction: Vec3, normal: Vec3, roughness: f64, state: u64) -> (Vec3, u64) {
+    if roughness <= 0.0 {
+        return (direction, state)
+    }
+    let first = path_unit(state)
+    let second = path_unit(first.0)
+    let basis = path_basis(normal)
+    let spread = std.f64.clamp(roughness, 0.0, 1.0) * 0.35
+    let x = (first.1 * 2.0 - 1.0) * spread
+    let y = (second.1 * 2.0 - 1.0) * spread
+    (direction.add(basis.0.scale(x)).add(basis.1.scale(y)).normalized(), second.0)
+}
+
+fn path_refract(direction: Vec3, normal: Vec3, ior: f64) -> (Vec3, Vec3, bool) {
+    let entering = direction.dot(normal) < 0.0
+    let surface = if entering { normal } else { normal.scale(-1.0) }
+    let eta = if entering { 1.0 / ior } else { ior }
+    let cosine = std.f64.clamp(direction.scale(-1.0).dot(surface), 0.0, 1.0)
+    let k = 1.0 - eta * eta * (1.0 - cosine * cosine)
+    if k < 0.0 {
+        let reflected = direction.sub(surface.scale(2.0 * direction.dot(surface))).normalized()
+        return (reflected, surface, false)
+    }
+    let refracted = direction.scale(eta).add(surface.scale(eta * cosine - std.f64.sqrt(k))).normalized()
+    (refracted, surface, true)
+}
+
+fn path_trace(triangles: Vec<PathTriangle>, light: Light, initial: PathRay, options: RenderOptions, state: u64) -> (Vec3, u64) {
+    let radiance = zero_vec()
+    let throughput = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let ray = initial
+    let random = state
+    for _ in 0..options.path_bounces {
+        let found = path_nearest(triangles, ray.origin, ray.direction, 1e20)
+        if found is .None {
+            radiance = radiance.add(path_mul(throughput, path_environment(ray.direction, options)))
+            return (radiance, random)
+        }
+        let hit = found ?? { return (radiance, random) }
+        let triangle = triangles[hit.index].clone()
+        let w = 1.0 - hit.u - hit.v
+        let position = triangle.a.scale(w).add(triangle.b.scale(hit.u)).add(triangle.c.scale(hit.v))
+        let uv = triangle.ua.scale(w).add(triangle.ub.scale(hit.u)).add(triangle.uc.scale(hit.v))
+        let geometric = triangle.na.scale(w).add(triangle.nb.scale(hit.u)).add(triangle.nc.scale(hit.v)).normalized()
+        let textured_normal = texture_fragment_normal(
+            geometric,
+            TextureVertex { world: triangle.a, uv: triangle.ua },
+            TextureVertex { world: triangle.b, uv: triangle.ub },
+            TextureVertex { world: triangle.c, uv: triangle.uc },
+            triangle.texture.clone(),
+            uv,
+        )
+        let material = triangle.material
+        material.base = texture_base_color(material.base, triangle.texture.clone(), uv)
+        let refraction = path_refract(ray.direction, geometric, material.ior)
+        let normal = if textured_normal.dot(ray.direction) > 0.0 { textured_normal.scale(-1.0).normalized() } else { textured_normal.normalized() }
+        let emission = material.base.scale(std.f64.max(material.emission, 0.0))
+        radiance = radiance.add(path_mul(throughput, emission))
+        let ambient = path_mul(material.base, hemisphere_ambient_color(normal, options)).scale(options.ambient_intensity * (1.0 - material.transmission))
+        radiance = radiance.add(path_mul(throughput, ambient))
+        let light_direction = light_vector(light)
+        let ndl = std.f64.max(normal.dot(light_direction), 0.0)
+        let metallic = std.f64.clamp(material.metallic, 0.0, 1.0)
+        let roughness = std.f64.clamp(material.roughness, 0.03, 1.0)
+        if ndl > 0.0 && light.energy > 0.0 {
+            let shadow_origin = position.add(normal.scale(PATHTRACE_EPSILON * 2.0))
+            let blocked = options.shadows && light.shadows && path_nearest(triangles, shadow_origin, light_direction, 1e20).is_some()
+            if !blocked {
+                let direct = path_mul(material.base, light_color_vec(light)).scale(ndl * light.energy * (1.0 - 0.75 * metallic) * (1.0 - material.transmission))
+                radiance = radiance.add(path_mul(throughput, direct))
+                let view = ray.direction.scale(-1.0)
+                let halfway = light_direction.add(view).normalized()
+                let roughness2 = roughness * roughness
+                let power = std.f64.clamp(2.0 / (roughness2 * roughness2) - 2.0, 2.0, 2048.0)
+                let highlight = std.f64.pow(std.f64.max(normal.dot(halfway), 0.0), power)
+                let specular_tint = material.base.scale(metallic).add(Vec3 { x: 1.0, y: 1.0, z: 1.0 }.scale(1.0 - metallic))
+                let specular = path_mul(light_color_vec(light), specular_tint).scale(highlight * (0.04 + 0.96 * metallic) * (1.0 - 0.75 * roughness) * light.energy * (1.0 - material.transmission))
+                radiance = radiance.add(path_mul(throughput, specular))
+            }
+        }
+        if material.transmission > 0.0 {
+            let tint = material.base.scale(material.transmission).add(Vec3 { x: 0.04, y: 0.04, z: 0.04 }.scale(1.0 - material.transmission))
+            throughput = path_mul(throughput, tint)
+            let perturbed = path_perturb(refraction.0, refraction.1, material.roughness * 0.25, random)
+            random = perturbed.1
+            ray = PathRay { origin: position.add(perturbed.0.scale(PATHTRACE_EPSILON * 2.0)), direction: perturbed.0 }
+            continue
+        }
+        if metallic > 0.25 {
+            let reflected = ray.direction.sub(normal.scale(2.0 * ray.direction.dot(normal))).normalized()
+            let perturbed = path_perturb(reflected, normal, roughness, random)
+            random = perturbed.1
+            let specular = material.base.scale(metallic).add(Vec3 { x: 1.0, y: 1.0, z: 1.0 }.scale(1.0 - metallic))
+            throughput = path_mul(throughput, specular)
+            ray = PathRay { origin: position.add(normal.scale(PATHTRACE_EPSILON * 2.0)), direction: perturbed.0 }
+        } else {
+            let diffuse = path_diffuse_direction(normal, random)
+            random = diffuse.1
+            throughput = path_mul(throughput, material.base.scale(1.0 - metallic))
+            ray = PathRay { origin: position.add(normal.scale(PATHTRACE_EPSILON * 2.0)), direction: diffuse.0 }
+        }
+        if throughput.x <= 0.00001 && throughput.y <= 0.00001 && throughput.z <= 0.00001 {
+            return (radiance, random)
+        }
+    }
+    (radiance, random)
+}
+
+fn path_camera(s: Scene, request: CameraRequest, width: u32, height: u32) -> PathCamera fails { CameraError } {
+    if request.projection is .Perspective {
+        check_perspective(request.camera)?
+        return PathCamera {
+            projection: request.projection
+            orthographic: Camera.new(request.view, width, height, path_bounds(s)?)
+            perspective: request.camera.basis(width, height)
+            near: request.camera.near
+        }
+    }
+    PathCamera {
+        projection: request.projection
+        orthographic: Camera.new(request.view, width, height, path_bounds(s)?)
+        perspective: request.camera.basis(width, height)
+        near: request.camera.near
+    }
+}
+
+fn path_camera_ray(camera: PathCamera, width: u32, height: u32, x: u64, y: u64, options: RenderOptions, state: u64) -> (PathRay, u64) {
+    let first = path_unit(state)
+    let second = path_unit(first.0)
+    let px = x.to_f64() + first.1
+    let py = y.to_f64() + second.1
+    let random = second.0
+    if camera.projection is .Perspective {
+        let basis = camera.perspective
+        let tangent = std.f64.tan(basis.fov_deg * 0.5 * std.f64.PI / 180.0)
+        let aspect = basis.width / basis.height
+        let sx = (2.0 * px / basis.width - 1.0) * aspect * tangent
+        let sy = (1.0 - 2.0 * py / basis.height) * tangent
+        let direction = basis.forward.add(basis.right.scale(sx)).add(basis.up.scale(sy)).normalized()
+        if options.dof_aperture <= 0.0 {
+            return (PathRay { origin: basis.eye, direction }, random)
+        }
+        let third = path_unit(random)
+        let fourth = path_unit(third.0)
+        let focus_distance = options.dof_focus_distance / std.f64.max(direction.dot(basis.forward), 0.0001)
+        let focus = basis.eye.add(direction.scale(focus_distance))
+        let radius = options.dof_aperture * std.f64.sqrt(third.1)
+        let angle = 2.0 * std.f64.PI * fourth.1
+        let origin = basis.eye.add(basis.right.scale(radius * std.f64.cos(angle))).add(basis.up.scale(radius * std.f64.sin(angle)))
+        return (PathRay { origin, direction: focus.sub(origin).normalized() }, fourth.0)
+    }
+    let orthographic = camera.orthographic
+    let ox = (px - orthographic.width * 0.5) / orthographic.scale
+    let oy = (orthographic.height * 0.5 - py) / orthographic.scale
+    let base = orthographic.center.add(orthographic.right.scale(ox)).add(orthographic.up.scale(oy))
+    let direction = orthographic.forward.scale(-1.0)
+    let origin = base.add(orthographic.forward.scale(orthographic.depth_max + camera.near + 1.0))
+    if options.dof_aperture <= 0.0 {
+        return (PathRay { origin, direction }, random)
+    }
+    let third = path_unit(random)
+    let fourth = path_unit(third.0)
+    let focus = origin.add(direction.scale(options.dof_focus_distance))
+    let radius = options.dof_aperture * std.f64.sqrt(third.1)
+    let angle = 2.0 * std.f64.PI * fourth.1
+    let lens = origin.add(orthographic.right.scale(radius * std.f64.cos(angle))).add(orthographic.up.scale(radius * std.f64.sin(angle)))
+    (PathRay { origin: lens, direction: focus.sub(lens).normalized() }, fourth.0)
+}
+
+fn path_denoise(linear: Vec<f64>, width: u32, height: u32) -> Vec<f64> {
+    let out = Vec.filled<f64>(linear.len(), 0.0)
+    let w = width.to_u64()
+    let h = height.to_u64()
+    for y in 0..h {
+        for x in 0..w {
+            let index = y * w + x
+            for channel in 0..3u64 {
+                let center = linear[index * 3 + channel]
+                let values: [f64; 9] = [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+                let count = 0u64
+                for dy in -1i64..2i64 {
+                    for dx in -1i64..2i64 {
+                        let nx = std.num.clamp(x.to_i64() + dx, 0, w.to_i64() - 1).to_u64()
+                        let ny = std.num.clamp(y.to_i64() + dy, 0, h.to_i64() - 1).to_u64()
+                        values[count] = linear[(ny * w + nx) * 3 + channel]
+                        count += 1u64
+                    }
+                }
+                for i in 1..9u64 {
+                    let value = values[i]
+                    let j = i
+                    while j > 0u64 && values[j - 1u64] > value {
+                        values[j] = values[j - 1u64]
+                        j -= 1u64
+                    }
+                    values[j] = value
+                }
+                out[index * 3 + channel] = center * 0.35 + values[4] * 0.65
+            }
+        }
+    }
+    out
+}
+
+pub fn pathtrace_render_scenes(scenes: Vec<Scene>, weights: Vec<f64>, request: CameraRequest, width: u32, height: u32, options: RenderOptions) -> image.Image fails { CameraError } {
+    check_render_options(options) catch {
+        ShadingError.Invalid { message } => fail camera_invalid(message),
+    }
+    check_dimensions(width, height, 1u32) catch {
+        _ => fail camera_invalid("invalid path-tracing output dimensions")
+    }
+    if scenes.is_empty() || scenes.len() != weights.len() {
+        fail camera_invalid("path tracing needs one positive weight per temporal scene")
+    }
+    let weight_sum = 0.0
+    for i in 0..weights.len() {
+        if !std.f64.is_finite(weights[i]) || weights[i] < 0.0 {
+            fail camera_invalid("path-tracing temporal weights must be finite and non-negative")
+        }
+        weight_sum += weights[i]
+    }
+    if weight_sum <= 0.0 {
+        fail camera_invalid("path-tracing temporal weights must have a positive sum")
+    }
+    let pixel_count = width.to_u64() * height.to_u64()
+    let work = pixel_count * options.path_samples * scenes.len()
+    if work > PATHTRACE_MAX_WORK {
+        fail camera_invalid("path-tracing work exceeds 4000000 primary samples; reduce dimensions, path_samples or temporal taps")
+    }
+    let camera = path_camera(scenes[0].clone(), request, width, height)?
+    let sums = Vec.filled<f64>(pixel_count * 3, 0.0)
+    for temporal in 0..scenes.len() {
+        let triangles = path_triangles(scenes[temporal].clone())?
+        let light = active_directional_light(scenes[temporal].clone())
+        let random = options.path_seed ^ (temporal * 7919u64)
+        for y in 0..height.to_u64() {
+            for x in 0..width.to_u64() {
+                let index = y * width.to_u64() + x
+                for _ in 0..options.path_samples {
+                    let camera_ray = path_camera_ray(camera, width, height, x, y, options, random)
+                    let traced = path_trace(triangles, light, camera_ray.0, options, camera_ray.1)
+                    random = traced.1
+                    let weight = weights[temporal]
+                    let sample = path_sample_clamp(traced.0)
+                    sums[index * 3] += sample.x * weight
+                    sums[index * 3 + 1] += sample.y * weight
+                    sums[index * 3 + 2] += sample.z * weight
+                }
+            }
+        }
+    }
+    let normalizer = weight_sum * options.path_samples.to_f64()
+    for i in 0..sums.len() {
+        sums[i] = sums[i] / normalizer
+    }
+    let linear = if options.denoise { path_denoise(sums, width, height) } else { sums }
+    let pixels = Vec.filled<u8>(pixel_count * 4, 255u8)
+    for i in 0..pixel_count {
+        pixels[i * 4] = path_byte(tone_map_channel(linear[i * 3], options.exposure, options.tone_map))
+        pixels[i * 4 + 1] = path_byte(tone_map_channel(linear[i * 3 + 1], options.exposure, options.tone_map))
+        pixels[i * 4 + 2] = path_byte(tone_map_channel(linear[i * 3 + 2], options.exposure, options.tone_map))
+        pixels[i * 4 + 3] = 255u8
+    }
+    let pixels = apply_bloom(move pixels, width, height, options)
+    image.Image { w: width, h: height, pixels }
+}
+
+pub fn pathtrace_encode(rendered: image.Image) -> Vec<u8> fails { CameraError } {
+    image.png.encode(rendered) catch {
+        _ => fail camera_invalid("could not encode the path-traced PNG")
+    }
+}
+
+pub fn pathtrace_render_png(s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions) -> Vec<u8> fails { CameraError } {
+    let scenes = Vec.new<Scene>()
+    let _ = scenes.push(s.clone())
+    let weights = Vec.new<f64>()
+    let _ = weights.push(1.0)
+    let rendered = pathtrace_render_scenes(scenes, weights, request, width, height, options)?
+    pathtrace_encode(rendered)?
+}

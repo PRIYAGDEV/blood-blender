@@ -34,6 +34,15 @@ const BACKGROUND_B: u8 = 36u8
     pub bloom_threshold: f64 = 0.85
     pub bloom_radius: f64 = 4.0
     pub bloom_intensity: f64 = 0.0
+    pub path_tracing: bool = false
+    pub path_samples: u64 = 16u64
+    pub path_seed: u64 = 1u64
+    pub path_bounces: u64 = 3u64
+    pub denoise: bool = false
+    pub motion_blur: bool = false
+    pub motion_shutter: f64 = 0.5
+    pub dof_aperture: f64 = 0.0
+    pub dof_focus_distance: f64 = 5.0
 }
 
 /// Packed id of pure white: the base tag plus rgb 0xFFFFFF.
@@ -70,6 +79,15 @@ pub fn default_render_options() -> RenderOptions {
         bloom_threshold: 0.85
         bloom_radius: 4.0
         bloom_intensity: 0.0
+        path_tracing: false
+        path_samples: 16u64
+        path_seed: 1u64
+        path_bounces: 3u64
+        denoise: false
+        motion_blur: false
+        motion_shutter: 0.5
+        dof_aperture: 0.0
+        dof_focus_distance: 5.0
     }
 }
 
@@ -399,6 +417,24 @@ pub fn shadow_sample_options(options: RenderOptions) -> ShadowSampleOptions {
 /// JSON-RPC surface reject exactly the same values.
 pub fn check_render_options(options: RenderOptions) -> () fails { ShadingError } {
     check_bloom_values(options.bloom_threshold, options.bloom_radius, options.bloom_intensity)?
+    if options.path_samples < 1u64 || options.path_samples > 32u64 {
+        fail .Invalid { message: "path_samples must be an integer between 1 and 32" }
+    }
+    if options.path_bounces < 1u64 || options.path_bounces > 6u64 {
+        fail .Invalid { message: "path_bounces must be an integer between 1 and 6" }
+    }
+    if !std.f64.is_finite(options.motion_shutter) || options.motion_shutter < 0.0 || options.motion_shutter > 1.0 {
+        fail .Invalid { message: "motion_shutter must be a number between 0 and 1" }
+    }
+    if !std.f64.is_finite(options.dof_aperture) || options.dof_aperture < 0.0 || options.dof_aperture > 1.0 {
+        fail .Invalid { message: "dof_aperture must be a number between 0 and 1 world units" }
+    }
+    if !std.f64.is_finite(options.dof_focus_distance) || options.dof_focus_distance <= 0.0 {
+        fail .Invalid { message: "dof_focus_distance must be a finite number greater than 0" }
+    }
+    if !options.path_tracing && (options.denoise || options.motion_blur || options.dof_aperture > 0.0) {
+        fail .Invalid { message: "denoise, motion_blur and dof_aperture require path_tracing" }
+    }
     if !std.f64.is_finite(options.shadow_radius) || options.shadow_radius < 0.0 || options.shadow_radius > 32.0 {
         fail .Invalid { message: "shadow_radius must be a number between 0 and 32 texels" }
     }

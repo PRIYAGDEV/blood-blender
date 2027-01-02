@@ -76,6 +76,13 @@ fn rpc_bool_option(params: std.json.Value, key: str, fallback: bool) -> Option<b
     .Some(fallback)
 }
 
+fn rpc_u64_option(params: std.json.Value, key: str, fallback: u64) -> Option<u64> {
+    if params.get_view(key) is .Some(value) {
+        return value.as_u64()
+    }
+    .Some(fallback)
+}
+
 fn rpc_ssaa_option(params: std.json.Value) -> Option<u32> {
     if params.get_view("ssaa") is .Some(value) {
         let ssaa = value.as_u64() ?? { return .None }
@@ -120,6 +127,15 @@ fn rpc_render_options(params: std.json.Value) -> Option<RenderOptions> {
         bloom_threshold: rpc_number(params, "bloom_threshold", base.bloom_threshold) ?? { return .None }
         bloom_radius: rpc_number(params, "bloom_radius", base.bloom_radius) ?? { return .None }
         bloom_intensity: rpc_number(params, "bloom_intensity", base.bloom_intensity) ?? { return .None }
+        path_tracing: rpc_bool_option(params, "path_tracing", base.path_tracing) ?? { return .None }
+        path_samples: rpc_u64_option(params, "path_samples", base.path_samples) ?? { return .None }
+        path_seed: rpc_u64_option(params, "path_seed", base.path_seed) ?? { return .None }
+        path_bounces: rpc_u64_option(params, "path_bounces", base.path_bounces) ?? { return .None }
+        denoise: rpc_bool_option(params, "denoise", base.denoise) ?? { return .None }
+        motion_blur: rpc_bool_option(params, "motion_blur", base.motion_blur) ?? { return .None }
+        motion_shutter: rpc_number(params, "motion_shutter", base.motion_shutter) ?? { return .None }
+        dof_aperture: rpc_number(params, "dof_aperture", base.dof_aperture) ?? { return .None }
+        dof_focus_distance: rpc_number(params, "dof_focus_distance", base.dof_focus_distance) ?? { return .None }
     }
     check_render_options(options) catch {
         ShadingError.Invalid { .. } => return .None,
@@ -405,7 +421,7 @@ fn rpc_render_frame(params: std.json.Value, dir: str, max_tris: u64) -> str need
     let width = rpc_param_uint(params, "width", 512).to_u32()
     let height = rpc_param_uint(params, "height", 512).to_u32()
     let options = rpc_render_options(params) ?? {
-        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render options; shadows expects a boolean, ssaa 1/2/4, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4" }, "null")
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render options; shadows expects a boolean, ssaa 1/2/4, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4, path_samples 1-32, path_bounces 1-6, motion_shutter 0-1, dof_aperture 0-1, dof_focus_distance >0; denoise/motion_blur/dof require path_tracing" }, "null")
     }
     let s = load_scene_ok(dir, max_tris) ?? {
         return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
@@ -881,7 +897,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
             }
         }
         let options = rpc_render_options(params) ?? {
-            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, shadow_bias 0-16 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, sky_color/ground_color use #rrggbb, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4" }, "null")
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, shadow_bias 0-16 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, sky_color/ground_color use #rrggbb, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4, path_samples 1-32, path_bounces 1-6, motion_shutter 0-1, dof_aperture 0-1, dof_focus_distance >0; denoise/motion_blur/dof require path_tracing" }, "null")
         }
         let s = load_scene(dir, max_tris) catch {
             _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
