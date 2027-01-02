@@ -1,0 +1,169 @@
+namespace blender
+
+fn proportional_test_mesh() -> IndexedMesh {
+    let mesh = IndexedMesh.empty()
+    let _ = mesh.positions.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let _ = mesh.positions.push(Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let _ = mesh.positions.push(Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    for _ in 0..3u64 {
+        let _ = mesh.normals.push(Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+        let _ = mesh.uvs.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    }
+    let _ = mesh.triangles.push(Triangle { a: 0u32, b: 1u32, c: 2u32 })
+    mesh
+}
+
+fn proportional_test_scene() -> Scene fails { SceneError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "mesh", parent: .None, transform: default_transform(), mesh: proportional_test_mesh(), material: .None })?
+    s.add(Node { name: "target", parent: .None, transform: default_transform(), mesh: proportional_test_mesh(), material: .None })?
+    s
+}
+
+fn proportional_test_options(items: [str]) -> Options {
+    let args = Vec.new<str>()
+    for i in 0..items.len() {
+        let _ = args.push(items[i].clone())
+    }
+    parse_args(args).opts
+}
+
+fn proportional_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+fn proportional_test_args(items: [str]) -> Vec<str> {
+    let args = Vec.new<str>()
+    for i in 0..items.len() {
+        let _ = args.push(items[i].clone())
+    }
+    args
+}
+
+test "proportional transform weights local TRS deltas deterministically" {
+    let request = ProportionalRequest {
+        delta: Transform {
+            pos: Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+            rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        }
+        center: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        radius: 2.0
+        falloff: "linear"
+    }
+    let first = proportional_apply(proportional_test_mesh(), request.clone())?
+    let second = proportional_apply(proportional_test_mesh(), request)?
+    assert first.1 == 3u64
+    assert approx(first.0.positions[0].x, 1.0, 0.000000001)
+    assert approx(first.0.positions[1].x, 1.5, 0.000000001)
+    assert approx(first.0.positions[2].x, 0.5, 0.000000001)
+    assert mesh_hash_with_normals(first.0.clone()) == mesh_hash_with_normals(second.0)
+    let scaled = proportional_apply(proportional_test_mesh(), ProportionalRequest {
+        delta: Transform {
+            pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            rot_deg: Vec3 { x: 0.0, y: 0.0, z: 90.0 }
+            scale: Vec3 { x: 2.0, y: 2.0, z: 2.0 }
+        }
+        center: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        radius: 10.0
+        falloff: "constant"
+    })?
+    assert approx(scaled.0.positions[1].x, 0.0, 0.000000001)
+    assert approx(scaled.0.positions[1].y, 2.0, 0.000000001)
+    let invalid: Option<(IndexedMesh, u64)> = try { proportional_apply(proportional_test_mesh(), ProportionalRequest {
+        delta: Transform { pos: zero3(), rot_deg: zero3(), scale: one3() }
+        center: zero3()
+        radius: 0.0
+        falloff: "linear"
+    })? }
+    assert invalid.is_none()
+}
+
+test "vertex edge face and grid snapping have exact deterministic targets" {
+    let target = proportional_test_mesh()
+    let vertex = proportional_snap_point(target.clone(), Vec3 { x: 0.1, y: 0.1, z: 0.0 }, "vertex", 1.0)?
+    assert approx(vertex.x, 0.0, 0.0) && approx(vertex.y, 0.0, 0.0)
+    let edge = proportional_snap_point(target.clone(), Vec3 { x: 0.75, y: 0.75, z: 1.0 }, "edge", 1.0)?
+    assert approx(edge.x, 0.5, 0.000000001) && approx(edge.y, 0.5, 0.000000001) && approx(edge.z, 0.0, 0.000000001)
+    let face = proportional_snap_point(target.clone(), Vec3 { x: 0.25, y: 0.25, z: 2.0 }, "face", 1.0)?
+    assert approx(face.x, 0.25, 0.000000001) && approx(face.y, 0.25, 0.000000001) && approx(face.z, 0.0, 0.000000001)
+    let grid = proportional_snap_point(target, Vec3 { x: 0.6, y: -0.6, z: 1.4 }, "grid", 1.0)?
+    assert approx(grid.x, 1.0, 0.0) && approx(grid.y, -1.0, 0.0) && approx(grid.z, 1.0, 0.0)
+    let repeated = proportional_snap_point(proportional_test_mesh(), Vec3 { x: 0.75, y: 0.75, z: 1.0 }, "edge", 1.0)?
+    assert approx(edge.x, repeated.x, 0.0) && approx(edge.y, repeated.y, 0.0)
+    let bad_mode: Option<Vec3> = try { proportional_snap_point(proportional_test_mesh(), zero3(), "bogus", 1.0)? }
+    assert bad_mode.is_none()
+    let bad_grid: Option<Vec3> = try { proportional_snap_point(proportional_test_mesh(), zero3(), "grid", 0.0)? }
+    assert bad_grid.is_none()
+    let missing: Option<Vec3> = try { proportional_snap_point(IndexedMesh.empty(), zero3(), "vertex", 1.0)? }
+    assert missing.is_none()
+}
+
+test "apply op supports proportional modelling and snap without changing default transforms" {
+    let plain_scene = proportional_test_scene()?
+    let plain = apply_op(plain_scene.clone(), "mesh", "transform", proportional_test_options(["pos=0.25,0,0"]))?
+    assert approx(plain.nodes[0].transform.pos.x, 0.25, 0.0)
+    assert mesh_hash(plain.nodes[0].mesh) == mesh_hash(proportional_test_mesh())
+    let proportional = apply_op(plain_scene.clone(), "mesh", "proportional", proportional_test_options(["pos=1,0,0", "center=0,0,0", "radius=2", "falloff=linear"]))?
+    assert approx(proportional.nodes[0].mesh.positions[0].x, 1.0, 0.000000001)
+    assert approx(proportional.nodes[0].transform.pos.x, 0.0, 0.0)
+    let modelled = apply_op(plain_scene.clone(), "mesh", "subdivide", proportional_test_options(["levels=1", "proportional=true", "pos=0.1,0,0", "radius=10", "falloff=constant"]))?
+    let plain_modelled = apply_op(plain_scene.clone(), "mesh", "subdivide", proportional_test_options(["levels=1"]))?
+    assert modelled.nodes[0].mesh.positions.len() == plain_modelled.nodes[0].mesh.positions.len()
+    assert mesh_hash(modelled.nodes[0].mesh) != mesh_hash(plain_modelled.nodes[0].mesh)
+    let snapped = apply_op(plain_scene, "mesh", "transform", proportional_test_options(["pos=0.6,-0.6,1.4", "snap=grid", "grid=1"]))?
+    assert approx(snapped.nodes[0].transform.pos.x, 1.0, 0.0)
+    assert approx(snapped.nodes[0].transform.pos.y, -1.0, 0.0)
+    assert approx(snapped.nodes[0].transform.pos.z, 1.0, 0.0)
+}
+
+test "proportional and snap RPC are deterministic and failures are atomic" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(proportional_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"mesh\",\"kind\":\"cube\"},{\"name\":\"target\",\"kind\":\"cube\",\"pos\":[4,0,0]}]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let before = load_scene(".", DEFAULT_MAX_TRIS)?
+        let proportional = handle_line(proportional_test_rpc("2", "op", "{\"target\":\"mesh\",\"op\":\"proportional\",\"pos\":[0.1,0,0],\"radius\":10,\"falloff\":\"linear\"}"), ".", DEFAULT_MAX_TRIS)
+        assert proportional.contains("\"ok\":true")
+        let edited = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert mesh_hash(edited.nodes[0].mesh) != mesh_hash(before.nodes[0].mesh)
+        assert approx(edited.nodes[0].transform.pos.x, 0.0, 0.0)
+        let snapped = handle_line(proportional_test_rpc("3", "op", "{\"target\":\"mesh\",\"op\":\"transform\",\"pos\":[0.6,-0.6,1.4],\"snap\":\"grid\",\"grid\":1}"), ".", DEFAULT_MAX_TRIS)
+        assert snapped.contains("\"ok\":true")
+        let snapped_scene = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert approx(snapped_scene.nodes[0].transform.pos.x, 1.0, 0.0)
+        assert approx(snapped_scene.nodes[0].transform.pos.y, -1.0, 0.0)
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let missing = handle_line(proportional_test_rpc("4", "op", "{\"target\":\"mesh\",\"op\":\"transform\",\"snap\":\"vertex\",\"snap_target\":\"ghost\"}"), ".", DEFAULT_MAX_TRIS)
+        assert missing.contains("\"ok\":false") && missing.contains("not_found")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+        let bad_radius = handle_line(proportional_test_rpc("5", "op", "{\"target\":\"mesh\",\"op\":\"proportional\",\"radius\":\"loud\"}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_radius.contains("\"ok\":false") && bad_radius.contains("invalid_params")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+    }
+}
+
+test "proportional and snap CLI expose JSON success and clean errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let created = handle_line(proportional_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"mesh\",\"kind\":\"cube\"}]}"), "cli", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        std.sys.Stdio.Capture.clear_stdout()
+        let proportional = dispatch(parse_args(proportional_test_args(["op", "mesh", "proportional", "--pos=0.1,0,0", "--radius=10", "--falloff=linear", "--dir", "cli", "--json"])))
+        assert proportional == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"ok\":true")
+        std.sys.Stdio.Capture.clear_stdout()
+        let snapped = dispatch(parse_args(proportional_test_args(["op", "mesh", "transform", "--pos=0.6,-0.6,1.4", "--snap=grid", "--grid=1", "--dir", "cli", "--json"])))
+        assert snapped == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("cli/scene.json")?
+        let history_before = std.sys.Fs.read_text("cli/.history.json")?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rejected = dispatch(parse_args(proportional_test_args(["op", "mesh", "transform", "--snap=bogus", "--dir", "cli", "--json"])))
+        assert rejected == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("invalid_params")
+        assert std.sys.Fs.read_text("cli/scene.json")? == scene_before
+        assert std.sys.Fs.read_text("cli/.history.json")? == history_before
+    }
+}

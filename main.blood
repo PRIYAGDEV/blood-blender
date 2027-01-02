@@ -1525,6 +1525,69 @@ fn transform_vec3_option(o: Options, key: str, fallback: Vec3) -> Vec3 fails { T
     fallback
 }
 
+fn proportional_request(o: Options, mesh: IndexedMesh) -> ProportionalRequest fails { ModelError, TransformError } {
+    let bounds = mesh.aabb()
+    let default_center = bounds.min.add(bounds.max).scale(0.5)
+    let radius = cli_number_option(o, "radius", 1.0) ?? {
+        fail model_invalid("proportional radius must be a finite number")
+    }
+    ProportionalRequest {
+        delta: Transform {
+            pos: transform_vec3_option(o, "pos", zero3())?
+            rot_deg: transform_vec3_option(o, "rot", zero3())?
+            scale: transform_vec3_option(o, "scale", one3())?
+        }
+        center: transform_vec3_option(o, "center", default_center)?
+        radius
+        falloff: o.get("falloff") ?? "smoothstep"
+    }
+}
+
+fn snap_target_mesh(s: Scene, name: str, mode: str) -> IndexedMesh fails { SceneError, ModelError } {
+    if mode == "grid" {
+        return IndexedMesh.empty()
+    }
+    if name.is_empty() {
+        fail model_invalid("snap vertex, edge and face modes require snap_target")
+    }
+    let index = s.find(name.clone()) ?? {
+        fail .NotFound { name: name.clone() }
+    }
+    s.nodes[index].mesh.clone()
+}
+
+fn snap_grid(o: Options) -> f64 fails { ModelError } {
+    cli_number_option(o, "grid", 1.0) ?? {
+        fail model_invalid("snap grid must be a finite number")
+    }
+}
+
+fn snap_absolute_transform(s: Scene, requested: Transform, center: Vec3, o: Options) -> Transform fails { SceneError, ModelError } {
+    let mode = o.get("snap") ?? ""
+    if mode.is_empty() {
+        return requested
+    }
+    let target_mesh = snap_target_mesh(s, o.get("snap_target") ?? "", mode)?
+    let anchor = Mat4.from_trs(requested).transform_point(center)
+    let snapped = proportional_snap_point(target_mesh, anchor, mode, snap_grid(o)?)?
+    let adjusted = requested
+    adjusted.pos = requested.pos.add(snapped.sub(anchor))
+    adjusted
+}
+
+fn snap_proportional_request(s: Scene, request: ProportionalRequest, o: Options) -> ProportionalRequest fails { SceneError, ModelError } {
+    let mode = o.get("snap") ?? ""
+    if mode.is_empty() {
+        return request.clone()
+    }
+    let target_mesh = snap_target_mesh(s, o.get("snap_target") ?? "", mode)?
+    let anchor = request.center.add(request.delta.pos)
+    let snapped = proportional_snap_point(target_mesh, anchor, mode, snap_grid(o)?)?
+    let adjusted = request.clone()
+    adjusted.delta.pos = request.delta.pos.add(snapped.sub(anchor))
+    adjusted
+}
+
 // Apply one operation to the named object, replacing its mesh in place.
 fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError, MaterialError, BooleanError, ModelError, TransformError } {
     let index = s.find(target) ?? {
@@ -1535,13 +1598,20 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         apply_material_patch(mut s, index, patch)?
         return s
     }
-    if op == "transform" {
+    let proportional_flag = cli_bool_option(o, "proportional", false) ?? {
+        fail model_invalid("proportional expects a boolean")
+    }
+    let proportional_edit = op == "proportional" || proportional_flag
+    if op == "transform" && !proportional_edit {
         let current = s.nodes[index].transform
-        s.nodes[index].transform = Transform {
+        let requested = Transform {
             pos: transform_vec3_option(o, "pos", current.pos)?
             rot_deg: transform_vec3_option(o, "rot", current.rot_deg)?
             scale: transform_vec3_option(o, "scale", current.scale)?
         }
+        let center = transform_vec3_option(o, "center", zero3())?
+        let snapped = snap_absolute_transform(s, requested, center, o)?
+        s.nodes[index].transform = snapped
         return s
     }
     if op == "boolean" {
@@ -1558,9 +1628,17 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         }
         return apply_to_scene(s, target, other, operation, resolution)?
     }
+    let snap_mode = o.get("snap") ?? ""
+    if !snap_mode.is_empty() && op != "transform" && op != "proportional" && !proportional_flag {
+        fail model_invalid("snap requires transform, proportional, or proportional-enabled modelling op")
+    }
     let node = s.nodes[index]
     let local = node.mesh
-    let updated = if op == "weld" {
+    let updated = if op == "proportional" || (op == "transform" && proportional_edit) {
+        let request = proportional_request(o, local.clone())?
+        let request = snap_proportional_request(s, request, o)?
+        proportional_apply(local, request)?.0
+    } else if op == "weld" {
         let epsilon = weld_epsilon(o) ?? {
             fail model_invalid("weld epsilon must be a finite number between 0 and 1000000")
         }
@@ -1588,6 +1666,13 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
     } else {
         fail model_invalid("unknown mesh operation '$op'")
     }
+    let updated = if proportional_flag && op != "transform" && op != "proportional" {
+        let request = proportional_request(o, updated.clone())?
+        let request = snap_proportional_request(s, request, o)?
+        proportional_apply(updated, request)?.0
+    } else {
+        updated
+    }
     let replaced = Node {
         name: node.name.clone()
         parent: node.parent.clone()
@@ -1597,10 +1682,15 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         keyframes: node.keyframes.clone()
         easing: node.easing.clone()
         loop_mode: node.loop_mode.clone()
+        emission_scale: node.emission_scale
+        metallic_override: node.metallic_override
+        roughness_override: node.roughness_override
+        alpha_override: node.alpha_override
         bones: node.bones.clone()
         skin: node.skin.clone()
         pose_keyframes: node.pose_keyframes.clone()
         generated: node.generated
+        layer_hidden: node.layer_hidden
     }
     s.nodes[index] = replaced
     s
@@ -1829,9 +1919,9 @@ fn run_op(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let target = cli.positional[1].clone()
     let op = cli.positional[2].clone()
-    let known = op == "transform" || op == "extrude" || op == "solidify" || op == "subdivide" || op == "subsurface" || op == "decimate" || op == "knife" || op == "loopcut" || op == "bevel" || op == "material" || op == "color" || op == "boolean" || op == "weld" || op == "fill_holes" || op == "uv"
+    let known = op == "transform" || op == "proportional" || op == "extrude" || op == "solidify" || op == "subdivide" || op == "subsurface" || op == "decimate" || op == "knife" || op == "loopcut" || op == "bevel" || op == "material" || op == "color" || op == "boolean" || op == "weld" || op == "fill_holes" || op == "uv"
     if !known {
-        return fail_with(.Usage, "unknown operation '$op'. expected transform, extrude, solidify, subdivide, subsurface, decimate, knife, loopcut, bevel, material, color, boolean, weld, fill_holes or uv", cli.json, "null")
+        return fail_with(.Usage, "unknown operation '$op'. expected transform, proportional, extrude, solidify, subdivide, subsurface, decimate, knife, loopcut, bevel, material, color, boolean, weld, fill_holes or uv", cli.json, "null")
     }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")

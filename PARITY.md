@@ -7,7 +7,7 @@ This is a capability audit, not a claim of complete Blender parity. “Partial�
 | Requested area | Current state | Remaining work |
 |---|---|---|
 | Sculpting brushes | Implemented subset: draw, inflate, smooth, flatten, pinch and crease with radius/strength and smoothstep/linear/constant falloff (milestone 29) | Dynamic topology, multiresolution displacement and paint masks remain outside the current kernel |
-| Proportional editing and snapping | Missing except root-object `snap_to_ground` layout | Add proportional transform falloff and vertex/edge/face/grid snapping for modelling transforms |
+| Proportional editing and snapping | Implemented subset: mesh-local weighted TRS deltas, modelling-op post-processing, and deterministic vertex/edge/face/grid snapping (milestone 30) | Add selection masks and world-space/parent-relative target transforms |
 | Object constraints | Missing | Add deterministic copy location/rotation/scale, track-to and limit-distance evaluation |
 | Collections and outliner | Missing | Add nested collections, membership moves, hide/show and compatible persistence |
 | Shader node graph | Partial: rgb/value/texcoord/noise/mix/math/principled with baked base color | Add texture and fresnel nodes and compile the requested principled inputs to the existing material model |
@@ -23,7 +23,7 @@ This is a capability audit, not a claim of complete Blender parity. “Partial�
 ## Remaining gap order
 
 1. ~~Complete sculpt brushes and falloff~~ — completed in milestone 29.
-2. Proportional editing and snapping.
+2. ~~Proportional editing and snapping~~ — completed in milestone 30; world-space/parent-relative snapping and selection masks remain open.
 3. Object constraints.
 4. Collections and outliner operations.
 5. Complete the requested shader-node subset.

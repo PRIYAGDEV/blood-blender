@@ -1,0 +1,35 @@
+{
+  "atomic_error_unchanged": true,
+  "grid_snap": {
+    "grid": 0.5,
+    "position": [
+      4.0,
+      0.0,
+      0.0
+    ]
+  },
+  "independent_workflows": 2,
+  "proportional": {
+    "center": [
+      1,
+      1,
+      1
+    ],
+    "falloff": "linear",
+    "radius": 4.0
+  },
+  "repeat_render_equal": true,
+  "sha256": {
+    ".history.json": "843519907260f129718b9f59d04346a7ba949ff23d6ef30c2cb28ca3ba6cc9f0",
+    "render.png": "bbaebcdd18d51461d570b23a434f42071174348fe724906fec05c2534c33a3cd",
+    "repeat.png": "bbaebcdd18d51461d570b23a434f42071174348fe724906fec05c2534c33a3cd",
+    "scene.json": "37085c297eb55255a4d788deebf1995cf0a4e61dfaff7d03ef134ef727df6fff",
+    "scene.obj": "813c3762b0f95d17f9c62af6580f67e85d45110efc433a4acaa0fe340bbaf8c0"
+  },
+  "snap_modes_covered_by_mcp": [
+    "vertex",
+    "edge",
+    "face",
+    "grid"
+  ]
+}

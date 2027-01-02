@@ -3,7 +3,7 @@ name: blood-blender
 description: Open the live Blood Blender 3D Studio side-pane viewport and build, inspect, light, animate, import, export, or render deterministic 3D scenes via the blood-blender_studio MCP server. Use when the user invokes /blood-blender or asks to model/preview/inspect 3D scenes in Blood Blender.
 ---
 
-# Blood Blender Studio (v0.22.0)
+# Blood Blender Studio (v0.23.0)
 
 Drive deterministic headless 3D scenes through the `blood-blender_studio` MCP server. Only `open_viewport` opens the side-pane tab — all other scene tools update state quietly without opening extra tabs.
 
@@ -23,7 +23,7 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 
 ### Modeling, Materials & Lighting
 - `scene_add` — add any primitive: `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus`, `curve`, `text`, `metaball` with TRS (`pos`/`rot`/`scale`), PBR/refraction (`color`, `metallic`, `roughness`, `emission`, `alpha`, `transmission`, `ior`, `thickness`), and PNG textures (`texture`, `normal_texture`, `bump_texture`, `texture_repeat`, `texture_offset`, `normal_strength`, `bump_strength`)
-- `scene_op` — `transform`, `extrude`, `solidify`, `subdivide`, `subsurface`, `decimate`, `knife`, `loopcut`, `bevel`, `weld`, `fill_holes`, `uv`, `material`, `color`, `boolean` (`union`/`difference`/`intersection`); `weld` accepts finite `epsilon` (default `0.000001`), `uv` accepts `mode: planar|box|cylindrical|spherical` and `axis: x|y|z`, and `material` accepts the same PBR/refraction and PNG texture controls. Cleanup inputs are capped at 4,096 vertices/triangles; hole filling uses deterministic fan triangulation and rejects ambiguous/non-manifold boundaries
+- `scene_op` — `transform`, `proportional`, `extrude`, `solidify`, `subdivide`, `subsurface`, `decimate`, `knife`, `loopcut`, `bevel`, `weld`, `fill_holes`, `uv`, `material`, `color`, `boolean` (`union`/`difference`/`intersection`); proportional edits accept `center`, `radius`, `falloff: smoothstep|linear|constant`, and modelling ops accept `proportional: true`; transforms accept `snap: vertex|edge|face|grid`, `snap_target`, and `grid`. Snapping is deterministic in the edited node's local mesh space. `weld` accepts finite `epsilon` (default `0.000001`), `uv` accepts `mode: planar|box|cylindrical|spherical` and `axis: x|y|z`, and `material` accepts the same PBR/refraction and PNG texture controls. Cleanup inputs are capped at 4,096 vertices/triangles; hole filling uses deterministic fan triangulation and rejects ambiguous/non-manifold boundaries
 - Curve input uses `points: "x,y,z;..."` and `radius`; text uses `text`, `size`, `depth`; metaballs use `balls: "x,y,z,radius;..."`, `segments`, `rings`, `resolution`
 - Nested material records in `scene_create`/`scene_patch` accept `texture: { image, normal_image, bump_image, repeat, offset, normal_strength, bump_strength }`; image paths are relative to `dir`
 - `scene_light` — set active directional light (`direction`, `intensity`/`energy`, `color`, `shadows`)

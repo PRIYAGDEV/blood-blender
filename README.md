@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 558 tests
+   blood test      # 563 tests
    blood build     # produces blender.exe
    ```
 
@@ -442,6 +442,25 @@ Every generator validates its output and preserves deterministic position, UV, a
 ![Advanced modelling primitives and operations](proof/milestone-5-modelling.png)
 
 This 768×512 SSAA 2 perspective ACES scene contains text, a beveled curve, blended metaballs, a solidified shell, smoothing subdivision, decimation, knife, and loop cut geometry. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `250568e0847d31d9fbfb991b2c73faf7d64d6ab6edd97d2add9bc0de022a5cd3`; scene SHA-256: `4542b8a983e6dd8936f268a85318772e50505f69d2451a9a8c94e3e5c7ecd3c4`. The reproducible input is [proof/milestone-5-modelling.scene.json](proof/milestone-5-modelling.scene.json). Blood checks pass with 424/424 tests; MCP unit tests pass 11/11, and the modelling, refraction, texture, particle, and bloom MCP integrations pass.
+
+## Proportional editing and snapping
+
+`op <target> proportional` applies a mesh-local TRS delta with deterministic radial weights. `pos` is a translation delta, `rot` is an Euler delta in degrees, and `scale` is a multiplier. `center` defaults to the mesh AABB center, `radius` defaults to `1`, and `falloff` accepts `smoothstep` (default), `linear`, or `constant`. Vertices outside the radius are unchanged; output positions, normals, UVs, and triangle order are validated deterministically. Setting `proportional=true` on an existing mesh operation applies the same weighted delta after that operation, so modelling and proportional editing can be combined in one atomic call.
+
+```powershell
+.\blender.exe op mesh proportional pos=1,0,0 center=0,0,0 radius=2 falloff=linear --dir . --json
+.\blender.exe op mesh subdivide levels=1 proportional=true pos=0.1,0,0 radius=10 falloff=constant --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"op","params":{"target":"mesh","op":"proportional","pos":[1,0,0],"center":[0,0,0],"radius":2,"falloff":"linear"}}' | .\blender.exe serve --dir .
+```
+
+Ordinary `op transform` keeps its original absolute-TRS behavior when the new options are absent. Add `snap=grid` with `grid=N` to round the requested anchor to a grid, or `snap=vertex|edge|face` with `snap_target=object` to adjust the requested translation to the nearest deterministic target point. Vertex ties use the first position, edge ties use triangle/edge order, and face snapping uses projection inside a triangle with closest-edge fallback. Snapping is evaluated in the edited node's local mesh space; target object transforms are not baked into the target mesh. Grid snapping needs no target, while vertex/edge/face snapping requires an existing `snap_target`.
+
+```powershell
+.\blender.exe op mesh transform pos=0.6,-0.6,1.4 snap=grid grid=1 --dir . --json
+.\blender.exe op mesh transform pos=0.2,0.2,0.2 snap=vertex snap_target=target --dir . --json
+```
+
+MCP exposes the same controls on `scene_op`, including `proportional`, `center`, `radius`, `falloff`, `snap`, `snap_target`, and `grid`. Invalid modes, non-finite values, empty radii, missing targets, and invalid output meshes return stable JSON errors without changing scene or history. Current limits are local-space target geometry and no vertex-group selection mask; these remain explicit parity gaps rather than silent world-space behavior.
 
 ## Skeletal rigging, pose tracks and two-bone IK (schema v9)
 
@@ -925,13 +944,19 @@ This 512×384 fixed-seed path-traced render shows an orange cube welded from a [
 
 This 512×384 fixed-seed path-traced render compares an untouched orange sphere with a blue sphere edited by the `crease` brush using linear falloff. Two fresh CLI workflows produced byte-identical scene, history, [OBJ](proof/milestone-29-sculpt-crease.obj), and PNG artifacts; a repeat render and an invalid-falloff atomicity check also passed. Render SHA-256: `3c962ffd4925c8c30876cb23e939c3c37dc6f24cd827ec7a4b30ab004115b1c6`; scene SHA-256: `6796c430c6c74d6758b0280bee4851f5cb3dec22f2747043f89ff6da032d5d40`. The reproducible input is [proof/milestone-29-sculpt-crease.scene.json](proof/milestone-29-sculpt-crease.scene.json), with comparisons in [the verification manifest](proof/milestone-29-verification.json). Blood checks pass with 558/558 tests, and the crease MCP integration verifies two independent workflows, exact bytes, and atomic errors.
 
+### Milestone 30 proof
+
+![Proportional editing and grid snapping proof](proof/milestone-30-proportional.png)
+
+This 512×384 fixed-seed path-traced render shows an unchanged orange baseline, a non-uniformly deformed blue cube using corner-centered linear proportional falloff, and a green cube snapped to a 0.5-unit grid. Two fresh CLI workflows produced byte-identical scene, history, [OBJ](proof/milestone-30-proportional.obj), and PNG artifacts; repeat rendering and invalid-snap atomicity checks passed. Render SHA-256: `bbaebcdd18d51461d570b23a434f42071174348fe724906fec05c2534c33a3cd`; scene SHA-256: `37085c297eb55255a4d788deebf1995cf0a4e61dfaff7d03ef134ef727df6fff`. The reproducible input is [proof/milestone-30-proportional.scene.json](proof/milestone-30-proportional.scene.json), with comparisons in [the verification manifest](proof/milestone-30-verification.json). Blood checks pass with 563/563 tests, and the proportional MCP integration verifies two independent workflows, modelling post-processing, all four snap modes, and atomic errors.
+
 ## Verbs
 
 | Verb | Purpose |
 |---|---|
 | `new` | Create an empty scene |
 | `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus`, `curve`, `text` or `metaball` (torus takes `--major-radius`/`--minor-radius`, `--segments`, `--rings`), with optional TRS, truecolor, PBR/refractive materials and PNG albedo/normal/bump texture controls |
-| `op <target> <op>` | `transform`, `extrude`, `solidify`, `subdivide`, `subsurface`, `decimate`, `knife`, `loopcut`, `bevel`, `weld`, `fill_holes`, `uv`, `material`, `color` or `boolean`; `weld` accepts `epsilon`, `uv` accepts `mode`/`axis`, `material` accepts PBR/refraction and PNG texture options, and `boolean` accepts `mode`, `with`, `resolution` |
+| `op <target> <op>` | `transform`, `proportional`, `extrude`, `solidify`, `subdivide`, `subsurface`, `decimate`, `knife`, `loopcut`, `bevel`, `weld`, `fill_holes`, `uv`, `material`, `color` or `boolean`; proportional edits accept `center`/`radius`/`falloff`, transforms accept `snap`/`snap_target`/`grid`, `weld` accepts `epsilon`, `uv` accepts `mode`/`axis`, `material` accepts PBR/refraction and PNG texture options, and `boolean` accepts `mode`, `with`, `resolution` |
 | `import <file>` | Import OBJ, ASCII PLY, ASCII/binary STL, glTF 2.0 with embedded buffers, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian BLEND classic mesh data with atomic undoable additions |
 | `light` | Set directional light name, direction, intensity, truecolor and shadows |
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
@@ -1055,6 +1080,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Collaboration is local-file optimistic concurrency for full scenes, not live sessions, CRDTs, or field-level merges; a crashed publisher can leave `.lock` behind for manual removal after confirming no publisher is active.
 - Plugins are declarative RPC aliases, not native add-ons or an OS sandbox; trusted local manifests can still perform their explicitly allowed scene/render/collab writes, and registry editors can change fixed params within those allowlists.
 - `perf-render` is CPU-only, uses an independent-pixel sample sequence rather than the legacy sequential tracer, and supports one still scene without motion blur; Blood 0.0.28 exposes no GPU compute API, and intersection counters are not wall-clock benchmarks.
+- Proportional editing uses mesh-local TRS deltas and radial weights without selection masks. Snapping compares target geometry in the edited node's local space and does not bake target object transforms; world-space/parent-relative snapping remains a parity gap.
 - Mesh cleanup caps weld/hole-fill/UV inputs at 4,096 vertices and 4,096 triangles. Weld keeps the first representative and UV; hole filling uses deterministic fan triangulation rather than general concave-polygon triangulation, and UV box projection depends on the existing vertex normals.
 - PLY import accepts ASCII 1.0 only. glTF import accepts JSON 2.0 with embedded buffers, but not GLB, external buffers, sparse accessors, transforms/hierarchies, or multi-primitive meshes; binary STL imports and re-exports as deterministic ASCII STL.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
