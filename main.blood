@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op import light particle rig physics wave inspect snapshot rollback keyframe render render-layers sequence-render grease-render asset-index collab render-frame export serve proof-scene"
+const VERBS: str = "new add op import light particle rig physics wave inspect snapshot rollback keyframe render render-layers sequence-render grease-render asset-index collab plugin render-frame export serve proof-scene"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -1005,6 +1005,35 @@ fn run_collab(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with(result, cli.json, "null")
 }
 
+fn run_plugin(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = cli.opts.get("data") ?? {
+        return fail_with(.Usage, "plugin requires --data with action install, list, enable, disable, remove or invoke", cli.json, "null")
+    }
+    let data = wave_json_value(text) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let config = plugin_parse(data) catch {
+        error => return fail_with(error.kind, error.message, cli.json, "null"),
+    }
+    let outcome = plugin_execute(config, cli.dir, cli.max_tris) catch {
+        error => return fail_with(error.kind, error.message, cli.json, "null"),
+    }
+    if outcome.raw_envelope {
+        let delivered = false
+        let _reported = try {
+            emit(outcome.data)?
+            delivered = true
+        } catch {
+            std.sys.IoError { .. } => {},
+        }
+        if !delivered {
+            return ErrorKind.exit_code(.Io)
+        }
+        return if outcome.ok { 0u8 } else { 1u8 }
+    }
+    ok_with(outcome.data, cli.json, "null")
+}
+
 fn run_render_layers(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let text = cli.opts.get("data") ?? {
         return fail_with(.Usage, "render-layers requires --data with layers and optional composite", cli.json, "null")
@@ -1869,6 +1898,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_asset_index(cli)
     } else if verb == "collab" {
         run_collab(cli)
+    } else if verb == "plugin" {
+        run_plugin(cli)
     } else if verb == "keyframe" {
         run_keyframe(cli)
     } else if verb == "render-frame" {

@@ -1044,6 +1044,26 @@ server.registerTool(
 );
 
 server.registerTool(
+  "scene_plugin",
+  {
+    title: "Manage Declarative Plugins",
+    description: "Install, list, enable, disable, remove, or invoke validated local declarative plugins with explicit permissions and fixed RPC action allowlists. No native code is loaded.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ action: 'install'|'list'|'enable'|'disable'|'remove'|'invoke', name?, manifest?, action_name?, input? }"),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "plugin", { data });
+    recordActivity("plugin", res?.ok ? `Plugin ${data?.action || "list"} completed` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Plugin ${data?.action || "list"}` : "Plugin operation failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
   "scene_snapshot",
   {
     title: "Snapshot Scene",

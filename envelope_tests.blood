@@ -10,6 +10,7 @@ test "error kind codes are stable and distinct" {
     assert ErrorKind.code(.InvalidMesh) == "invalid_mesh"
     assert ErrorKind.code(.InvalidScene) == "invalid_scene"
     assert ErrorKind.code(.Conflict) == "conflict"
+    assert ErrorKind.code(.PermissionDenied) == "permission_denied"
     assert ErrorKind.code(.Io) == "io"
 }
 
@@ -21,6 +22,7 @@ test "usage errors exit 2 and everything else exits 1" {
     assert ErrorKind.exit_code(.InvalidMesh) == 1
     assert ErrorKind.exit_code(.InvalidScene) == 1
     assert ErrorKind.exit_code(.Conflict) == 1
+    assert ErrorKind.exit_code(.PermissionDenied) == 1
     assert ErrorKind.exit_code(.Io) == 1
 }
 

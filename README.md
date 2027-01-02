@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 511 tests
+   blood test      # 516 tests
    blood build     # produces blender.exe
    ```
 
@@ -82,6 +82,9 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe asset-index --data '{"root":".","out":"asset-browser","recursive":true,"width":128,"height":128}' --dir . --json
 .\blender.exe collab --data '{"action":"publish","shared":"../shared","author":"alice","operation":"op-001","base_revision":0}' --dir . --json
 .\blender.exe collab --data '{"action":"sync","shared":"../shared","author":"bob"}' --dir ../bob --json
+.\blender.exe plugin --data '{"action":"install","manifest":"plugin-manifest.json"}' --dir . --json
+.\blender.exe plugin --data '{"action":"enable","name":"studio-helpers"}' --dir . --json
+.\blender.exe plugin --data '{"action":"invoke","name":"studio-helpers","action_name":"render","input":{"out":"plugin.png"}}' --dir . --json
 .\blender.exe physics body cube1 --mass 2 --velocity 0.8,-1.5,0 --angular_velocity 0,0,35 --gravity on --restitution 0.55 --dir . --json
 .\blender.exe physics cloth cube1 --pinned 0,1,2 --gravity on --damping 0.96 --stiffness 0.65 --dir . --json
 .\blender.exe physics bake cube1 --start 0 --end 48 --dir . --json
@@ -821,6 +824,29 @@ Stale publishes, ahead locals, lock contention, hash tampering, and dirty diverg
 
 Two users converge at revision 3: Alice publishes the initial scene, Bob syncs and adds a sphere, a divergent sync preserves [both conflict scenes](proof/milestone-23-conflict.json), Bob publishes the resolved local scene, and Alice fast-forwards. The [shared state](proof/milestone-23-shared-state.json) and [final status](proof/milestone-23-status.json) have matching scene hash `30981bd600269e80fdf21fff4a220916526f194c793f3b4ab74bbc025e93bdad` with `dirty:false` and `conflict:false`. Two fresh CLI workflows produced byte-identical state, conflict report, status, scenes, and [640×420 render](proof/milestone-23-collab.png). Render SHA-256: `23d72c8cd53248f940a983bb1e41696d574b10fd229d12b70f8fe0be7b1b20eb`; shared-state SHA-256: `efa42cadd17b05034819e82ee18e830cfd0251cc1fc4e946fd8ca9d2c285729f`; conflict SHA-256: `042eb81bd2bb0441c36a577028317a5abd31181d52710406f2a6ccdfa6c9e6ac`. The reproducible final input is [proof/milestone-23-collab.scene.json](proof/milestone-23-collab.scene.json). Blood checks pass with 511/511 tests, including independent roots, stale/lock/tamper errors, dirty resolution, and RPC contracts; MCP unit tests pass 11/11, and the two-client collaboration integration verifies identical revision-3 artifacts and unchanged history.
 
+## Declarative plugin and add-on API
+
+`plugin` installs and invokes local declarative action manifests; it does not load native code, evaluate scripts, or start services. Actions are `install`, `list`, `enable`, `disable`, `remove`, and `invoke`. Installation is disabled by default and writes a canonical, name-sorted `.plugins.json` registry. List is read-only, and enable/disable/remove preserve deterministic registry bytes.
+
+```powershell
+.\blender.exe plugin --data '{"action":"install","manifest":"plugin-manifest.json"}' --dir . --json
+.\blender.exe plugin --data '{"action":"enable","name":"studio-helpers"}' --dir . --json
+.\blender.exe plugin --data '{"action":"invoke","name":"studio-helpers","action_name":"render","input":{"out":"plugin.png"}}' --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"plugin","params":{"data":{"action":"list"}}}' | .\blender.exe serve --dir .
+```
+
+MCP uses `scene_plugin` with the same `data` and `dir`. A schema-1 manifest declares `name`, `version`, optional `description`, `permissions`, and 1..16 `actions`. Each action names an existing RPC `method`, fixed `params`, one permission, and an optional input `allow` list. Input keys outside that list fail with `permission_denied`; fixed params are preserved when input is omitted. Registry round trips preserve empty allowlists.
+
+Permission groups are fixed: `scene.read` permits inspection/diff/history/list methods; `scene.write` permits validated scene editing and history methods; `render.write` permits render/sequence/grease/asset/export methods; `collab.write` permits the collaboration method. `serve`, arbitrary RPC methods, undeclared permissions, and method/permission mismatches are rejected during manifest validation and again when reading the registry. Disabled invocation and override violations also use `permission_denied`. Invoked methods keep their original result envelope and failure status rather than being double-wrapped.
+
+**Limit:** manifests are trusted local configuration, not an OS security sandbox. Allowed actions can still perform their explicit scene, file, render, export, or collaboration writes, and a local registry editor can change fixed params within the same method allowlists. The registry caps at 32 plugins, manifests at 1MiB, 16 actions per plugin, and 16 override keys per action; native dynamic libraries and arbitrary code execution are intentionally unsupported.
+
+### Milestone 24 proof
+
+![Plugin-rendered proof](proof/milestone-24-plugin.png)
+
+The [manifest](proof/milestone-24-manifest.json) creates and renders the proof scene entirely through two plugin actions. Installation first returns [disabled permission denial](proof/milestone-24-disabled.json); after enable, invocation creates the scene and [640×420 render](proof/milestone-24-plugin.png), an unapproved width override returns [permission_denied](proof/milestone-24-denied.json), and [list](proof/milestone-24-list.json) reports the enabled actions. Two fresh CLI workflows produced byte-identical [registry](proof/milestone-24-registry.json), scene, responses, and PNG. Render SHA-256: `65aaf301a50df2a923bd530657219e1fc57ee2a8f6964058d2d6981576fe7254`; registry SHA-256: `b83993d0be0405d9c1e1e57dd5352f638fbeb42198d2e831cab93209f914e6c3`; scene SHA-256: `58a5ff61c2aca1a2b77236384ed756a013504e275111d8bdd249a5c9709b13cf`. The final input is [proof/milestone-24-plugin.scene.json](proof/milestone-24-plugin.scene.json). Blood checks pass with 516/516 tests, including manifest/registry validation, lifecycle determinism, fixed params, overrides, raw method errors, and RPC contracts; MCP unit tests pass 11/11, and the plugin integration verifies independent bytes, disabled defaults, denials, and removal.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -844,6 +870,7 @@ Two users converge at revision 3: Alice publishes the initial scene, Bob syncs a
 | `grease-render` | Render keyframed 2D strokes with linear/smoothstep easing, round caps, opacity, and transparent/color/current-scene backgrounds to numbered PNGs and a portable JSON manifest |
 | `asset-index` | Recursively index scene/OBJ/FBX/USD/BLEND/PNG assets with SHA-256 metadata and deterministic fixed-size PNG thumbnails from one `--data` call |
 | `collab` | Publish, sync, or inspect local file-based scene collaboration with optimistic revisions, atomic shared state, and deterministic dirty-conflict preservation |
+| `plugin` | Install, list, enable, disable, remove, or invoke declarative local plugins with validated manifests, explicit permissions, and fixed RPC action allowlists |
 | `render-frame <frame>` | Sample animation tracks, rig poses, physics, and particle ages, then render without mutating scene or history; path mode also supports five-tap motion blur |
 | `export` | Write deterministic OBJ, embedded-buffer glTF 2.0, ASCII PLY/STL/FBX/USDA; explicit `--format` wins, then extension |
 | `serve` | JSON-RPC over stdin/stdout |
@@ -927,6 +954,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Grease pencil supports normalized polyline strokes with round caps and linear/smoothstep keys, not pressure-sensitive brushes, fills, or Blender's full 2D animation stack; scene backgrounds are raster-only and total work is capped at 240 frames/4M pixels.
 - The asset browser indexes scene/OBJ/FBX/USD/BLEND/PNG files only, uses fixed iso previews rather than each scene's camera/HDRI, and caps scans at 64 assets/4096 entries/64MiB sources/4M thumbnail pixels; other formats are ignored.
 - Collaboration is local-file optimistic concurrency for full scenes, not live sessions, CRDTs, or field-level merges; a crashed publisher can leave `.lock` behind for manual removal after confirming no publisher is active.
+- Plugins are declarative RPC aliases, not native add-ons or an OS sandbox; trusted local manifests can still perform their explicitly allowed scene/render/collab writes, and registry editors can change fixed params within those allowlists.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
