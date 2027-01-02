@@ -482,11 +482,16 @@ pub fn scene_to_json(s: Scene) -> str {
         out.push(std.json.encode(s.extensions))
     }
     out.push(",\"nodes\":[")
+    let emitted = 0u64
     for i in 0..s.nodes.len() {
-        if i > 0 {
+        if s.nodes[i].generated {
+            continue
+        }
+        if emitted > 0 {
             out.push(",")
         }
         out.push(node_to_json(s.nodes[i]))
+        emitted += 1
     }
     out.push("]}")
     out

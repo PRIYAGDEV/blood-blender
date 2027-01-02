@@ -26,6 +26,7 @@ pub struct Node {
     pub bones: Vec<Bone> = []
     pub skin: Vec<SkinWeight> = []
     pub pose_keyframes: Vec<PoseKeyframe> = []
+    pub generated: bool = false
 }
 
 pub struct TextureAsset {

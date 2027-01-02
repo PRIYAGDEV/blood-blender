@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 432 tests
+   blood test      # 439 tests
    blood build     # produces blender.exe
    ```
 
@@ -72,6 +72,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe render-frame 12 --out path-12.png --path_tracing on --path_samples 16 --path_seed 42 --path_bounces 3 --denoise on --motion_blur on --motion_shutter 0.5 --dof_aperture 0.08 --dof_focus_distance 5 --dir . --json
 .\blender.exe particle set sparks --kind surface --target cube1 --count 64 --lifetime 48 --velocity 0,1.2,0 --gravity on --size_min 0.04 --size_max 0.12 --seed 42 --dir . --json
 .\blender.exe wave fog set --name main --density 1.1 --start 0 --end 1.2 --anisotropy 0.35 --color '#8ea9c2' --dir . --json
+.\blender.exe wave hair set --name fur --target cube1 --count 96 --length 0.75 --radius 0.018 --bend 0.45 --segments 5 --sides 4 --seed 42 --dir . --json
 .\blender.exe physics body cube1 --mass 2 --velocity 0.8,-1.5,0 --angular_velocity 0,0,35 --gravity on --restitution 0.55 --dir . --json
 .\blender.exe physics cloth cube1 --pinned 0,1,2 --gravity on --damping 0.96 --stiffness 0.65 --dir . --json
 .\blender.exe physics bake cube1 --start 0 --end 48 --dir . --json
@@ -507,6 +508,25 @@ MCP exposes the same operation as `scene_wave` with `{ feature: "fog", action: "
 
 This 640×420 SSAA 2 perspective ACES render uses one CLI `wave fog set` call. Two fresh CLI/RPC workflows and a same-directory repeat produced byte-identical scene JSON and PNG. PNG SHA-256: `40e754a84425051967e0b802f1944f31d8c1d9f662917a8bacb77658cb0c99d8`; scene SHA-256: `2846938b7a9f1bb46db574315a732db0a3a64af90eb4b4847edb5005096d9166`. The reproducible input is [proof/milestone-10-fog.scene.json](proof/milestone-10-fog.scene.json). Blood checks pass with 432/432 tests; MCP unit tests pass 11/11, and the fog MCP integration verifies extension round trips, deterministic renders and atomic errors.
 
+## Deterministic hair and fur
+
+`wave hair set` roots a fixed-seed set of solid tube strands on triangles of a target mesh. One call accepts `target`, `count` (1..256), `length` (0..20), `radius` (0..0.5), `bend` (-4..4), `segments` (1..16), `sides` (3..8), `seed`, and an optional named `material`; an empty material inherits the target's material. Roots use deterministic triangle/barycentric sampling, and strand frames, taper, bend, caps, normals, and UVs are generated in fixed index order.
+
+```powershell
+.\blender.exe wave hair set --name fur --target skin --count 96 --length 0.75 --radius 0.018 --bend 0.45 --segments 5 --sides 4 --seed 42 --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"wave","params":{"feature":"hair","action":"set","name":"fur","data":{"target":"skin","count":96,"length":0.75,"radius":0.018,"bend":0.45,"segments":5,"sides":4,"seed":42}}}' | .\blender.exe serve --dir .
+```
+
+MCP uses `scene_wave` with `feature: "hair"` and the same `data`. Generated nodes are runtime-only: scene.json stores the compact extension, not duplicate strand meshes. Scene loading regenerates current strands for inspect, editing and rendering, so target transform/pose edits cannot leave stale saved hair. Delete removes both the extension and its runtime node. Missing targets/materials, name conflicts, invalid ranges and budget overflows are atomic JSON errors.
+
+**Limit:** strands are capped solid tubes with deterministic bend, not artist-groomed curves, hair dynamics, or per-strand physical simulation.
+
+### Milestone 11 proof
+
+![Deterministic hair and fur proof](proof/milestone-11-hair.png)
+
+This 640×420 SSAA 2 perspective ACES render compares 96 seeded strands on the left sphere with an ungaired sphere on the right. Two fresh CLI/RPC workflows and a repeat render produced byte-identical compact scene JSON and PNG. PNG SHA-256: `4486b93d300821672f245c3f7bcc191a32f205be32f31f23b0dbc1d9aaf91eaf`; scene SHA-256: `9c11e37f5ae5b2a8197dd1223f523d04fdec54e3926312d3e0d7f295a4a46b30`. The reproducible input is [proof/milestone-11-hair.scene.json](proof/milestone-11-hair.scene.json). Blood checks pass with 439/439 tests; MCP unit tests pass 11/11, and the hair MCP integration verifies 512 triangles in its smaller fixture, compact persistence, deterministic renders and atomic errors.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -519,7 +539,7 @@ This 640×420 SSAA 2 perspective ACES render uses one CLI `wave fog set` call. T
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
 | `physics body\|cloth\|bake <node>` | Configure fixed-step rigid bodies or pinned cloth, or bake a rigid body to linear transform keyframes |
-| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog` with deterministic screen-space density, range, anisotropy and color controls |
+| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently deterministic screen-space `fog` and seeded surface-rooted `hair`/`fur` tube strands |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
@@ -595,6 +615,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 ## Known limitations
 
 - Fog is a normalized screen-space approximation, not depth-buffered participating media with light scattering.
+- Hair/fur uses capped deterministic tube strands, not groomed curves or hair dynamics.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.

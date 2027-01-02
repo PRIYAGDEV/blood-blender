@@ -325,7 +325,10 @@ fn load_scene(dir: str, max_tris: u64) -> Scene needs { std.sys.Fs } fails { Sce
         return Scene.new(max_tris)
     }
     let text = std.sys.Fs.read_text(path)?
-    scene_from_json(text)?
+    let loaded = scene_from_json(text)?
+    wave_prepare_scene(loaded, 0) catch {
+        _ => fail .NotFound { name: "invalid wave extension" },
+    }
 }
 
 fn load_scene_ok(dir: str, max_tris: u64) -> Option<Scene> needs { std.sys.Fs } {

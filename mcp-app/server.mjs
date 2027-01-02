@@ -976,9 +976,9 @@ server.registerTool(
   "scene_wave",
   {
     title: "Deterministic Feature Wave",
-    description: "Set, list, or delete a versioned scene extension. Currently supports fog with density, normalized start/end, anisotropy, and color; additional features use the same atomic CLI/RPC/MCP route.",
+    description: "Set, list, or delete a versioned scene extension. Supports deterministic screen-space fog and seeded surface-rooted hair/fur tube strands; additional features use the same atomic CLI/RPC/MCP route.",
     inputSchema: {
-      feature: z.enum(["fog"]),
+      feature: z.enum(["fog", "hair"]),
       action: z.enum(["set", "list", "delete"]).default("list"),
       name: z.string().optional(),
       data: z.record(z.any()).optional(),
@@ -988,7 +988,9 @@ server.registerTool(
   },
   async ({ feature, action, name, data, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
-    const params = { feature, action, name: name || feature };
+    const params = { feature, action };
+    if (name) params.name = name;
+    else if (action !== "list") params.name = feature;
     if (data !== undefined) params.data = data;
     const res = await client.call(targetDir, "wave", params);
     recordActivity(feature, res?.ok ? `${feature} ${action}` : res?.error?.message || "failed", Boolean(res?.ok));

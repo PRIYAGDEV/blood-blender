@@ -1,0 +1,274 @@
+namespace blender
+
+pub const HAIR_MAX_COUNT: u64 = 256
+pub const HAIR_MAX_SEGMENTS: u64 = 16
+pub const HAIR_MAX_SIDES: u64 = 8
+
+pub struct HairSettings {
+    pub name: str
+    pub target: str
+    pub count: u64
+    pub length: f64
+    pub radius: f64
+    pub bend: f64
+    pub segments: u64
+    pub sides: u64
+    pub seed: u64
+    pub material: str
+}
+
+fn hair_invalid(message: str) -> WaveError {
+    wave_invalid(message)
+}
+
+@overflow(wrap)
+fn hair_random(state: u64) -> (u64, u64) {
+    let current = state
+    current ^= current >> 12
+    current ^= current << 25
+    current ^= current >> 27
+    let value = current * 2685821657736338717u64
+    (current, value)
+}
+
+fn hair_unit(state: u64) -> (u64, f64) {
+    let next = hair_random(state)
+    let value = (next.1 >> 11).to_f64() / 9007199254740992.0
+    (next.0, value)
+}
+
+fn hair_vector(world: Mat4, value: Vec3) -> Vec3 {
+    Vec3 {
+        x: world.m[0] * value.x + world.m[1] * value.y + world.m[2] * value.z
+        y: world.m[4] * value.x + world.m[5] * value.y + world.m[6] * value.z
+        z: world.m[8] * value.x + world.m[9] * value.y + world.m[10] * value.z
+    }.normalized()
+}
+
+pub fn hair_settings(s: Scene, name: str, data: std.json.Value) -> HairSettings fails { WaveError } {
+    if !data.is_object() {
+        fail hair_invalid("hair data must be an object")
+    }
+    let target = wave_string(data, "target", "")?
+    if target.is_empty() {
+        fail hair_invalid("hair target is required")
+    }
+    if target == name {
+        fail hair_invalid("hair target must differ from the generated node name")
+    }
+    let target_index = s.find(target) ?? {
+        fail WaveError.NotFound { message: "hair target '$target' was not found" }
+    }
+    if s.nodes[target_index].mesh.triangles.is_empty() {
+        fail hair_invalid("hair target '$target' has no triangles")
+    }
+    let count = wave_u64(data, "count", 64)?
+    let segments = wave_u64(data, "segments", 6)?
+    let sides = wave_u64(data, "sides", 5)?
+    let length = wave_number(data, "length", 0.8)?
+    let radius = wave_number(data, "radius", 0.02)?
+    let bend = wave_number(data, "bend", 0.35)?
+    let seed = wave_u64(data, "seed", 1)?
+    let material = wave_string(data, "material", "")?
+    if count == 0 || count > HAIR_MAX_COUNT {
+        fail hair_invalid("hair count must be between 1 and $HAIR_MAX_COUNT")
+    }
+    if segments == 0 || segments > HAIR_MAX_SEGMENTS {
+        fail hair_invalid("hair segments must be between 1 and $HAIR_MAX_SEGMENTS")
+    }
+    if sides < 3 || sides > HAIR_MAX_SIDES {
+        fail hair_invalid("hair sides must be between 3 and $HAIR_MAX_SIDES")
+    }
+    if length <= 0.0 || length > 20.0 {
+        fail hair_invalid("hair length must be greater than 0 and at most 20")
+    }
+    if radius <= 0.0 || radius > 0.5 {
+        fail hair_invalid("hair radius must be greater than 0 and at most 0.5")
+    }
+    if bend < -4.0 || bend > 4.0 {
+        fail hair_invalid("hair bend must be between -4 and 4")
+    }
+    if material != "" && s.find_material(material).is_none() {
+        fail WaveError.NotFound { message: "hair material '$material' was not found" }
+    }
+    HairSettings { name: name.clone(), target, count, length, radius, bend, segments, sides, seed, material }
+}
+
+fn hair_canonical(settings: HairSettings) -> std.json.Value fails { WaveError } {
+    let target = json_escape(settings.target)
+    let material = json_escape(settings.material)
+    let length = format_f64(settings.length)
+    let radius = format_f64(settings.radius)
+    let bend = format_f64(settings.bend)
+    let count = settings.count
+    let segments = settings.segments
+    let sides = settings.sides
+    let seed = settings.seed
+    wave_json_value("{\"target\":\"$target\",\"count\":$count,\"length\":$length,\"radius\":$radius,\"bend\":$bend,\"segments\":$segments,\"sides\":$sides,\"seed\":$seed,\"material\":\"$material\"}")?
+}
+
+fn hair_install_node(move s: Scene, node: Node, replacing: bool) -> Scene fails { WaveError } {
+    if s.find(node.name.clone()) is .Some(index) {
+        if !replacing {
+            fail hair_invalid("hair node name '${node.name}' already exists")
+        }
+        let previous = s.nodes[index].mesh.triangle_count()
+        let wanted = s.total_tris() - previous + node.mesh.triangle_count()
+        if wanted > s.max_tris {
+            fail WaveError.BudgetExceeded { wanted, cap: s.max_tris }
+        }
+        s.nodes[index] = node.clone()
+        return s
+    }
+    let wanted = s.total_tris() + node.mesh.triangle_count()
+    if wanted > s.max_tris {
+        fail WaveError.BudgetExceeded { wanted, cap: s.max_tris }
+    }
+    let _ = s.nodes.push(move node.clone())
+    s
+}
+
+pub fn hair_build_node(s: Scene, settings: HairSettings) -> Node fails { WaveError } {
+    let target_index = s.find(settings.target) ?? {
+        fail WaveError.NotFound { message: "hair target '${settings.target}' was not found" }
+    }
+    let target = s.nodes[target_index].clone()
+    let world = s.world_transform(settings.target) catch {
+        _ => fail hair_invalid("could not resolve hair target transform")
+    }
+    let triangles_per_strand = settings.sides * (2u64 * settings.segments + 2u64)
+    let projected = settings.count * triangles_per_strand
+    if projected > s.max_tris {
+        fail WaveError.BudgetExceeded { wanted: projected, cap: s.max_tris }
+    }
+    let mesh = IndexedMesh.empty()
+    mesh.material_id = target.mesh.material_id
+    let state = settings.seed
+    for strand in 0..settings.count {
+        let pick = hair_unit(state)
+        let triangle_index = (pick.1 * target.mesh.triangles.len().to_f64()).to_u64()
+        let triangle_index = std.num.clamp(triangle_index, 0u64, target.mesh.triangles.len() - 1)
+        let first = hair_unit(pick.0)
+        let second = hair_unit(first.0)
+        let phase = hair_unit(second.0)
+        state = phase.0
+        let u = first.1
+        let v = second.1
+        let su = if u + v > 1.0 { 1.0 - u } else { u }
+        let sv = if u + v > 1.0 { 1.0 - v } else { v }
+        let sw = 1.0 - su - sv
+        let tri = target.mesh.triangles[triangle_index]
+        let ia = tri.a.to_u64()
+        let ib = tri.b.to_u64()
+        let ic = tri.c.to_u64()
+        let local_root = target.mesh.positions[ia].scale(sw).add(target.mesh.positions[ib].scale(su)).add(target.mesh.positions[ic].scale(sv))
+        let local_normal = target.mesh.normals[ia].scale(sw).add(target.mesh.normals[ib].scale(su)).add(target.mesh.normals[ic].scale(sv)).normalized()
+        let root = world.transform_point(local_root)
+        let normal = hair_vector(world, local_normal)
+        let helper = if std.f64.abs(normal.y) < 0.9 {
+            Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        } else {
+            Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        }
+        let tangent = normal.cross(helper).normalized()
+        let bitangent = normal.cross(tangent).normalized()
+        let base = mesh.positions.len().to_u32()
+        for segment in 0..settings.segments + 1u64 {
+            let t = segment.to_f64() / settings.segments.to_f64()
+            let center = root.add(normal.scale(settings.length * t))
+                .add(tangent.scale(settings.bend * settings.length * t * t))
+                .add(bitangent.scale(std.f64.sin(phase.1 * std.f64.TAU + t * std.f64.PI) * 0.08 * settings.length * t))
+            let ring_radius = settings.radius * (1.0 - 0.9 * t)
+            for side in 0..settings.sides {
+                let angle = side.to_f64() * std.f64.TAU / settings.sides.to_f64()
+                let offset = tangent.scale(std.f64.cos(angle) * ring_radius).add(bitangent.scale(std.f64.sin(angle) * ring_radius))
+                let _ = mesh.positions.push(move center.add(offset))
+                let _ = mesh.normals.push(move normal)
+                let _ = mesh.uvs.push(Vec3 { x: side.to_f64() / settings.sides.to_f64(), y: t, z: 0.0 })
+            }
+        }
+        for segment in 0..settings.segments {
+            for side in 0..settings.sides {
+                let next = (side + 1u64) % settings.sides
+                let a = base + (segment * settings.sides + side).to_u32()
+                let b = base + (segment * settings.sides + next).to_u32()
+                let c = base + ((segment + 1u64) * settings.sides + next).to_u32()
+                let d = base + ((segment + 1u64) * settings.sides + side).to_u32()
+                let _ = mesh.triangles.push(Triangle { a, b, c })
+                let _ = mesh.triangles.push(Triangle { a: a, b: c, c: d })
+            }
+        }
+        let root_center = mesh.positions.len().to_u32()
+        let _ = mesh.positions.push(move root)
+        let _ = mesh.normals.push(move normal.scale(-1.0))
+        let _ = mesh.uvs.push(Vec3 { x: 0.5, y: 0.0, z: 0.0 })
+        let last_ring = base + (settings.segments * settings.sides).to_u32()
+        let tip_center_value = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        for side in 0..settings.sides {
+            tip_center_value = tip_center_value.add(mesh.positions[last_ring.to_u64() + side])
+        }
+        tip_center_value = tip_center_value.scale(1.0 / settings.sides.to_f64())
+        let tip_center = mesh.positions.len().to_u32()
+        let _ = mesh.positions.push(move tip_center_value)
+        let _ = mesh.normals.push(move normal)
+        let _ = mesh.uvs.push(Vec3 { x: 0.5, y: 1.0, z: 0.0 })
+        for side in 0..settings.sides {
+            let next = (side + 1u64) % settings.sides
+            let root_a = base + side.to_u32()
+            let root_b = base + next.to_u32()
+            let tip_a = last_ring + side.to_u32()
+            let tip_b = last_ring + next.to_u32()
+            let _ = mesh.triangles.push(Triangle { a: root_center, b: root_b, c: root_a })
+            let _ = mesh.triangles.push(Triangle { a: tip_center, b: tip_a, c: tip_b })
+        }
+        let _ = strand
+    }
+    mesh.recompute_normals()
+    mesh.validate() catch {
+        _ => fail hair_invalid("hair generated an invalid strand mesh")
+    }
+    let material = if settings.material != "" {
+        Option<str>.Some(settings.material.clone())
+    } else {
+        target.material.clone()
+    }
+    Node {
+        name: settings.name.clone()
+        parent: .None
+        transform: Transform {
+            pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        }
+        mesh
+        material
+        generated: true
+    }
+}
+
+pub fn hair_regenerate(move s: Scene, name: str, data: std.json.Value) -> Scene fails { WaveError } {
+    let settings = hair_settings(s, name, data)?
+    let node = hair_build_node(s, settings)?
+    hair_install_node(move s, node, true)?
+}
+
+pub fn hair_set(move s: Scene, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
+    wave_validate_name(name)?
+    let settings = hair_settings(s, name.clone(), data)?
+    let canonical = hair_canonical(settings.clone())?
+    let node = hair_build_node(s, settings)?
+    let replacing = wave_find(s, "hair", name.clone()).is_some()
+    let updated = hair_install_node(move s, node, replacing)?
+    let extension = WaveExtension { feature: "hair", name: name.clone(), data: canonical }
+    let updated = wave_upsert(move updated, extension.clone())?
+    WaveOutcome { scene: updated, result: std.json.encode(extension), changed: true }
+}
+
+pub fn hair_remove_node(move s: Scene, name: str) -> Scene fails { WaveError } {
+    if s.find(name) is .Some(index) {
+        let _ = s.nodes.remove(index) catch {
+            _ => fail WaveError.NotFound { message: "could not remove hair node '$name'" }
+        }
+    }
+    s
+}

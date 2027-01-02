@@ -183,11 +183,17 @@ pub fn wave_apply(move s: Scene, feature: str, action: str, name: str, data: std
         if feature == "fog" {
             return wave_fog_set(move s, name, data)?
         }
-        fail wave_invalid("unknown wave feature '$feature'; expected fog")
+        if feature == "hair" {
+            return hair_set(move s, name, data)?
+        }
+        fail wave_invalid("unknown wave feature '$feature'; expected fog or hair")
     }
     if action == "delete" {
         let index = wave_find(s, feature, name) ?? {
             fail WaveError.NotFound { message: "no $feature extension named '$name'" }
+        }
+        if feature == "hair" {
+            s = hair_remove_node(move s, name)?
         }
         let _ = s.extensions.remove(index) catch {
             _ => fail WaveError.NotFound { message: "no $feature extension named '$name'" }
@@ -238,6 +244,13 @@ fn wave_fog(move pixels: Vec<u8>, width: u32, height: u32, data: std.json.Value)
 }
 
 pub fn wave_prepare_scene(move s: Scene, frame: u64) -> Scene fails { WaveError } {
+    let extensions = s.extensions.clone()
+    for i in 0..extensions.len() {
+        let extension = extensions[i].clone()
+        if extension.feature == "hair" {
+            s = hair_regenerate(move s, extension.name, extension.data)?
+        }
+    }
     let _ = frame
     s
 }
