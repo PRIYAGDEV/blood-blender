@@ -37,10 +37,11 @@ pub fn color_to_id(raw: str) -> u32 fails { MaterialError } {
         }
         hex = hex * 16u64 + nib.to_u64()
     }
-    // 0 keeps meaning "no colour", so pure black use the palette fallback.
-    if hex == 0u64 {
-        return 0u32
-    }
+    // No black special-case: black is a real colour (#000000 -> 16777216, i.e.
+    // rgb 0 with the base tag set). Returning 0 for black conflated it with
+    // "no colour", so `--ground_color '#000000'` decoded back through
+    // id_to_vec3's palette fallback as `#96aecd`. Id 0 stays reserved for
+    // "material has no explicit colour" (see resolved_material).
     16777216u32 + hex.to_u32()
 }
 

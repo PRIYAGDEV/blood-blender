@@ -109,7 +109,52 @@ test "default options keep the legacy lighting defaults" {
     assert options.shadow_radius == SHADOW_DEFAULT_RADIUS
     assert options.shadow_bias == SHADOW_DEFAULT_BIAS_TEXELS
     assert options.sky_color == WHITE_COLOR_ID
-    assert options.ground_color == 0u32
+    assert options.ground_color == BLACK_COLOR_ID
+}
+
+/// The colour ids must survive a decode. Writing a bare rgb (no +16777216 tag)
+/// silently falls through to `id_to_vec3`'s palette fallback, which is how this
+/// shipped with a black "white sky" and a pale-blue "black ground". These
+/// round-trips are the test that would have caught it.
+test "ambient colour ids decode to the colours they name" {
+    assert id_to_color(WHITE_COLOR_ID) == "#ffffff"
+    assert id_to_color(BLACK_COLOR_ID) == "#000000"
+    let white = id_to_vec3(WHITE_COLOR_ID)
+    assert white.x == 1.0
+    assert white.y == 1.0
+    assert white.z == 1.0
+    let black = id_to_vec3(BLACK_COLOR_ID)
+    assert black.x == 0.0
+    assert black.y == 0.0
+    assert black.z == 0.0
+    // The default pair must sum to (1,1,1), so a vertical face gets a 0.5 grey
+    // fill and the fill genuinely arrives from the sky above and the ground
+    // below rather than both from one side.
+    assert white.x + black.x == 1.0
+    assert white.y + black.y == 1.0
+    assert white.z + black.z == 1.0
+}
+
+test "quality preset colour ids decode to the colours they name" {
+    let preset = quality_render_options()
+    assert id_to_color(preset.sky_color) == "#99ccff"
+    assert id_to_color(preset.ground_color) == "#656565"
+    // And they are not accidentally the palette fallback.
+    assert preset.sky_color >= 16777216u32
+    assert preset.ground_color >= 16777216u32
+}
+
+test "pure black round trips through the packed id" {
+    // Black is a real colour, not the "no colour" sentinel (0). `--ground_color
+    // '#000000'` must decode back to #000000, not to a palette colour.
+    let black = color_to_id("#000000") catch { MaterialError.Invalid { .. } => 0u32 }
+    assert black == BLACK_COLOR_ID
+    assert id_to_color(black) == "#000000"
+    let vec = color_to_vec3("#000000") catch { MaterialError.Invalid { .. } => Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+    assert vec.x == 0.0 && vec.y == 0.0 && vec.z == 0.0
+    // White still round trips too.
+    let white = color_to_id("#ffffff") catch { MaterialError.Invalid { .. } => 0u32 }
+    assert white == WHITE_COLOR_ID
 }
 
 test "hemisphere ambient lifts shadowed sides above black" {

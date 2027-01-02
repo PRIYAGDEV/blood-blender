@@ -55,7 +55,7 @@ pub struct SceneSettings {
     pub shadow_radius: f64 = SHADOW_DEFAULT_RADIUS
     pub ambient_intensity: f64 = 0.18
     pub sky_color: u32 = WHITE_COLOR_ID
-    pub ground_color: u32 = 0u32
+    pub ground_color: u32 = BLACK_COLOR_ID
     pub exposure: f64 = 1.0
     pub tone_map: ToneMap = .Fiction
     pub shadow_bias: f64 = SHADOW_DEFAULT_BIAS_TEXELS
@@ -78,7 +78,7 @@ pub fn default_scene_settings() -> SceneSettings {
         shadow_radius: SHADOW_DEFAULT_RADIUS
         ambient_intensity: 0.18
         sky_color: WHITE_COLOR_ID
-        ground_color: 0u32
+        ground_color: BLACK_COLOR_ID
         exposure: 1.0
         tone_map: .Fiction
         shadow_bias: SHADOW_DEFAULT_BIAS_TEXELS

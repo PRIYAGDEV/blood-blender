@@ -21,7 +21,7 @@ const BACKGROUND_B: u8 = 36u8
     /// Hemisphere ambient scale. 0.18 is the legacy constant.
     pub ambient_intensity: f64 = 0.18
     pub sky_color: u32 = 16777215u32
-    pub ground_color: u32 = 0u32
+    pub ground_color: u32 = BLACK_COLOR_ID
     pub exposure: f64 = 1.0
     pub tone_map: ToneMap = .Fiction
     /// Normal offset of the shadow lookup, in texels.
@@ -32,9 +32,21 @@ const BACKGROUND_B: u8 = 36u8
     pub legacy_lighting: bool = true
 }
 
-/// Packed id of pure white, the only id `color_to_id` produces for #ffffff.
-/// Every default that means "no tint" uses this one constant.
-pub const WHITE_COLOR_ID: u32 = 16777216u32
+/// Packed id of pure white: the base tag plus rgb 0xFFFFFF.
+///
+/// The base is required. `color_to_id` returns `16777216 + rgb`, so bare
+/// `16777216` is rgb 0, i.e. BLACK -- writing the constant without the base is
+/// what previously made the default "white sky" decode to `#000000`.
+pub const WHITE_COLOR_ID: u32 = 16777216u32 + 16777215u32
+
+/// Packed id of pure black: the base tag plus rgb 0.
+///
+/// Not 0u32. Id 0 is reserved for "this material has no explicit colour"
+/// (see resolved_material), and id_to_vec3(0) returns a palette colour rather
+/// than black. That reservation is exactly why an earlier revision shipped a
+/// pale-blue "black ground" and a black "white sky".
+pub const BLACK_COLOR_ID: u32 = 16777216u32 + 0u32
+
 
 /// The legacy defaults. `legacy_lighting` is on, so a caller that only sets
 /// `shadows` and `ssaa` gets exactly the bytes this kernel produced before the
@@ -46,7 +58,7 @@ pub fn default_render_options() -> RenderOptions {
         shadow_radius: SHADOW_DEFAULT_RADIUS
         ambient_intensity: 0.18
         sky_color: WHITE_COLOR_ID
-        ground_color: 0u32
+        ground_color: BLACK_COLOR_ID
         exposure: 1.0
         tone_map: .Fiction
         shadow_bias: SHADOW_DEFAULT_BIAS_TEXELS

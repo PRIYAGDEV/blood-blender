@@ -6,11 +6,19 @@ namespace blender
 // Every knob here is a pure function of its arguments plus RenderOptions, so the
 // same scene and options always produce the same bytes. No clocks, no RNG.
 //
-// Referenced colours: the defaults keep `sky_color` + `ground_color` summing to
-// exactly (1, 1, 1) on every channel. With `ambient_intensity` 0.18 and
+// Referenced colours: the packed-id defaults are `sky_color = WHITE_COLOR_ID`
+// (16777216 + 0xFFFFFF, which decodes to #ffffff) and `ground_color = 0x000000`
+// packed the same way (16777216 + 0, which decodes to #000000). Those two sum to
+// exactly (1, 1, 1) on every channel, so a vertical face sees a 0.5 grey fill and
+// a horizontal one sees either the sky or the ground -- the brief's "sky colour
+// from above, ground colour from below". With `ambient_intensity` 0.18 and
 // `tone_map` fiction this makes the legacy (`self.ambient = 0.18`) render
-// reproducible to the byte when the ambient option is switched off in
+// reproducible when the ambient option is switched off in
 // `shade_surface_with_options`, which is what RenderOptions.legacy_lighting does.
+//
+// Ids must be written as `16777216 + rgb`. Bare rgb omits the tag bit and decodes
+// through `id_to_vec3`'s palette fallback instead, which is how an earlier
+// revision ended up with a black "white sky" and a pale-blue "black ground".
 
 const SHADING_AMBIENT: f64 = 0.18
 const SHADING_DEPTH_TINT: f64 = 0.12
@@ -126,8 +134,11 @@ pub fn quality_render_options() -> RenderOptions {
         ssaa: defaults.ssaa
         shadow_radius: SHADOW_DEFAULT_RADIUS
         ambient_intensity: 0.22
-        sky_color: 10079487u32
-        ground_color: 6645093u32
+        // Written as base + rgb so the base can never be dropped again. Bare
+        // 0x99ccff would be rgb 0x99ccff read WITHOUT the tag, which decodes via
+        // the palette fallback to #b4b6e2.
+        sky_color: 16777216u32 + 10079487u32
+        ground_color: 16777216u32 + 6645093u32
         exposure: 1.0
         tone_map: .Aces
         shadow_bias: SHADOW_DEFAULT_BIAS_TEXELS
