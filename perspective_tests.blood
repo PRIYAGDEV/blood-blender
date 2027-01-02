@@ -503,3 +503,19 @@ fn animated_perspective_scene() -> Scene fails { SceneError, MeshError, MotionEr
     // A second keyframe at frame 20 moves the cube, so frames differ.
     motion_set_keyframe(move with_key, "spin", 20u64, raster_transform(1.5, 2.0, 0.0), Option<str>.None, Option<str>.None)?
 }
+
+test "perspective alpha zero material draws nothing" {
+    let camera = perspective_at(Vec3 { x: 6.0, y: 4.0, z: 6.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 45.0, 0.0)?
+    let image = render_perspective(alpha_scene(0.0)?, camera, 64u32, 64u32, quality_options(false, 1u32))?
+    assert non_background_count(image) == 0
+}
+
+test "perspective alpha half blends and stays deterministic" {
+    let camera = perspective_at(Vec3 { x: 6.0, y: 4.0, z: 6.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 45.0, 0.0)?
+    let half = render_perspective(alpha_scene(0.5)?, camera, 64u32, 64u32, quality_options(false, 1u32))?
+    let half_again = render_perspective(alpha_scene(0.5)?, camera, 64u32, 64u32, quality_options(false, 1u32))?
+    let solid = render_perspective(alpha_scene(1.0)?, camera, 64u32, 64u32, quality_options(false, 1u32))?
+    assert same_bytes(half.pixels, half_again.pixels)
+    assert !same_bytes(half.pixels, solid.pixels)
+    assert non_background_count(half) > 0
+}

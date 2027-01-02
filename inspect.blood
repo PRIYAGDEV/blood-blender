@@ -152,6 +152,47 @@ fn inspect_push_report(move out: str, r: InspectReport) -> str {
     out
 }
 
+// One agent-facing warning record. Codes are stable strings an agent can branch
+// on without parsing prose; `node` names the offending node, or null for a
+// scene-level warning. Order is the caller's walk order, so output is stable.
+fn inspect_add_warning(move out: str, count: u64, code: str, node: Option<str>) -> str {
+    if count > 0 {
+        out.push(",")
+    }
+    out.push("{\"code\":")
+    out = inspect_push_name(move out, code)
+    out.push(",\"node\":")
+    match node {
+        .Some(name) => {
+            out = inspect_push_name(move out, name)
+        },
+        .None => {
+            out.push("null")
+        },
+    }
+    out.push("}")
+    out
+}
+
+// Topology warnings for one report, shared by mesh and scene reports. A mesh
+// that is not watertight is not also flagged non-manifold: the open boundary
+// is the actionable fact, and duplicate codes would only add noise.
+fn inspect_topology_warnings(move out: str, count: u64, r: InspectReport, node: Option<str>) -> (str, u64) {
+    let total = count
+    if !r.watertight {
+        out = inspect_add_warning(move out, total, "not_watertight", node.clone())
+        total += 1
+    } else if !r.manifold {
+        out = inspect_add_warning(move out, total, "non_manifold", node.clone())
+        total += 1
+    }
+    if r.watertight && !r.oriented {
+        out = inspect_add_warning(move out, total, "not_oriented", node)
+        total += 1
+    }
+    (out, total)
+}
+
 // JSON for one mesh. Field order is fixed here, integers print as integers, and
 // the only floats are the bounds, which go through format_f64 like every other
 // number this package writes, so repeated runs are byte-identical.
@@ -168,8 +209,12 @@ pub fn mesh_report_json(m: IndexedMesh) -> str {
     out.push(",\"bounds\":{\"min_x\":$min_x,\"min_y\":$min_y,\"min_z\":$min_z")
     out.push(",\"max_x\":$max_x,\"max_y\":$max_y,\"max_z\":$max_z}")
     out.push(",\"flags\":")
-    out = inspect_push_report(move out, describe(m))
-    out.push("}")
+    let report = describe(m)
+    out = inspect_push_report(move out, report)
+    out.push(",\"warnings\":[")
+    let warned = inspect_topology_warnings(move out, 0, report, .None)
+    out = warned.0
+    out.push("]}")
     out
 }
 
@@ -239,6 +284,35 @@ pub fn scene_report_json(s: Scene) -> str {
         out.push(",\"b\":")
         out = inspect_push_name(move out, pairs[i].1)
         out.push("}")
+    }
+    // Agent warnings in a fixed order: scene-level first, then per node in
+    // insertion order (topology, unknown material, transparency), so an agent
+    // can act on the first warning without re-deriving it from raw flags.
+    out.push("],\"warnings\":[")
+    let warning_count: u64 = 0
+    if s.nodes.is_empty() {
+        out = inspect_add_warning(move out, warning_count, "empty_scene", .None)
+        warning_count += 1
+    }
+    if total > max_tris {
+        out = inspect_add_warning(move out, warning_count, "over_triangle_budget", .None)
+        warning_count += 1
+    }
+    for i in 0..s.nodes.len() {
+        let node_name = s.nodes[i].name.clone()
+        let warned = inspect_topology_warnings(move out, warning_count, describe(s.nodes[i].mesh), .Some(node_name.clone()))
+        out = warned.0
+        warning_count = warned.1
+        if s.nodes[i].material is .Some(material_name) {
+            if s.find_material(material_name).is_none() {
+                out = inspect_add_warning(move out, warning_count, "unknown_material", .Some(node_name.clone()))
+                warning_count += 1
+            }
+        }
+        if resolved_material(s, i).alpha < 1.0 {
+            out = inspect_add_warning(move out, warning_count, "transparent_material", .Some(node_name))
+            warning_count += 1
+        }
     }
     out.push("]}")
     out

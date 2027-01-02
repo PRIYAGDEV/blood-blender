@@ -407,8 +407,11 @@ fn rpc_keyframe(method: str, params: std.json.Value, dir: str, max_tris: u64) ->
     let alpha = rpc_optional_number(params, "alpha") ?? {
         return envelope_err(EnvelopeError { kind: .InvalidParams, message: "keyframe alpha must be a number between 0 and 1" }, "null")
     }
+    let emission = rpc_optional_number(params, "emission") ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "keyframe emission must be a number between 0 and 64" }, "null")
+    }
     let before_text = scene_to_json(s)
-    let updated = motion_set_keyframe(move s, name, frame, transform, easing, loop_mode, metallic, roughness, alpha) catch {
+    let updated = motion_set_keyframe(move s, name, frame, transform, easing, loop_mode, metallic, roughness, alpha, emission) catch {
         error => return motion_error_envelope(error)
     }
     let track = motion_track_json(updated, name) catch {
@@ -1087,6 +1090,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
             MaterialError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
             BooleanError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
             ModelError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+            TransformError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
             _ => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not apply '$op'" }, "null"),
         }
         if !commit_scene_ok(dir, move before_text, updated) {

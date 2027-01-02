@@ -35,6 +35,18 @@ pub fn active_directional_light(s: Scene) -> Light {
     default_directional_light()
 }
 
+/// Every non-directional light in scene order (point, spot, ambient).
+/// The renderer shades these in addition to the active directional light.
+pub fn extra_lights(s: Scene) -> Vec<Light> {
+    let lights = Vec.new<Light>()
+    for i in 0..s.lights.len() {
+        if s.lights[i].kind != "directional" {
+            let _ = lights.push(s.lights[i].clone())
+        }
+    }
+    lights
+}
+
 pub fn light_vector(light: Light) -> Vec3 {
     if light.direction.length() == 0.0 {
         return default_directional_light().direction.scale(-1.0).normalized()

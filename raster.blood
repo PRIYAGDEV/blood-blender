@@ -211,6 +211,15 @@ fn write_pixel(move pixels: Vec<u8>, index: u64, color: (u8, u8, u8)) -> Vec<u8>
     pixels
 }
 
+fn blend_pixel(move pixels: Vec<u8>, index: u64, color: (u8, u8, u8), alpha: f64) -> Vec<u8> {
+    let keep = 1.0 - alpha
+    pixels[index] = (color.0.to_f64() * alpha + pixels[index].to_f64() * keep + 0.5).to_u8()
+    pixels[index + 1] = (color.1.to_f64() * alpha + pixels[index + 1].to_f64() * keep + 0.5).to_u8()
+    pixels[index + 2] = (color.2.to_f64() * alpha + pixels[index + 2].to_f64() * keep + 0.5).to_u8()
+    pixels[index + 3] = 255u8
+    pixels
+}
+
 fn raster_triangle(
     move pixels: Vec<u8>
     move depths: Vec<f64>
@@ -220,6 +229,7 @@ fn raster_triangle(
     c: Vertex
     camera: Camera
     light: Light
+    extra: Vec<Light>
     material: ResolvedMaterial
     texture: Option<TextureMapping>
     shadow_map: ShadowMap
@@ -262,9 +272,18 @@ fn raster_triangle(
                     let textured = material
                     textured.base = texture_base_color(material.base, texture, uv)
                     records[index] = refraction_pixel(normal, camera.forward, camera.right, camera.up, textured, camera.scale)
-                    let color = shade_surface_with_options(normal, camera.forward, camera.depth_fraction(depth), light, textured, shadowed, options)
-                    depths[index] = depth
-                    pixels = write_pixel(move pixels, index * 4, color)
+                    // Extra point/spot/ambient lights use the multi-light path.
+                    let color = if extra.len() > 0 {
+                        shade_surface_lights(normal, camera.forward, camera.depth_fraction(depth), world, light, extra, textured, shadowed)
+                    } else {
+                        shade_surface_with_options(normal, camera.forward, camera.depth_fraction(depth), light, textured, shadowed, options)
+                    }
+                    if material.alpha >= 0.999 {
+                        depths[index] = depth
+                        pixels = write_pixel(move pixels, index * 4, color)
+                    } else if material.alpha > 0.001 {
+                        pixels = blend_pixel(move pixels, index * 4, color, material.alpha)
+                    }
                 }
             }
             y += 1.0
@@ -279,6 +298,7 @@ fn raster_node(
     node_index: u64
     camera: Camera
     light: Light
+    extra: Vec<Light>
     shadow_map: ShadowMap
     shadows: bool
     options: RenderOptions
@@ -320,6 +340,7 @@ fn raster_node(
             transformed[t.c.to_u64()]
             camera
             light
+            extra
             material
             texture
             shadow_map
@@ -335,10 +356,18 @@ fn raster_node(
     (pixels, depths)
 }
 
+fn node_origin_depth(s: Scene, camera: Camera, node_index: u64) -> f64 {
+    let world = s.world_transform(s.nodes[node_index].name.clone()) catch {
+        _ => return std.f64.NEG_INFINITY,
+    }
+    camera.project(world.transform_point(Vec3 { x: 0.0, y: 0.0, z: 0.0 })).depth
+}
+
 fn render_sample(
     s: Scene
     camera: Camera
     light: Light
+    extra: Vec<Light>
     shadow_map: ShadowMap
     shadows: bool
     options: RenderOptions
@@ -368,28 +397,50 @@ fn render_sample(
             refractive = true
         }
     }
+    // Opaque non-refractive first, transparent non-refractive back-to-front,
+    // refractive last over a snapshot for apply_refraction.
+    let order = Vec.new<u64>()
     for i in 0..s.nodes.len() {
-        if !s.nodes[i].layer_hidden && (!refractive || resolved_material(s, i).transmission <= 0.0) {
-            let result = raster_node(
-                s
-                i
-                camera
-                light
-                shadow_map
-                shadows
-                options
-                shadow_sample
-                offset_x
-                offset_y
-                move pixels
-                move depths
-                mut records
-                w
-                h
-            )?
-            pixels = result.0
-            depths = result.1
+        if !s.nodes[i].layer_hidden && resolved_material(s, i).alpha >= 0.999 && resolved_material(s, i).transmission <= 0.0 { let _ = order.push(i) }
+    }
+    let transparent = Vec.new<u64>()
+    for i in 0..s.nodes.len() {
+        if !s.nodes[i].layer_hidden && resolved_material(s, i).alpha < 0.999 && resolved_material(s, i).transmission <= 0.0 { let _ = transparent.push(i) }
+    }
+    let ti = 1
+    while ti < transparent.len() {
+        let key = transparent[ti]
+        let key_depth = node_origin_depth(s, camera, key)
+        let tj = ti
+        while tj > 0 && node_origin_depth(s, camera, transparent[tj - 1]) > key_depth {
+            transparent[tj] = transparent[tj - 1]
+            tj -= 1
         }
+        transparent[tj] = key
+        ti += 1
+    }
+    for i in 0..transparent.len() { let _ = order.push(transparent[i]) }
+    for oi in 0..order.len() {
+        let result = raster_node(
+            s
+            order[oi]
+            camera
+            light
+            extra
+            shadow_map
+            shadows
+            options
+            shadow_sample
+            offset_x
+            offset_y
+            move pixels
+            move depths
+            mut records
+            w
+            h
+        )?
+        pixels = result.0
+        depths = result.1
     }
     if refractive {
         let source = pixels.clone()
@@ -400,6 +451,7 @@ fn render_sample(
                     i
                     camera
                     light
+                    extra
                     shadow_map
                     shadows
                     options
@@ -505,6 +557,7 @@ pub fn render_with_camera(s: Scene, view_camera: Camera, bounds: Aabb, width: u3
     check_dimensions(width, height, options.ssaa)?
     let pixel_count = width.to_u64() * height.to_u64()
     let light = active_directional_light(s)
+    let extra = extra_lights(s)
     let shadow_map = if options.shadows && light.shadows && light.energy > 0.0 {
         shadow_map_build(build_shadow_triangles(s)?, light_vector(light), shadow_extent(bounds))
     } else {
@@ -519,7 +572,7 @@ pub fn render_with_camera(s: Scene, view_camera: Camera, bounds: Aabb, width: u3
         for sx in 0..options.ssaa {
             let offset_x = (sx.to_f64() + 0.5) / options.ssaa.to_f64() - 0.5
             let offset_y = (sy.to_f64() + 0.5) / options.ssaa.to_f64() - 0.5
-            let sample = render_sample(s, view_camera, light, shadow_map, options.shadows, options, shadow_sample, offset_x, offset_y, width, height)?
+            let sample = render_sample(s, view_camera, light, extra, shadow_map, options.shadows, options, shadow_sample, offset_x, offset_y, width, height)?
             for i in 0..pixel_count {
                 sums[i * 3] += sample[i * 4].to_u64()
                 sums[i * 3 + 1] += sample[i * 4 + 1].to_u64()

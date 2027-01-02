@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 523 tests
+   blood test      # 535 tests
    blood build     # produces blender.exe
    ```
 
@@ -102,7 +102,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe export --out forced.obj --format ply --dir . --json
 ```
 
-`inspect` reports each object's AABB, world AABB, vertex/triangle counts, watertight/oriented/manifold flags, and pairwise AABB overlap warnings.
+`inspect` reports each object's AABB, world AABB, vertex/triangle counts, watertight/oriented/manifold flags, and pairwise AABB overlaps. It also emits stable agent `warnings` codes (`empty_scene`, `over_triangle_budget`, `not_watertight`, `non_manifold`, `not_oriented`, `unknown_material`, `transparent_material`) with the offending node name, in fixed order, so an agent can act on the first warning without re-deriving it from raw flags; a clean scene reports `"warnings":[]`.
 
 Missing `--dir` directories and missing parent directories for `--out` are created automatically. Scene writes use a temporary file and rename; nested paths such as `--dir builds/scene/a --out builds/scene/renders/iso.png` work without a separate `mkdir` step.
 
@@ -142,7 +142,7 @@ Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named mat
 
 ## Lighting, materials and anti-aliasing
 
-The first directional light in insertion order is active. If a scene has no directional light, rendering uses a backward-compatible default: direction `(-0.4,-0.8,-0.6)`, intensity `1.0`, white color, and shadows enabled. Other light kinds remain valid scene records but do not yet affect the software renderer.
+The first directional light in insertion order is active. If a scene has no directional light, rendering uses a backward-compatible default: direction `(-0.4,-0.8,-0.6)`, intensity `1.0`, white color, and shadows enabled. Point, spot and ambient lights also affect the software renderer: point/spot lights attenuate as `energy / (1 + 0.1 * distance^2)`, spot lights add a fixed smooth cone (full inside 30 degrees, zero outside 45 degrees) around their direction, and ambient lights add flat coloured fill. Extra lights cast no shadows; only the active directional light does.
 
 Set the active light through CLI or RPC:
 
@@ -153,9 +153,9 @@ Set the active light through CLI or RPC:
 
 CLI and RPC `light` accept `intensity` or its `energy` alias. Light records in `create_scene` and `scene_patch` accept both names too. Directions must be finite and non-zero; intensity must be finite and non-negative. Invalid requests return a JSON error without changing the scene or history.
 
-`add` and `op <target> material` accept `--metallic`, `--roughness`, and `--emission`; the same fields are accepted by RPC `add`/`op`, object entries in `create_scene`/`scene_patch`, and named material records. Metallic and roughness are in `0..1`; emission is non-negative. Unspecified fields in a named-material patch are preserved. Legacy color-only edits on objects without a named material keep their original behavior.
+`add` and `op <target> material` accept `--metallic`, `--roughness`, `--emission`, and `--alpha`; the same fields are accepted by RPC `add`/`op`, object entries in `create_scene`/`scene_patch`, and named material records. Metallic and roughness are in `0..1`; emission is non-negative. Unspecified fields in a named-material patch are preserved. Legacy color-only edits on objects without a named material keep their original behavior.
 
-The CPU shader combines directional diffuse lighting, ambient/depth tint, Blinn specular highlights, and emission. Metallic reduces diffuse response and tints specular reflection with the base color; roughness changes highlight width and intensity; emission is self-lit and independent of light intensity and shadows. Truecolor base and light colors are supported. Emission does not add bloom, and persisted `alpha` is not yet rendered as transparency.
+The CPU shader combines directional diffuse lighting, ambient/depth tint, Blinn specular highlights, and emission. Metallic reduces diffuse response and tints specular reflection with the base color; roughness changes highlight width and intensity; emission is self-lit and independent of light intensity and shadows. Truecolor base and light colors are supported. Emission does not add bloom. Material `alpha` (0..1, settable via `--alpha` on `add`/`op material`, RPC, and named materials) renders as deterministic transparency: opaque nodes draw first with depth writes, then transparent nodes blend back-to-front by node depth without writing depth, so geometry behind them stays visible and repeat renders are byte-identical.
 
 Shadows are deterministic hard ray/triangle tests on the CPU, not soft shadow mapping. They are enabled by default and can be controlled per light with `shadows` and per render with `shadows`. Render supersampling accepts `ssaa: 1`, `2`, or `4` (CLI `--ssaa 1|2|4`), with default `2`; requested output dimensions never change. The renderer caps work at 33,554,432 samples and 2048×2048 output, returning a JSON error instead of crashing when a request exceeds those limits. Render responses report the active light, `ssaa`, and `shadows` values.
 
@@ -245,22 +245,22 @@ Animation kernel (`animation.blood`): `sample_keyframes(keys, frame, easing)` sa
 
 Animation tracks are optional per-node scene fields: `keyframes` contains `{frame, transform}` records, while `easing` and `loop_mode` configure the track. Missing fields default to `[]`, `linear`, and `once`, so legacy scene JSON loads unchanged and animation-free nodes keep their existing encoding. Scene schema remains backward compatible at version 10.
 
-A keyframe may also carry optional `metallic`, `roughness` and `alpha` values (each 0..1) alongside `transform` and the `emission` multiplier. A channel a key does not carry leaves the material's authored value in force, so scenes without material keys render byte-identically to before. Sampling interpolates each channel across the keys that carry it, with the track easing and the same `once`/`loop`/`pingpong` frame mapping as transform sampling (`sample_material_channels`); a channel no key carries samples as absent. Posed overrides are per-node and never edit the shared material. Metallic and roughness feed the existing shading path; alpha is carried through to the resolved material for the renderer (pixel-level transparency blending is separate future work).
+A keyframe may also carry optional `metallic`, `roughness` and `alpha` values (each 0..1) alongside `transform` and the `emission` multiplier. A channel a key does not carry leaves the material's authored value in force, so scenes without material keys render byte-identically to before. Sampling interpolates each channel across the keys that carry it, with the track easing and the same `once`/`loop`/`pingpong` frame mapping as transform sampling (`sample_material_channels`); a channel no key carries samples as absent. Posed overrides are per-node and never edit the shared material. Metallic and roughness feed the existing shading path; alpha is carried through to the resolved material and blends in the renderer, so a keyframed fade is visible in `render-frame` output.
 
-Easing names are `linear`, `ease_in`, `ease_out`, `ease_in_out`, and `smoothstep`; inputs are clamped to `0..1` with pinned endpoints. Sampling holds the first/last key outside the track, and a later key wins when duplicate frames are supplied directly to the kernel. Loop modes are `once` (clamp), `loop` (wrap with period `last-first`), and `pingpong` (reflect at both ends).
+Easing names are `linear`, `ease_in`, `ease_out`, `ease_in_out`, and `smoothstep`; inputs are clamped to `0..1` with pinned endpoints. Sampling holds the first/last key outside the track, and a later key wins when duplicate frames are supplied directly to the kernel. Loop modes are `once` (clamp), `loop` (wrap with period `last-first`), and `pingpong` (reflect at both ends); the keyframed emission multiplier follows the same loop mapping as the transform, so a looping pulse stays in step instead of holding its last key.
 
 ```powershell
 .\blender.exe keyframe set box 0 --pos=0,0,0 --dir . --json
 .\blender.exe keyframe set box 24 --pos=3,0,0 --rot=0,45,0 --easing smoothstep --loop pingpong --dir . --json
-.\blender.exe keyframe set box 24 --metallic 0.9 --roughness 0.2 --alpha 0.5 --dir . --json
+.\blender.exe keyframe set box 24 --metallic 0.9 --roughness 0.2 --alpha 0.5 --emission 2.5 --dir . --json
 .\blender.exe keyframe list box --dir . --json
 .\blender.exe keyframe delete box 24 --dir . --json
 .\blender.exe render-frame 12 --view iso --out frame-12.png --ssaa 2 --dir . --json
 ```
 
-`set` stores keys in frame order and replaces an existing key at the same frame. Unspecified transform channels come from that key, or from the node's stored transform for a new key. `--metallic`, `--roughness` and `--alpha` patch the key's material channels the same way: a passed value wins, an omitted flag keeps what the key already carried (or leaves the channel absent on a new key). `easing`/`loop_mode` are track-level settings and are preserved when omitted. Every successful set/delete is one undoable mutation. Unknown nodes, easing or loop names, invalid frames, malformed transforms, out-of-range or non-finite material channels, and missing delete frames return clean JSON errors without changing scene or history.
+`set` stores keys in frame order and replaces an existing key at the same frame. Unspecified transform channels come from that key, or from the node's stored transform for a new key. `--metallic`, `--roughness` and `--alpha` patch the key's material channels the same way: a passed value wins, an omitted flag keeps what the key already carried (or leaves the channel absent on a new key). `--emission` patches the key's emission multiplier (finite, 0..64; above 1.0 pulses brighter than the material) with the same keep-on-omit rule, so re-setting a frame never silently resets a pulse to 1.0. `easing`/`loop_mode` are track-level settings and are preserved when omitted. Every successful set/delete is one undoable mutation. Unknown nodes, easing or loop names, invalid frames, malformed transforms, out-of-range or non-finite material channels, and missing delete frames return clean JSON errors without changing scene or history.
 
-RPC accepts `keyframe` with `action: set|list|delete`, or the explicit `keyframe_set`, `keyframe_list`, and `keyframe_delete` methods. Use `node` (or `target`) and `frame`; pass `pos`/`rot`/`scale` at the top level or inside `transform`, with vectors as arrays, objects, or `x,y,z` strings. `keyframe_set` also accepts `metallic`, `roughness` and `alpha` numbers (0..1; absent or `null` keeps the channel as carried). `render_frame` (also `render-frame`) accepts the same view/output/SSAA/shadow options as `render`.
+RPC accepts `keyframe` with `action: set|list|delete`, or the explicit `keyframe_set`, `keyframe_list`, and `keyframe_delete` methods. Use `node` (or `target`) and `frame`; pass `pos`/`rot`/`scale` at the top level or inside `transform`, with vectors as arrays, objects, or `x,y,z` strings. `keyframe_set` also accepts `metallic`, `roughness` and `alpha` numbers (0..1) and an `emission` multiplier (0..64); absent or `null` keeps each value as carried. `render_frame` (also `render-frame`) accepts the same view/output/SSAA/shadow options as `render`.
 
 A short agent workflow is one scene call, two keyframe calls, and one pose render:
 
@@ -927,19 +927,39 @@ Scene state persists at `<dir>/scene.json`, so separate invocations share a scen
 It displays:
 - Live rendered PNG preview with **`iso` / `front` / `side` / `top`** camera switching and **`256` / `512` / `768`** resolution toggles
 - Triangle budget meter (`total_tris / max_tris`)
-- Interactive object list with vertex/triangle/edge counts, local/world AABBs, and `watertight` / `oriented` / `manifold` badges
+- Interactive object list with vertex/triangle/edge counts, local/world AABBs, and `watertight` / `oriented` / `manifold` badges; selection stays synced to a viewport XYZ reticle
+- A timeline scrubber with key markers that loads tracks through `keyframe_list` and previews frames through non-mutating `render_frame` calls
+- Material and active-light editors backed by the existing `op` and `light` RPC methods, with clean envelope errors shown inline
+- An inspect-warnings panel for existing overlap, boundary, orientation, manifold, and invalid-parent-graph output
 - Pairwise AABB **overlap warning** banners
 - Quick **Snapshot / Rollback** controls and live agent activity feed
+
+The studio is a human verification surface only. It never writes `scene.json` directly: every mutation goes through the kernel RPC envelope, and timeline previews leave both the saved scene and history byte-identical.
 
 To build and use locally with Antigravity:
 
 ```powershell
 cd mcp-app
-npm install
-npm run build   # writes self-contained dist/viewport.html
+npm ci
+npm run check   # builds dist/viewport.html and runs the Node tests
+
+# Optional real MCP -> kernel integration (requires a built binary):
+$env:BLOOD_BLENDER_BIN = "..\blender.exe"
+npm run test:integration
 ```
 
 Register `mcp-app/server.mjs` in a plugin's `mcp_config.json` (with `BLOOD_BLENDER_BIN` and `BLOOD_BLENDER_DIR` pointing at your `blender.exe` and workspace directory), then open **Blood Blender** from the side pane **+** menu or ask your agent to call `open_viewport`.
+
+## End-to-end proof
+
+[`PROOF.md`](PROOF.md) is generated from a successful local run and contains measured scenario triangle counts, artifact SHA-256 hashes, error contracts, inspect warnings, and Blood/Node test counts. The runner executes the real CLI and JSON-RPC surface twice from clean directories and hard-fails on the first differing artifact. It uses no network, clocks, or randomness.
+
+```powershell
+blood build -o blender
+node proof/run-proof.mjs --binary ./blender
+```
+
+The proof covers batch scene creation and patching, layout, booleans, animation frames, OBJ/glTF/PLY/STL export, OBJ re-import, snapshot/rollback, undo/redo, invalid-request atomicity, and overlap/non-manifold/parent-cycle inspection. It also runs the complete Blood and Node test suites before regenerating the report.
 
 ## Group A render
 

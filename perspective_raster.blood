@@ -17,6 +17,7 @@ fn perspective_triangle(
     c: Vertex
     basis: ViewBasis
     light: Light
+    extra: Vec<Light>
     material: ResolvedMaterial
     texture: Option<TextureMapping>
     shadow_map: ShadowMap
@@ -79,9 +80,19 @@ fn perspective_triangle(
                         textured.base = texture_base_color(material.base, texture, uv)
                         let refracted_view = basis.eye.sub(world).normalized()
                         records[index] = refraction_pixel(normal, refracted_view, basis.right, basis.up, textured, basis_focal_pixels(basis) / depth)
-                        let color = shade_surface_with_options(normal, view, basis.depth_fraction(depth), light, textured, shadowed, options)
-                        depths[index] = depth
-                        pixels = write_pixel(move pixels, index * 4, color)
+                        // Extra point/spot/ambient lights use the multi-light
+                        // path, matching the orthographic renderer.
+                        let color = if extra.len() > 0 {
+                            shade_surface_lights(normal, view, basis.depth_fraction(depth), world, light, extra, textured, shadowed)
+                        } else {
+                            shade_surface_with_options(normal, view, basis.depth_fraction(depth), light, textured, shadowed, options)
+                        }
+                        if material.alpha >= 0.999 {
+                            depths[index] = depth
+                            pixels = write_pixel(move pixels, index * 4, color)
+                        } else if material.alpha > 0.001 {
+                            pixels = blend_pixel(move pixels, index * 4, color, material.alpha)
+                        }
                     }
                 }
             }
@@ -169,6 +180,7 @@ fn perspective_piece(
     tri: Vec<ClipVertex>
     basis: ViewBasis
     light: Light
+    extra: Vec<Light>
     material: ResolvedMaterial
     texture: Option<TextureMapping>
     shadow_map: ShadowMap
@@ -186,7 +198,7 @@ fn perspective_piece(
     let a = perspective_vertex(tri[0], basis, offset_x, offset_y)
     let b = perspective_vertex(tri[1], basis, offset_x, offset_y)
     let c = perspective_vertex(tri[2], basis, offset_x, offset_y)
-    perspective_triangle(move pixels, move depths, mut records, a, b, c, basis, light, material, texture, shadow_map, shadows, options, shadow_sample, width, height)
+    perspective_triangle(move pixels, move depths, mut records, a, b, c, basis, light, extra, material, texture, shadow_map, shadows, options, shadow_sample, width, height)
 }
 
 fn perspective_node(
@@ -194,6 +206,7 @@ fn perspective_node(
     node_index: u64
     basis: ViewBasis
     light: Light
+    extra: Vec<Light>
     shadow_map: ShadowMap
     shadows: bool
     options: RenderOptions
@@ -220,20 +233,28 @@ fn perspective_node(
         let pb = ClipVertex { world: world.transform_point(mesh.positions[ib]), uv: if ib < mesh.uvs.len() { mesh.uvs[ib] } else { zero_vec() } }
         let pc = ClipVertex { world: world.transform_point(mesh.positions[ic]), uv: if ic < mesh.uvs.len() { mesh.uvs[ic] } else { zero_vec() } }
         let pieces = clip_textured_near(pa, pb, pc, basis)
-        let first = perspective_piece(move pixels, move depths, mut records, pieces.0, basis, light, material, texture, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
+        let first = perspective_piece(move pixels, move depths, mut records, pieces.0, basis, light, extra, material, texture, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
         pixels = first.0
         depths = first.1
-        let second = perspective_piece(move pixels, move depths, mut records, pieces.1, basis, light, material, texture, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
+        let second = perspective_piece(move pixels, move depths, mut records, pieces.1, basis, light, extra, material, texture, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
         pixels = second.0
         depths = second.1
     }
     (pixels, depths)
 }
 
+fn perspective_node_depth(s: Scene, basis: ViewBasis, node_index: u64) -> f64 {
+    let world = s.world_transform(s.nodes[node_index].name.clone()) catch {
+        _ => return std.f64.INFINITY,
+    }
+    world.transform_point(Vec3 { x: 0.0, y: 0.0, z: 0.0 }).sub(basis.eye).dot(basis.forward)
+}
+
 fn perspective_sample(
     s: Scene
     basis: ViewBasis
     light: Light
+    extra: Vec<Light>
     shadow_map: ShadowMap
     shadows: bool
     options: RenderOptions
@@ -264,18 +285,40 @@ fn perspective_sample(
             refractive = true
         }
     }
+    // Opaque non-refractive nodes first (depth-writing), then transparent
+    // non-refractive nodes back-to-front so alpha blending composites in a
+    // stable, deterministic order. Refractive nodes draw last over a snapshot.
+    let order = Vec.new<u64>()
     for i in 0..s.nodes.len() {
-        if !s.nodes[i].layer_hidden && (!refractive || resolved_material(s, i).transmission <= 0.0) {
-            let result = perspective_node(s, i, basis, light, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, move pixels, move depths, mut records, w, h)?
-            pixels = result.0
-            depths = result.1
+        if !s.nodes[i].layer_hidden && resolved_material(s, i).alpha >= 0.999 && resolved_material(s, i).transmission <= 0.0 { let _ = order.push(i) }
+    }
+    let transparent = Vec.new<u64>()
+    for i in 0..s.nodes.len() {
+        if !s.nodes[i].layer_hidden && resolved_material(s, i).alpha < 0.999 && resolved_material(s, i).transmission <= 0.0 { let _ = transparent.push(i) }
+    }
+    let ti = 1
+    while ti < transparent.len() {
+        let key = transparent[ti]
+        let key_depth = perspective_node_depth(s, basis, key)
+        let tj = ti
+        while tj > 0 && perspective_node_depth(s, basis, transparent[tj - 1]) < key_depth {
+            transparent[tj] = transparent[tj - 1]
+            tj -= 1
         }
+        transparent[tj] = key
+        ti += 1
+    }
+    for i in 0..transparent.len() { let _ = order.push(transparent[i]) }
+    for oi in 0..order.len() {
+        let result = perspective_node(s, order[oi], basis, light, extra, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, move pixels, move depths, mut records, w, h)?
+        pixels = result.0
+        depths = result.1
     }
     if refractive {
         let source = pixels.clone()
         for i in 0..s.nodes.len() {
             if !s.nodes[i].layer_hidden && resolved_material(s, i).transmission > 0.0 {
-                let result = perspective_node(s, i, basis, light, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, move pixels, move depths, mut records, w, h)?
+                let result = perspective_node(s, i, basis, light, extra, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, move pixels, move depths, mut records, w, h)?
                 pixels = result.0
                 depths = result.1
             }
@@ -332,6 +375,7 @@ pub fn render_perspective_bounded(s: Scene, camera: PerspectiveCamera, bounds: A
     let tint = depth_span(raw_basis, bounds)
     let basis = raw_basis.fit_depth_tint(tint.0, tint.1)
     let light = active_directional_light(s)
+    let extra = extra_lights(s)
     let shadow_map = if options.shadows && light.shadows && light.energy > 0.0 {
         shadow_map_build(build_shadow_triangles(s)?, light_vector(light), shadow_extent(bounds))
     } else {
@@ -346,7 +390,7 @@ pub fn render_perspective_bounded(s: Scene, camera: PerspectiveCamera, bounds: A
         for sx in 0..options.ssaa {
             let offset_x = (sx.to_f64() + 0.5) / options.ssaa.to_f64() - 0.5
             let offset_y = (sy.to_f64() + 0.5) / options.ssaa.to_f64() - 0.5
-            let sample = perspective_sample(s, basis, light, shadow_map, options.shadows, options, shadow_sample, offset_x, offset_y, width, height)?
+            let sample = perspective_sample(s, basis, light, extra, shadow_map, options.shadows, options, shadow_sample, offset_x, offset_y, width, height)?
             for i in 0..pixel_count {
                 sums[i * 3] += sample[i * 4].to_u64()
                 sums[i * 3 + 1] += sample[i * 4 + 1].to_u64()

@@ -20,6 +20,7 @@ pub struct MaterialPatch {
     pub texture_offset: Option<Vec3> = .None
     pub normal_strength: Option<f64> = .None
     pub bump_strength: Option<f64> = .None
+    pub alpha: Option<f64>
 }
 
 @derive(Copy) pub struct ResolvedMaterial {
@@ -28,8 +29,8 @@ pub struct MaterialPatch {
     pub roughness: f64
     pub emission: f64
     /// Effective opacity for the pose. Carried through so animated alpha is
-    /// available to the renderer; pixel-level transparency blending itself is
-    /// separate future work, so shading does not consume it yet. Defaults to
+    /// available to the renderer, which blends it over the backdrop.
+    /// Defaults to
     /// 1.0 so existing construction sites keep their exact meaning.
     pub alpha: f64 = 1.0
     pub transmission: f64 = 0.0
@@ -198,9 +199,11 @@ pub fn material_patch_from_options(o: Options) -> MaterialPatch fails { Material
         texture_offset: optional_texture_vec3(o, "texture_offset")?
         normal_strength: optional_number(o, "normal_strength")?
         bump_strength: optional_number(o, "bump_strength")?
+        alpha: optional_number(o, "alpha")?
     }
     validate_unit(patch.metallic, "metallic")?
     validate_unit(patch.roughness, "roughness")?
+    validate_unit(patch.alpha, "alpha")?
     if patch.emission is .Some(value) && value < 0.0 {
         fail material_invalid("emission must be non-negative")
     }
@@ -215,7 +218,7 @@ pub fn options_have_pbr(o: Options) -> bool {
         || o.get("transmission") is .Some(_) || o.get("ior") is .Some(_) || o.get("thickness") is .Some(_)
         || o.get("texture") is .Some(_) || o.get("normal_texture") is .Some(_) || o.get("bump_texture") is .Some(_)
         || o.get("texture_repeat") is .Some(_) || o.get("texture_offset") is .Some(_)
-        || o.get("normal_strength") is .Some(_) || o.get("bump_strength") is .Some(_)
+        || o.get("normal_strength") is .Some(_) || o.get("bump_strength") is .Some(_) || o.get("alpha") is .Some(_)
 }
 
 fn apply_to_material(move base: Material, patch: MaterialPatch) -> Material fails { MaterialError } {
@@ -232,6 +235,9 @@ fn apply_to_material(move base: Material, patch: MaterialPatch) -> Material fail
     }
     if patch.emission is .Some(value) {
         base.emission = value
+    }
+    if patch.alpha is .Some(value) {
+        base.alpha = value
     }
     if patch.transmission is .Some(value) {
         base.transmission = value
@@ -305,7 +311,7 @@ pub fn apply_material_patch(mut s: Scene, node_index: u64, patch: MaterialPatch)
         s.nodes[node_index].mesh.material_id = material_id
         return
     }
-    if patch.metallic is .None && patch.roughness is .None && patch.emission is .None && !material_patch_has_refraction(patch) && !material_patch_has_texture(patch) {
+    if patch.metallic is .None && patch.roughness is .None && patch.emission is .None && !material_patch_has_refraction(patch) && !material_patch_has_texture(patch)  && patch.alpha is .None {
         if patch.color is .Some(color) {
             s.nodes[node_index].mesh.material_id = color_to_id(color)?
         } else if patch.material_id is .Some(id) {
@@ -354,7 +360,7 @@ pub fn resolved_material(s: Scene, node_index: u64) -> ResolvedMaterial {
                 metallic: metallic_override ?? material.metallic
                 roughness: roughness_override ?? material.roughness
                 emission: material.emission * node_scale
-                alpha: alpha_override ?? material.alpha
+                alpha: std.f64.max(0.0, std.f64.min(1.0, alpha_override ?? material.alpha))
                 transmission: material.transmission
                 ior: material.ior
                 thickness: material.thickness
@@ -366,6 +372,6 @@ pub fn resolved_material(s: Scene, node_index: u64) -> ResolvedMaterial {
         metallic: metallic_override ?? 0.0
         roughness: roughness_override ?? 0.5
         emission: 0.0
-        alpha: alpha_override ?? 1.0
+        alpha: std.f64.max(0.0, std.f64.min(1.0, alpha_override ?? 1.0))
     }
 }

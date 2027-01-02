@@ -447,6 +447,18 @@ pub fn sample_keyframes_looped(keys: Vec<Keyframe>, frame: u64, easing: str, mod
     sample_keyframes(keys, mapped, easing)
 }
 
+/// Emission counterpart of `sample_keyframes_looped`: the same loop mapping
+/// applies to the emission multiplier, so a looping or pingponging node pulses
+/// in step with its transform instead of holding the last key forever.
+pub fn sample_emission_looped(keys: Vec<Keyframe>, frame: u64, easing: str, mode: str) -> Option<f64> {
+    if keys.is_empty() || parse_easing(easing).is_none() {
+        return .None
+    }
+    let bounds = keyframe_bounds(keys)
+    let mapped = looped_frame(frame, bounds.0, bounds.1, mode) ?? { return .None }
+    sample_emission(keys, mapped, easing)
+}
+
 /// Interpolate with a named easing applied to progress t first. Unknown
 /// easing names are .None so callers fail with a clean error instead of
 /// silently animating linearly. Rotation is component-wise degrees;

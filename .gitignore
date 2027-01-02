@@ -19,4 +19,5 @@ scene.json.tmp
 
 # mcp-app dependencies
 mcp-app/node_modules/
+proof/.proof-run/
 

@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { clampFrame, inspectWarnings, rpcError, timelineBounds } from "./src/studio.mjs";
+import { loadAnimationTracks, renderRequest } from "./server-state.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP_URI = "ui://blood-blender/viewport.html";
@@ -166,25 +168,42 @@ function toPosixPath(p) {
   return p.replace(/\\/g, "/");
 }
 
-async function renderPreviewDataUrl(dir, view = lastView, size = lastSize) {
+let previewSequence = 0;
+
+async function renderPreviewDataUrl(dir, view = lastView, size = lastSize, frame = null) {
   const safeSize = Math.max(64, Math.min(1024, Math.round(size)));
-  const tmpFile = toPosixPath(join(tmpdir(), `blood-blender-preview-${process.pid}-${Date.now()}.png`));
+  const sequence = previewSequence++;
+  const tmpFile = toPosixPath(join(tmpdir(), `blood-blender-preview-${process.pid}-${sequence}.png`));
+  const request = renderRequest(frame);
   try {
-    const res = await client.call(dir, "render", {
+    const res = await client.call(dir, request.method, {
+      ...request.params,
       view,
       out: tmpFile,
       width: safeSize,
       height: safeSize,
     });
+    const actionError = rpcError(res, "render failed");
     if (!res?.ok || !existsSync(tmpFile)) {
-      return { dataUrl: null, error: res?.error?.message || "render failed" };
+      return {
+        dataUrl: null,
+        error: actionError?.message || "render failed",
+        actionError: actionError || { code: "io", message: "render did not create a PNG" },
+        size: safeSize,
+        view,
+        frame,
+        light: null,
+      };
     }
     const png = readFileSync(tmpFile);
     return {
       dataUrl: `data:image/png;base64,${png.toString("base64")}`,
       error: null,
+      actionError: null,
       size: safeSize,
       view,
+      frame,
+      light: res.data?.light || null,
     };
   } finally {
     try {
@@ -211,12 +230,21 @@ async function buildUiState(dir, opts = {}) {
   } catch {
     snapshots = [];
   }
+  const animation = await loadAnimationTracks(client, targetDir, inspectRes?.data?.nodes || []);
+  const bounds = timelineBounds(animation.tracks);
 
-  let preview = { dataUrl: null, error: null, view, size };
+  let preview = { dataUrl: null, error: null, actionError: null, view, size, light: null };
   try {
     preview = await renderPreviewDataUrl(targetDir, view, size);
   } catch (err) {
-    preview = { dataUrl: null, error: String(err?.message || err), view, size };
+    preview = {
+      dataUrl: null,
+      error: String(err?.message || err),
+      actionError: { code: "io", message: String(err?.message || err) },
+      view,
+      size,
+      light: null,
+    };
   }
 
   return {
@@ -225,9 +253,16 @@ async function buildUiState(dir, opts = {}) {
     size: preview.size || size,
     ok: Boolean(inspectRes?.ok),
     error: inspectRes?.error || null,
+    actionError: opts.actionError || null,
     scene: inspectRes?.data || null,
     summary: inspectRes?.scene_summary || null,
     snapshots,
+    tracks: animation.tracks,
+    frameMin: bounds.min,
+    frameMax: bounds.max,
+    timelineError: animation.error?.message || null,
+    warnings: inspectWarnings(inspectRes?.data),
+    light: preview.light || null,
     previewDataUrl: preview.dataUrl,
     previewError: preview.error,
     activity: activity.slice(0, 12),
@@ -1226,6 +1261,138 @@ server.registerTool(
   async ({ dir, view, size }) => {
     const state = await buildUiState(dir, { view, size });
     return makeToolResult("ok", state, !state.ok);
+  },
+);
+
+server.registerTool(
+  "app_preview_frame",
+  {
+    title: "Preview Animation Frame (UI)",
+    description: "Internal app-only non-mutating animation frame preview using render_frame.",
+    inputSchema: {
+      dir: dirSchema,
+      view: viewSchema,
+      size: z.number().int().min(64).max(1024).optional(),
+      frame: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ dir, view, size, frame }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const targetView = view || lastView;
+    const targetSize = size || lastSize;
+    const safeFrame = clampFrame(frame, 0, Number.MAX_SAFE_INTEGER);
+    lastDir = targetDir;
+    lastView = targetView;
+    lastSize = targetSize;
+    let preview;
+    try {
+      preview = await renderPreviewDataUrl(targetDir, targetView, targetSize, safeFrame);
+    } catch (error) {
+      const message = String(error?.message || error);
+      preview = {
+        dataUrl: null,
+        error: message,
+        actionError: { code: "io", message },
+        size: targetSize,
+        view: targetView,
+        light: null,
+      };
+    }
+    const state = {
+      dir: targetDir,
+      view: preview.view || targetView,
+      size: preview.size || targetSize,
+      ok: !preview.actionError,
+      error: preview.actionError || null,
+      actionError: preview.actionError || null,
+      frame: safeFrame,
+      light: preview.light || null,
+      previewDataUrl: preview.dataUrl,
+      previewError: preview.error,
+    };
+    return makeToolResult(
+      preview.actionError ? JSON.stringify(preview.actionError) : `Previewed frame ${safeFrame}`,
+      state,
+      Boolean(preview.actionError),
+    );
+  },
+);
+
+server.registerTool(
+  "app_update_material",
+  {
+    title: "Update Object Material (UI)",
+    description: "Internal app-only material editor backed by the existing op RPC.",
+    inputSchema: {
+      target: z.string().min(1),
+      color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
+      metallic: z.number().min(0).max(1).optional(),
+      roughness: z.number().min(0).max(1).optional(),
+      emission: z.number().min(0).optional(),
+      dir: dirSchema,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ target, color, metallic, roughness, emission, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = { target, op: "material" };
+    if (color !== undefined) params.color = color;
+    if (metallic !== undefined) params.metallic = metallic;
+    if (roughness !== undefined) params.roughness = roughness;
+    if (emission !== undefined) params.emission = emission;
+    let res;
+    try {
+      res = await client.call(targetDir, "op", params);
+    } catch (error) {
+      res = { ok: false, error: { code: "io", message: String(error?.message || error) } };
+    }
+    const actionError = rpcError(res, `could not update material on '${target}'`);
+    recordActivity("material", res?.ok ? `Updated "${target}"` : actionError.message, !actionError);
+    const state = await buildUiState(targetDir, {
+      lastAction: actionError ? `Material failed: ${target}` : `Updated material: ${target}`,
+      actionError,
+    });
+    return makeToolResult(JSON.stringify(res), state, Boolean(actionError));
+  },
+);
+
+server.registerTool(
+  "app_update_light",
+  {
+    title: "Update Active Light (UI)",
+    description: "Internal app-only light editor backed by the existing light RPC.",
+    inputSchema: {
+      name: z.string().min(1).optional(),
+      direction: z.array(z.number()).length(3).optional(),
+      intensity: z.number().min(0).optional(),
+      color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
+      shadows: z.boolean().optional(),
+      dir: dirSchema,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ name, direction, intensity, color, shadows, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = {};
+    if (name !== undefined) params.name = name;
+    if (direction !== undefined) params.direction = direction;
+    if (intensity !== undefined) params.intensity = intensity;
+    if (color !== undefined) params.color = color;
+    if (shadows !== undefined) params.shadows = shadows;
+    let res;
+    try {
+      res = await client.call(targetDir, "light", params);
+    } catch (error) {
+      res = { ok: false, error: { code: "io", message: String(error?.message || error) } };
+    }
+    const actionError = rpcError(res, "could not update active light");
+    recordActivity("light", res?.ok ? "Updated active light" : actionError.message, !actionError);
+    const state = await buildUiState(targetDir, {
+      lastAction: actionError ? "Light update failed" : "Updated active light",
+      actionError,
+    });
+    return makeToolResult(JSON.stringify(res), state, Boolean(actionError));
   },
 );
 

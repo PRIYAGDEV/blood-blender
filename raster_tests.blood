@@ -157,9 +157,9 @@ test "camera directions and projection stay inside fixed margin" {
 test "raster truecolor materials preserve dominant rgb channels deterministically" {
     let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
     let light = default_directional_light()
-    let red = ResolvedMaterial { base: id_to_vec3(16777216u32 + 16711680u32), metallic: 0.0, roughness: 0.5, emission: 0.0 }
-    let green = ResolvedMaterial { base: id_to_vec3(16777216u32 + 65280u32), metallic: 0.0, roughness: 0.5, emission: 0.0 }
-    let blue = ResolvedMaterial { base: id_to_vec3(16777216u32 + 255u32), metallic: 0.0, roughness: 0.5, emission: 0.0 }
+    let red = ResolvedMaterial { base: id_to_vec3(16777216u32 + 16711680u32), metallic: 0.0, roughness: 0.5, emission: 0.0, alpha: 1.0 }
+    let green = ResolvedMaterial { base: id_to_vec3(16777216u32 + 65280u32), metallic: 0.0, roughness: 0.5, emission: 0.0, alpha: 1.0 }
+    let blue = ResolvedMaterial { base: id_to_vec3(16777216u32 + 255u32), metallic: 0.0, roughness: 0.5, emission: 0.0, alpha: 1.0 }
     let red_pixel = shade_surface(normal, view_direction(.Iso), 1.0, light, red, false)
     let green_pixel = shade_surface(normal, view_direction(.Iso), 1.0, light, green, false)
     let blue_pixel = shade_surface(normal, view_direction(.Iso), 1.0, light, blue, false)
@@ -221,4 +221,74 @@ test "raster emission changes rendered pixels with zero light intensity" {
     let plain_image = render_with_options(plain, .Iso, 64u32, 64u32, quality_options(false, 1u32))?
     let emissive_image = render_with_options(emissive, .Iso, 64u32, 64u32, quality_options(false, 1u32))?
     assert !same_bytes(plain_image.pixels, emissive_image.pixels)
+}
+
+fn alpha_scene(alpha: f64) -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(100)
+    s.add_material(Material {
+        name: "glass"
+        base_color: "#ff0000"
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha
+    })?
+    s.add(Node {
+        name: "cube"
+        parent: .None
+        transform: raster_transform(0.0, 0.0, 0.0)
+        mesh: cube(2.0)?
+        material: .Some("glass")
+    })?
+    s
+}
+
+test "raster alpha zero material draws nothing" {
+    let image = render(alpha_scene(0.0)?, .Iso, 64u32, 64u32)?
+    assert non_background_count(image) == 0
+}
+
+test "raster alpha half blends toward background and stays deterministic" {
+    let half = render(alpha_scene(0.5)?, .Iso, 64u32, 64u32)?
+    let half_again = render(alpha_scene(0.5)?, .Iso, 64u32, 64u32)?
+    let solid = render(alpha_scene(1.0)?, .Iso, 64u32, 64u32)?
+    assert same_bytes(half.pixels, half_again.pixels)
+    assert !same_bytes(half.pixels, solid.pixels)
+    assert non_background_count(half) > 0
+    let found = false
+    for i in 0..64 * 64 {
+        let h = half.pixels[i * 4]
+        let s = solid.pixels[i * 4]
+        if s > 100u8 && h > 24u8 && h < s { found = true }
+    }
+    assert found
+}
+
+test "raster transparent node does not hide opaque node behind it" {
+    let s = Scene.new(100)
+    s.add_material(Material {
+        name: "glass"
+        base_color: "#ff0000"
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha: 0.25
+    })?
+    s.add(Node {
+        name: "back"
+        parent: .None
+        transform: raster_transform(0.0, 0.0, 0.0)
+        mesh: cube(2.0)?
+    })?
+    s.add(Node {
+        name: "front"
+        parent: .None
+        transform: raster_transform(0.0, 0.0, 0.0)
+        mesh: cube(3.0)?
+        material: .Some("glass")
+    })?
+    let image = render(s, .Iso, 64u32, 64u32)?
+    let again = render(s, .Iso, 64u32, 64u32)?
+    assert same_bytes(image.pixels, again.pixels)
+    assert non_background_count(image) > 0
 }

@@ -324,3 +324,47 @@ test "scene report walks nodes in insertion order" {
     assert records[0].1.watertight
     assert !records[1].1.watertight
 }
+
+test "inspect warnings name the node an agent must fix" {
+    // Empty scene: one scene-level warning, node null.
+    let empty = scene_report_json(Scene.new(1000u64))
+    assert empty.contains("\"warnings\":[{\"code\":\"empty_scene\",\"node\":null}]")
+    // Clean closed cube: no warnings at all.
+    let clean_scene = Scene.new(1000u64)
+    let clean_node = Node {
+        name: "box"
+        parent: .None
+        transform: Transform {
+            pos: inspect_point(0.0, 0.0, 0.0)
+            rot_deg: inspect_point(0.0, 0.0, 0.0)
+            scale: inspect_point(1.0, 1.0, 1.0)
+        }
+        mesh: cube(2.0)?
+    }
+    clean_scene.add(move clean_node)?
+    assert scene_report_json(clean_scene).contains("\"warnings\":[]")
+    assert mesh_report_json(cube(2.0)?).contains("\"warnings\":[]")
+    // Open sheet plus a dangling material reference: both codes, in node
+    // order, and the mesh report carries the topology code with node null.
+    let s = Scene.new(1000u64)
+    let sheet = Node {
+        name: "sheet"
+        parent: .None
+        transform: Transform {
+            pos: inspect_point(0.0, 0.0, 0.0)
+            rot_deg: inspect_point(0.0, 0.0, 0.0)
+            scale: inspect_point(1.0, 1.0, 1.0)
+        }
+        mesh: plane(2.0, 1u32)?
+        material: .Some("ghost")
+    }
+    s.add(move sheet)?
+    let report = scene_report_json(s)
+    assert report == scene_report_json(s)
+    assert report.contains("{\"code\":\"not_watertight\",\"node\":\"sheet\"}")
+    assert report.contains("{\"code\":\"unknown_material\",\"node\":\"sheet\"}")
+    let open_at = report.find("not_watertight") ?? 0u64
+    let ghost_at = report.find("unknown_material") ?? 0u64
+    assert open_at < ghost_at
+    assert mesh_report_json(plane(2.0, 1u32)?).contains("{\"code\":\"not_watertight\",\"node\":null}")
+}

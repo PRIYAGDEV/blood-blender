@@ -18,6 +18,7 @@ fn shading_test_material(metallic: f64, roughness: f64, emission: f64) -> Resolv
         metallic
         roughness
         emission
+        alpha: 1.0
     }
 }
 
@@ -71,4 +72,54 @@ test "shading metallic increases specular response deterministically" {
     let metal_pixel = shade_surface(normal, normal, 1.0, light, metal, false)
     assert metal_pixel.0 > plain_pixel.0
     assert metal_pixel == shade_surface(normal, normal, 1.0, light, metal, false)
+}
+
+fn shading_extra_light(kind: str, pos: Vec3, direction: Vec3, color: str, energy: f64) -> Light {
+    Light {
+        name: "extra"
+        kind: kind.clone()
+        pos
+        direction
+        color: color.clone()
+        energy
+        shadows: false
+    }
+}
+
+test "shading point light brightens near surface and attenuates with distance" {
+    let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let dark_sun = shading_test_light(Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 0.0)
+    let material = shading_test_material(0.0, 1.0, 0.0)
+    let world = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let none = shade_surface_lights(normal, normal, 1.0, world, dark_sun, Vec.new<Light>(), material, false)
+    let near_lights = Vec.new<Light>()
+    let _ = near_lights.push(shading_extra_light("point", Vec3 { x: 0.0, y: 1.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, "#ffffff", 2.0))
+    let near = shade_surface_lights(normal, normal, 1.0, world, dark_sun, near_lights, material, false)
+    let far_lights = Vec.new<Light>()
+    let _ = far_lights.push(shading_extra_light("point", Vec3 { x: 0.0, y: 10.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, "#ffffff", 2.0))
+    let far = shade_surface_lights(normal, normal, 1.0, world, dark_sun, far_lights, material, false)
+    assert near.0 > far.0
+    assert far.0 > none.0
+    assert near == shade_surface_lights(normal, normal, 1.0, world, dark_sun, near_lights, material, false)
+}
+
+test "shading spot cone and ambient fill are deterministic" {
+    let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let dark_sun = shading_test_light(Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 0.0)
+    let material = shading_test_material(0.0, 1.0, 0.0)
+    let world = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let none = shade_surface_lights(normal, normal, 1.0, world, dark_sun, Vec.new<Light>(), material, false)
+    let aimed = Vec.new<Light>()
+    let _ = aimed.push(shading_extra_light("spot", Vec3 { x: 0.0, y: 3.0, z: 0.0 }, Vec3 { x: 0.0, y: -1.0, z: 0.0 }, "#ff0000", 3.0))
+    let spot_on = shade_surface_lights(normal, normal, 1.0, world, dark_sun, aimed, material, false)
+    assert spot_on.0 > none.0
+    assert spot_on.1 == none.1
+    let away = Vec.new<Light>()
+    let _ = away.push(shading_extra_light("spot", Vec3 { x: 0.0, y: 3.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 }, "#ff0000", 3.0))
+    assert shade_surface_lights(normal, normal, 1.0, world, dark_sun, away, material, false) == none
+    let fill = Vec.new<Light>()
+    let _ = fill.push(shading_extra_light("ambient", Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, "#0000ff", 0.5))
+    let ambient_lit = shade_surface_lights(normal, normal, 1.0, world, dark_sun, fill, material, false)
+    assert ambient_lit.2 > none.2
+    assert ambient_lit.0 == none.0
 }
