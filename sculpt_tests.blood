@@ -1,0 +1,135 @@
+namespace blender
+
+fn sculpt_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn sculpt_test_mesh() -> IndexedMesh {
+    let mesh = IndexedMesh.empty()
+    let _ = mesh.positions.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let _ = mesh.positions.push(Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let _ = mesh.positions.push(Vec3 { x: 0.0, y: 1.0, z: 1.0 })
+    for _ in 0..3u64 {
+        let _ = mesh.normals.push(Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+        let _ = mesh.uvs.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    }
+    let _ = mesh.triangles.push(Triangle { a: 0u32, b: 1u32, c: 2u32 })
+    mesh
+}
+
+fn sculpt_test_same_mesh(a: IndexedMesh, b: IndexedMesh) -> bool {
+    if a.positions.len() != b.positions.len() || a.normals.len() != b.normals.len() || a.triangles.len() != b.triangles.len() {
+        return false
+    }
+    for i in 0..a.positions.len() {
+        if a.positions[i].x.to_bits() != b.positions[i].x.to_bits() || a.positions[i].y.to_bits() != b.positions[i].y.to_bits() || a.positions[i].z.to_bits() != b.positions[i].z.to_bits() {
+            return false
+        }
+    }
+    for i in 0..a.triangles.len() {
+        if a.triangles[i].a != b.triangles[i].a || a.triangles[i].b != b.triangles[i].b || a.triangles[i].c != b.triangles[i].c {
+            return false
+        }
+    }
+    true
+}
+
+fn sculpt_test_scene() -> Scene fails { SceneError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node {
+        name: "mesh"
+        parent: .None
+        transform: default_transform()
+        mesh: sculpt_test_mesh()
+        material: .None
+    })?
+    s
+}
+
+test "sculpt draw affects exact vertices and is deterministic" {
+    let stroke = sculpt_parse(sculpt_test_data("{\"target\":\"mesh\",\"brush\":\"draw\",\"center\":[0,0,0],\"radius\":0.1,\"strength\":0.5,\"normal\":[0,0,1]}")?)?
+    let first = sculpt_apply(sculpt_test_mesh(), stroke.clone())?
+    let second = sculpt_apply(sculpt_test_mesh(), stroke)?
+    assert first.1 == 1u64
+    assert sculpt_test_same_mesh(first.0, second.0)
+    assert first.0.positions[0].z == 0.5
+    assert first.0.positions[1].z == 0.0
+    assert first.0.positions[2].z == 1.0
+}
+
+test "sculpt inflate smooth flatten and pinch are deterministic" {
+    let brushes = ["inflate", "smooth", "flatten", "pinch"]
+    for i in 0..brushes.len() {
+        let text = "{\"target\":\"mesh\",\"brush\":\"${brushes[i]}\",\"center\":[0,0,0],\"radius\":2,\"strength\":0.5,\"normal\":[0,0,1]}"
+        let stroke = sculpt_parse(sculpt_test_data(text)?)?
+        let first = sculpt_apply(sculpt_test_mesh(), stroke.clone())?
+        let second = sculpt_apply(sculpt_test_mesh(), stroke)?
+        assert sculpt_test_same_mesh(first.0, second.0)
+        assert first.1 == 3u64
+    }
+}
+
+test "sculpt strokes persist once and never accumulate on load or prepare" {
+    let configured = wave_apply(sculpt_test_scene()?, "sculpt", "set", "stroke", sculpt_test_data("{\"target\":\"mesh\",\"brush\":\"draw\",\"center\":[0,0,0],\"radius\":0.1,\"strength\":0.5,\"normal\":[0,0,1]}")?)?
+    assert configured.scene.nodes[0].mesh.positions[0].z == 0.5
+    assert configured.scene.extensions.len() == 1
+    let encoded = scene_to_json(configured.scene)
+    let restored = scene_from_json(encoded.clone())?
+    let prepared = wave_prepare_scene(restored, 0)?
+    assert prepared.nodes[0].mesh.positions[0].z == 0.5
+    assert scene_to_json(prepared) == encoded
+    let duplicate: Option<WaveOutcome> = try { wave_apply(configured.scene.clone(), "sculpt", "set", "stroke", sculpt_test_data("{\"target\":\"mesh\",\"brush\":\"draw\",\"center\":[0,0,0],\"radius\":0.1,\"strength\":0.5}")?)? }
+    assert duplicate.is_none()
+    assert configured.scene.nodes[0].mesh.positions[0].z == 0.5
+}
+
+test "sculpt validation is atomic and delete removes only the stroke record" {
+    let s = sculpt_test_scene()?
+    let missing: Option<WaveOutcome> = try { wave_apply(s.clone(), "sculpt", "set", "stroke", sculpt_test_data("{\"target\":\"ghost\"}")?)? }
+    assert missing.is_none()
+    let radius: Option<WaveOutcome> = try { wave_apply(s.clone(), "sculpt", "set", "stroke", sculpt_test_data("{\"target\":\"mesh\",\"radius\":0}")?)? }
+    assert radius.is_none()
+    let empty: Option<WaveOutcome> = try { wave_apply(s.clone(), "sculpt", "set", "stroke", sculpt_test_data("{\"target\":\"mesh\",\"center\":[99,99,99],\"radius\":0.1}")?)? }
+    assert empty.is_none()
+    let brush: Option<WaveOutcome> = try { wave_apply(s.clone(), "sculpt", "set", "stroke", sculpt_test_data("{\"target\":\"mesh\",\"brush\":\"unknown\"}")?)? }
+    assert brush.is_none()
+    assert s.extensions.is_empty()
+    assert s.nodes[0].mesh.positions[0].z == 0.0
+    let configured = wave_apply(s, "sculpt", "set", "stroke", sculpt_test_data("{\"target\":\"mesh\",\"brush\":\"draw\",\"center\":[0,0,0],\"radius\":0.1,\"strength\":0.5,\"normal\":[0,0,1]}")?)?
+    let deleted = wave_apply(configured.scene, "sculpt", "delete", "stroke", std.json.Value.Null)?
+    assert deleted.scene.extensions.is_empty()
+    assert deleted.scene.nodes[0].mesh.positions[0].z == 0.5
+}
+
+test "sculpt render is deterministic and differs from unsculpted mesh" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "sphere", parent: .None, transform: default_transform(), mesh: sphere(1.0, 16u32, 8u32)?, material: .None })?
+    let configured = wave_apply(s.clone(), "sculpt", "set", "stroke", sculpt_test_data("{\"target\":\"sphere\",\"brush\":\"inflate\",\"center\":[0,1,0],\"radius\":0.75,\"strength\":0.35}")?)?
+    let camera = perspective_camera_for_scene(s, 64u32, 64u32)?
+    let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+    let options = legacy_options(false, 1u32)
+    let plain = render_camera_png(s, request, 64u32, 64u32, options)?
+    let first = render_camera_png(configured.scene.clone(), request, 64u32, 64u32, options)?
+    let second = render_camera_png(configured.scene, request, 64u32, 64u32, options)?
+    assert first == second
+    assert first != plain
+}
+
+test "sculpt JSON-RPC applies once lists and rejects atomically" {
+    provide { std.sys.MemFs } {
+        let add = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"add\",\"params\":{\"kind\":\"sphere\",\"name\":\"sphere\"}}", ".", DEFAULT_MAX_TRIS)
+        assert add.contains("\"ok\":true")
+        let set = handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wave\",\"params\":{\"feature\":\"sculpt\",\"action\":\"set\",\"name\":\"stroke\",\"data\":{\"target\":\"sphere\",\"brush\":\"inflate\",\"center\":[0,1,0],\"radius\":0.75,\"strength\":0.35}}}", ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        let first = std.sys.Fs.read_text(scene_path("."))?
+        let inspect = handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"inspect\",\"params\":{}}", ".", DEFAULT_MAX_TRIS)
+        assert inspect.contains("sphere")
+        assert std.sys.Fs.read_text(scene_path("."))? == first
+        let listed = handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"wave\",\"params\":{\"feature\":\"sculpt\",\"action\":\"list\"}}", ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("stroke")
+        assert listed.contains("affected")
+        let rejected = handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"wave\",\"params\":{\"feature\":\"sculpt\",\"action\":\"set\",\"name\":\"bad\",\"data\":{\"target\":\"ghost\"}}}", ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false")
+        assert std.sys.Fs.read_text(scene_path("."))? == first
+    }
+}

@@ -261,7 +261,10 @@ pub fn wave_apply(move s: Scene, feature: str, action: str, name: str, data: std
         if feature == "shader" {
             return shader_set(move s, name, data)?
         }
-        fail wave_invalid("unknown wave feature '$feature'; expected fog, hair, ocean, geometry or shader")
+        if feature == "sculpt" {
+            return sculpt_set(move s, name, data)?
+        }
+        fail wave_invalid("unknown wave feature '$feature'; expected fog, hair, ocean, geometry, shader or sculpt")
     }
     if action == "delete" {
         let index = wave_find(s, feature, name) ?? {

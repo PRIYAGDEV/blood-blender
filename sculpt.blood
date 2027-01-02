@@ -1,0 +1,152 @@
+namespace blender
+
+pub struct SculptStroke {
+    pub target: str
+    pub brush: str
+    pub center: Vec3
+    pub radius: f64
+    pub strength: f64
+    pub normal: Vec3
+}
+
+fn sculpt_invalid(message: str) -> WaveError {
+    wave_invalid(message)
+}
+
+pub fn sculpt_parse(data: std.json.Value) -> SculptStroke fails { WaveError } {
+    if !data.is_object() {
+        fail sculpt_invalid("sculpt data must be an object")
+    }
+    let target = wave_string(data, "target", "")?
+    let brush = wave_string(data, "brush", "inflate")?
+    let center = wave_vec3(data, "center", Vec3 { x: 0.0, y: 0.0, z: 0.0 })?
+    let radius = wave_number(data, "radius", 0.5)?
+    let strength = wave_number(data, "strength", 0.1)?
+    let normal = wave_vec3(data, "normal", Vec3 { x: 0.0, y: 1.0, z: 0.0 })?.normalized()
+    if target.is_empty() {
+        fail sculpt_invalid("sculpt target is required")
+    }
+    if brush != "draw" && brush != "inflate" && brush != "smooth" && brush != "flatten" && brush != "pinch" {
+        fail sculpt_invalid("sculpt brush must be draw, inflate, smooth, flatten or pinch")
+    }
+    if radius <= 0.0 || radius > 100.0 {
+        fail sculpt_invalid("sculpt radius must be greater than 0 and at most 100")
+    }
+    if strength < -2.0 || strength > 2.0 {
+        fail sculpt_invalid("sculpt strength must be between -2 and 2")
+    }
+    if normal.length() <= 1e-12 {
+        fail sculpt_invalid("sculpt normal must be non-zero")
+    }
+    SculptStroke { target, brush, center, radius, strength, normal }
+}
+
+fn sculpt_falloff(distance: f64, radius: f64) -> f64 {
+    let t = std.f64.clamp(1.0 - distance / radius, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn sculpt_apply(mesh: IndexedMesh, stroke: SculptStroke) -> (IndexedMesh, u64) fails { WaveError } {
+    mesh.validate() catch {
+        _ => fail sculpt_invalid("sculpt target mesh is invalid"),
+    }
+    let count = mesh.positions.len()
+    let sums = Vec.filled<Vec3>(count, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let neighbors = Vec.filled<u64>(count, 0u64)
+    if stroke.brush == "smooth" {
+        for i in 0..mesh.triangles.len() {
+            let triangle = mesh.triangles[i]
+            let indices = [triangle.a, triangle.b, triangle.c]
+            for edge in 0..3u64 {
+                let a = indices[edge].to_u64()
+                let b = indices[(edge + 1u64) % 3u64].to_u64()
+                sums[a] = sums[a].add(mesh.positions[b])
+                sums[b] = sums[b].add(mesh.positions[a])
+                neighbors[a] += 1u64
+                neighbors[b] += 1u64
+            }
+        }
+    }
+    let updated = Vec.new<Vec3>()
+    let affected = 0u64
+    for i in 0..count {
+        let position = mesh.positions[i]
+        let distance = position.sub(stroke.center).length()
+        if distance > stroke.radius {
+            let _ = updated.push(move position)
+            continue
+        }
+        affected += 1u64
+        let falloff = sculpt_falloff(distance, stroke.radius)
+        let amount = stroke.strength * falloff
+        let next = if stroke.brush == "draw" {
+            position.add(stroke.normal.scale(amount))
+        } else if stroke.brush == "inflate" {
+            let normal = if i < mesh.normals.len() { mesh.normals[i] } else { stroke.normal }
+            position.add(normal.scale(amount))
+        } else if stroke.brush == "smooth" {
+            if neighbors[i] == 0 {
+                position
+            } else {
+                let average = sums[i].scale(1.0 / neighbors[i].to_f64())
+                position.scale(1.0 - amount).add(average.scale(amount))
+            }
+        } else if stroke.brush == "flatten" {
+            let distance_to_plane = position.sub(stroke.center).dot(stroke.normal)
+            position.sub(stroke.normal.scale(distance_to_plane * amount))
+        } else {
+            let amount = std.f64.clamp(amount * 0.25, -1.0, 1.0)
+            position.scale(1.0 - amount).add(stroke.center.scale(amount))
+        }
+        let _ = updated.push(move next)
+    }
+    if affected == 0 {
+        fail sculpt_invalid("sculpt brush radius does not contain any target vertices")
+    }
+    let result = IndexedMesh.empty()
+    result.material_id = mesh.material_id
+    result.positions = updated
+    for i in 0..mesh.normals.len() {
+        let _ = result.normals.push(move mesh.normals[i])
+    }
+    for i in 0..mesh.uvs.len() {
+        let _ = result.uvs.push(move mesh.uvs[i])
+    }
+    for i in 0..mesh.triangles.len() {
+        let _ = result.triangles.push(move mesh.triangles[i])
+    }
+    result.recompute_normals()
+    result.validate() catch {
+        _ => fail sculpt_invalid("sculpt brush produced an invalid mesh"),
+    }
+    (result, affected)
+}
+
+fn sculpt_canonical(stroke: SculptStroke, affected: u64) -> std.json.Value fails { WaveError } {
+    let target = json_escape(stroke.target)
+    let brush = json_escape(stroke.brush)
+    let center = ""
+    push_json_vec3(mut center, stroke.center)
+    let normal = ""
+    push_json_vec3(mut normal, stroke.normal)
+    let radius = format_f64(stroke.radius)
+    let strength = format_f64(stroke.strength)
+    wave_json_value("{\"target\":\"$target\",\"brush\":\"$brush\",\"center\":$center,\"radius\":$radius,\"strength\":$strength,\"normal\":$normal,\"affected\":$affected}")?
+}
+
+pub fn sculpt_set(move s: Scene, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
+    wave_validate_name(name)?
+    if wave_find(s, "sculpt", name).is_some() {
+        fail sculpt_invalid("sculpt stroke '$name' already exists; use a new stroke name")
+    }
+    let stroke = sculpt_parse(data)?
+    let target = s.find(stroke.target) ?? {
+        fail WaveError.NotFound { message: "sculpt target '${stroke.target}' was not found" }
+    }
+    let applied = sculpt_apply(s.nodes[target].mesh.clone(), stroke.clone())?
+    s.nodes[target].mesh = applied.0
+    let canonical = sculpt_canonical(stroke, applied.1)?
+    let extension = WaveExtension { feature: "sculpt", name: name.clone(), data: canonical }
+    let updated = wave_upsert(move s, extension.clone())?
+    WaveOutcome { scene: updated, result: std.json.encode(extension), changed: true }
+}

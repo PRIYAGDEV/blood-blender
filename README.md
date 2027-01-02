@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 460 tests
+   blood test      # 466 tests
    blood build     # produces blender.exe
    ```
 
@@ -625,6 +625,26 @@ MCP uses `scene_wave` with `feature: "shader"`. Resolution accepts 1..256. The m
 
 This 640×420 SSAA 2 perspective ACES render compares a 64×64 seeded two-color noise shader on the left sphere with the original smooth material on the right. Two fresh CLI/RPC workflows and a repeat render produced byte-identical compact scene JSON and PNG. PNG SHA-256: `e41f0627e26985ef11313012d4cdb5915ebcf2fde32034704c83b97885b02ad1`; scene SHA-256: `a999a8e9ca0a1a7692631fefd039d86c31b08e256fc97ac2655eac927c6447dd`. The reproducible input is [proof/milestone-14-shader.scene.json](proof/milestone-14-shader.scene.json). Blood checks pass with 460/460 tests; MCP unit tests pass 11/11, and the shader plus ordinary texture MCP integrations verify compact textures, deterministic renders, restore behavior and atomic errors.
 
+## Deterministic sculpting brushes
+
+`wave sculpt set` applies one named stroke immediately to a target mesh and stores its parameters plus affected-vertex count as a stroke record. Brushes are `draw` (along a supplied normal), `inflate` (along vertex normals), `smooth` (fixed-order Laplacian neighbors), `flatten` (onto a plane), and `pinch` (toward the brush center). Controls are `target`, `brush`, `center`, `radius` (0..100), `strength` (-2..2), and `normal`.
+
+```powershell
+.\blender.exe wave sculpt set --name inflate --target sphere --brush inflate --center 0,1,0 --radius 0.75 --strength 0.45 --dir . --json
+.\blender.exe wave sculpt set --name smooth --target sphere --brush smooth --center 0,0.75,0.45 --radius 0.55 --strength 0.25 --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"wave","params":{"feature":"sculpt","action":"set","name":"stroke","data":{"target":"sphere","brush":"inflate","center":[0,1,0],"radius":0.75,"strength":0.35}}}' | .\blender.exe serve --dir .
+```
+
+MCP uses `scene_wave` with `feature: "sculpt"`. Strokes use smooth radial falloff and compute all output positions from the original mesh in fixed vertex order. The edited mesh persists, but loading, inspecting, or rendering never reapplies the stroke. Duplicate stroke names, missing targets, empty radii, invalid normals/ranges, and invalid output meshes are atomic JSON errors. Delete removes only the stroke record; undo/redo remains the way to revert the mesh edit.
+
+**Limit:** these are deterministic vertex brushes, not dynamic-topology sculpting, multiresolution displacement, or paint-based mask systems.
+
+### Milestone 15 proof
+
+![Deterministic sculpting proof](proof/milestone-15-sculpt.png)
+
+This 640×420 SSAA 2 perspective ACES render compares an inflated and smoothed left sphere with an untouched right sphere. Two fresh CLI/RPC workflows and a repeat render produced byte-identical scene JSON and PNG, with no stroke accumulation. PNG SHA-256: `1cf9ce7afd25caac3ed97ecffe4fbaf053ad4c0c50f76f2a551ae4d672bd9c32`; scene SHA-256: `1dbc5207fa567a782521396bba5cc8d1e6f5678101ce2925fbd02650afd48c74`. The reproducible input is [proof/milestone-15-sculpt.scene.json](proof/milestone-15-sculpt.scene.json). Blood checks pass with 466/466 tests; MCP unit tests pass 11/11, and the sculpt MCP integration verifies affected counts, deterministic renders, unchanged scene bytes and atomic errors.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -637,7 +657,7 @@ This 640×420 SSAA 2 perspective ACES render compares a 64×64 seeded two-color 
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
 | `physics body\|cloth\|bake <node>` | Configure fixed-step rigid bodies or pinned cloth, or bake a rigid body to linear transform keyframes |
-| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog`, `hair`/`fur`, `ocean`, procedural `geometry` graphs, and baked `shader` graphs |
+| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog`, `hair`/`fur`, `ocean`, `geometry`, `shader`, and non-accumulating `sculpt` strokes |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
@@ -717,6 +737,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Ocean is a four-component directional-wave surface, not CFD, spray, or a conservative water-volume solver.
 - Geometry graphs support a fixed deterministic mesh-op subset, not Blender fields, instances, or node groups.
 - Shader graphs bake fixed UV textures with constant PBR channels, not a dynamic per-ray shader VM or OSL.
+- Sculpt brushes edit existing vertices only, without dynamic topology or multiresolution masks.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
