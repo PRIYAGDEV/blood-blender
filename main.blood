@@ -165,10 +165,11 @@ fn cli_render_options(o: Options) -> Option<RenderOptions> {
     let shadows = cli_bool_option(o, "shadows", base.shadows) ?? { return .None }
     let ssaa = cli_ssaa_option(o) ?? { return .None }
     let legacy = cli_bool_option(o, "legacy_lighting", base.legacy_lighting) ?? { return .None }
-    if !legacy {
-        shading_validate_options(o) catch {
-            ShadingError.Invalid { .. } => return .None,
-        }
+    // Validated unconditionally: a value that cannot render must be rejected
+    // whether or not the caller opted into the quality shading path, otherwise
+    // `--shadow_radius -1` silently succeeds and reports a nonsense number.
+    shading_validate_options(o) catch {
+        ShadingError.Invalid { .. } => return .None,
     }
     .Some(RenderOptions {
         shadows
@@ -585,6 +586,150 @@ fn parse_view(text: str) -> Option<View> {
     }
 }
 
+pub fn view_name(v: View) -> str {
+    match v {
+        .Front => "front"
+        .Side => "side"
+        .Top => "top"
+        .Iso => "iso",
+    }
+}
+
+/// Everything one render needs to decide how to frame the shot.
+pub struct CameraRequest {
+    pub projection: Projection
+    /// The orthographic preset. Only consulted when `projection` is
+    /// `Orthographic`.
+    pub view: View
+    pub camera: PerspectiveCamera
+}
+
+/// Message every surface returns when camera parameters cannot be understood.
+/// One string, one wording, so an agent can pattern-match on it.
+pub const CAMERA_ERROR: str = "invalid camera; view expects front, side, top or iso, projection expects orthographic or perspective, camera_pos/look_at expect x,y,z, and fov, focal, roll, near, far expect numbers. Perspective-only keys are rejected on orthographic renders."
+
+/// Optional finite number from a CLI key: absent -> `.Some(.None)`, present but
+/// not a number -> the whole option set is rejected.
+fn cli_optional_number(o: Options, key: str) -> Option<Option<f64>> {
+    if o.get(key) is .Some(text) {
+        let value = std.num.parse_f64(text.trim()) ?? { return .None }
+        if !std.f64.is_finite(value) {
+            return .None
+        }
+        return .Some(.Some(value))
+    }
+    .Some(.None)
+}
+
+/// Optional `x,y,z` from a CLI key. Accepts both `camera_pos` and `pos`, and
+/// both `look_at` and `target`, so the flag set reads naturally either way.
+fn cli_optional_vec3(o: Options, primary: str, alias: str) -> Option<Option<Vec3>> {
+    if o.get(primary) is .Some(text) {
+        return .Some(.Some(parse_vec3(text) ?? { return .None }))
+    }
+    if o.get(alias) is .Some(text) {
+        return .Some(.Some(parse_vec3(text) ?? { return .None }))
+    }
+    .Some(.None)
+}
+
+fn cli_parse_projection(o: Options) -> Option<Option<bool>> {
+    if o.get("projection") is .Some(text) {
+        let lower = std.text.ascii_lower_str(text.trim())
+        if lower == "perspective" {
+            return .Some(.Some(false))
+        }
+        if lower == "orthographic" || lower == "ortho" {
+            return .Some(.Some(true))
+        }
+        return .None
+    }
+    if o.get("perspective") is .Some(_) {
+        return .Some(.Some(false))
+    }
+    if o.get("orthographic") is .Some(_) {
+        return .Some(.Some(true))
+    }
+    .Some(.None)
+}
+
+/// Resolve the camera for a CLI render.
+///
+/// Orthographic wins by default, so a plain `blender render` is byte-identical
+/// to before Part B. Only an explicit `--projection perspective` (or
+/// `--perspective`, or a scene with `settings.orthographic: false`) selects the
+/// perspective path. On the orthographic path every perspective-only key is
+/// REJECTED rather than silently dropped: silently ignoring them is how an agent
+/// ends up with a frame it did not ask for and no error explaining it.
+pub fn cli_camera_request(cli: Cli, s: Scene, width: u32, height: u32) -> Option<CameraRequest> fails { CameraError } {
+    if cli.opts.get("view") is .Some(text) && parse_view(text) is .None {
+        return .None
+    }
+    let view = if cli.opts.get("view") is .Some(text) {
+        parse_view(text) ?? View.Iso
+    } else {
+        View.Iso
+    }
+    let requested = cli_parse_projection(cli.opts) ?? { return .None }
+    let projection = resolve_projection(s.settings, requested)
+    let settings = s.settings
+    let pos = cli_optional_vec3(cli.opts, "camera_pos", "pos") ?? { return .None }
+    let target = cli_optional_vec3(cli.opts, "look_at", "target") ?? { return .None }
+    let fov = cli_optional_number(cli.opts, "fov") ?? { return .None }
+    let focal = cli_optional_number(cli.opts, "focal") ?? { return .None }
+    let roll = cli_optional_number(cli.opts, "roll") ?? { return .None }
+    let near = cli_optional_number(cli.opts, "near") ?? { return .None }
+    let far = cli_optional_number(cli.opts, "far") ?? { return .None }
+    if projection is .Orthographic {
+        let perspective_keys = pos is .Some(_) || target is .Some(_) || fov is .Some(_)
+            || focal is .Some(_) || roll is .Some(_) || near is .Some(_) || far is .Some(_)
+        if perspective_keys {
+            fail camera_invalid("camera_pos, look_at, fov, focal, roll, near and far only apply to perspective renders; add --projection perspective (or set \"orthographic\": false in the scene settings) because the fixed iso/front/side/top views ignore them")
+        }
+    }
+    // An explicit focal length wins; otherwise the scene's stored millimetres.
+    let focal_value: Option<f64> = if focal is .Some(value) { Option<f64>.Some(value) } else { Option<f64>.Some(settings.focal_length_mm) }
+    let camera = perspective_camera(
+        pos ?? s.camera.pos
+        target ?? s.camera.target
+        s.camera.up
+        fov
+        focal_value
+        roll ?? settings.roll_deg
+        near ?? settings.near
+        far ?? settings.far
+        width
+        height
+    )?
+    Option<CameraRequest>.Some(CameraRequest { projection, view, camera })
+}
+
+/// Render a resolved request to PNG bytes.
+///
+/// Both projections go through the same option bundle, so shadows, SSAA and tone
+/// mapping behave identically. A mesh fault is folded into `CameraError` with an
+/// explicit message so callers have exactly one error type to handle.
+pub fn render_camera_png(s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions) -> Vec<u8> fails { CameraError } {
+    let png: Option<Vec<u8>> = try {
+        match request.projection {
+            .Orthographic => render_png_with_options(s, request.view, width, height, options)?
+            .Perspective => render_perspective_png(s, request.camera, width, height, options)?
+        }
+    }
+    match png {
+        .Some(bytes) => bytes,
+        .None => fail camera_invalid("could not render scene: the mesh or the output dimensions were rejected"),
+    }
+}
+
+/// The `camera` half of a render response.
+pub fn camera_state_json(request: CameraRequest) -> str {
+    let projection = projection_name(request.projection)
+    let view = view_name(request.view)
+    let perspective = perspective_to_json(request.camera)
+    "{\"projection\":\"$projection\",\"view\":\"$view\",\"perspective\":$perspective}"
+}
+
 /// Human- and agent-readable summary of the quality knobs actually used, so a
 /// render response says exactly which shading path produced the image.
 pub fn render_options_json(options: RenderOptions) -> str {
@@ -600,10 +745,6 @@ pub fn render_options_json(options: RenderOptions) -> str {
 }
 
 fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let view_text = cli.opts.get("view") ?? "iso"
-    let view = parse_view(view_text) ?? {
-        return fail_with(.Usage, "unknown view '$view_text'. expected front, side, top or iso", cli.json, "null")
-    }
     let out = cli.opts.get("out") ?? "render.png"
     let width = cli.opts.uint("width", 512).to_u32()
     let height = cli.opts.uint("height", 512).to_u32()
@@ -613,8 +754,13 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
-    let png = render_png_with_options(s, view, width, height, options) catch {
-        _ => return fail_with(.InvalidMesh, "could not render scene", cli.json, "null")
+    let request = cli_camera_request(cli, s, width, height) catch {
+        CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
+    } ?? {
+        return fail_with(.Usage, CAMERA_ERROR, cli.json, "null")
+    }
+    let png = render_camera_png(s, request, width, height, options) catch {
+        CameraError.Invalid { message } => return fail_with(.InvalidScene, message, cli.json, "null"),
     }
     make_parent_dirs(out) catch {
         error => return fail_with(.Io, "could not create parent directory for '$out': $error", cli.json, "null")
@@ -626,13 +772,16 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let shadows = inspect_bool(options.shadows)
     let light = light_state_json(active_directional_light(s))
     let quality = render_options_json(options)
-    ok_with("{\"rendered\":\"$out\",\"view\":\"$view_text\",\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light,\"quality\":$quality}", cli.json, summary_json(s))
+    let view = camera_state_json(request)
+    let escaped_out = json_escape(out)
+    ok_with("{\"rendered\":\"$escaped_out\",\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light,\"quality\":$quality}", cli.json, summary_json(s))
 }
 
 fn fail_motion_with(error: MotionError, json: bool) -> u8 needs { std.sys.Stdio } {
     match error {
         .Invalid { message } => fail_with(.InvalidParams, message, json, "null"),
         .NotFound { message } => fail_with(.NotFound, message, json, "null"),
+        .InvalidCamera { message } => fail_with(.InvalidParams, message, json, "null"),
     }
 }
 
@@ -742,10 +891,6 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let frame = cli_motion_frame(cli, 1) ?? {
         return fail_with(.InvalidParams, "frame must be a non-negative integer", cli.json, "null")
     }
-    let view_text = cli.opts.get("view") ?? "iso"
-    let view = parse_view(view_text) ?? {
-        return fail_with(.Usage, "unknown view '$view_text'. expected front, side, top or iso", cli.json, "null")
-    }
     let out = cli.opts.get("out") ?? "frame-$frame.png"
     let width = cli.opts.uint("width", 512).to_u32()
     let height = cli.opts.uint("height", 512).to_u32()
@@ -755,9 +900,15 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
         return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
-    let png = motion_render_png(s.clone(), frame, view, width, height, options) catch {
+    let request = cli_camera_request(cli, s, width, height) catch {
+        CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
+    } ?? {
+        return fail_with(.Usage, CAMERA_ERROR, cli.json, "null")
+    }
+    let png = motion_render_camera_png(s.clone(), frame, request, width, height, options) catch {
         MotionError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         MotionError.NotFound { message } => return fail_with(.NotFound, message, cli.json, "null"),
+        MotionError.InvalidCamera { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         MeshError.IndexOutOfRange { .. } | MeshError.DegenerateTriangle { .. } | MeshError.NonFiniteVertex { .. } | MeshError.BudgetExceeded { .. } => return fail_with(.InvalidMesh, "could not render frame $frame", cli.json, "null"),
     }
     make_parent_dirs(out) catch {
@@ -770,8 +921,8 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let shadows = inspect_bool(options.shadows)
     let light = light_state_json(active_directional_light(s))
     let escaped_out = json_escape(out)
-    let escaped_view = json_escape(view_text)
-    ok_with("{\"rendered\":\"$escaped_out\",\"frame\":$frame,\"view\":\"$escaped_view\",\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", cli.json, summary_json(s))
+    let view = camera_state_json(request)
+    ok_with("{\"rendered\":\"$escaped_out\",\"frame\":$frame,\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", cli.json, summary_json(s))
 }
 
 fn parse_boolean_mode(text: str) -> Option<BoolOp> {

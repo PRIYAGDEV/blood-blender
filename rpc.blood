@@ -88,9 +88,177 @@ fn rpc_ssaa_option(params: std.json.Value) -> Option<u32> {
 }
 
 fn rpc_render_options(params: std.json.Value) -> Option<RenderOptions> {
-    let shadows = rpc_bool_option(params, "shadows", default_render_options().shadows) ?? { return .None }
+    let defaults = default_render_options()
+    let preset = if params.get_view("quality") is .Some(value) {
+        value.as_bool() ?? { return .None }
+    } else {
+        false
+    }
+    let base = if preset { quality_render_options() } else { defaults }
+    let shadows = rpc_bool_option(params, "shadows", base.shadows) ?? { return .None }
     let ssaa = rpc_ssaa_option(params) ?? { return .None }
-    .Some(RenderOptions { shadows, ssaa })
+    let legacy = if params.get_view("legacy_lighting") is .Some(value) {
+        value.as_bool() ?? { return .None }
+    } else {
+        if preset { false } else { base.legacy_lighting }
+    }
+    // Validate every quality knob before handing the bundle to the renderer, so
+    // a bad value is a clean JSON error instead of a silently clamped render.
+    // Reading from std.json.Value directly (rather than the flattened Options
+    // form) keeps the numeric precision the JSON carried.
+    let options = RenderOptions {
+        shadows
+        ssaa
+        shadow_radius: rpc_number(params, "shadow_radius", base.shadow_radius) ?? { return .None }
+        ambient_intensity: rpc_number(params, "ambient_intensity", base.ambient_intensity) ?? { return .None }
+        sky_color: rpc_color(params, "sky_color", base.sky_color) ?? { return .None }
+        ground_color: rpc_color(params, "ground_color", base.ground_color) ?? { return .None }
+        exposure: rpc_number(params, "exposure", base.exposure) ?? { return .None }
+        tone_map: rpc_tone_map(params, base.tone_map) ?? { return .None }
+        shadow_bias: rpc_number(params, "shadow_bias", base.shadow_bias) ?? { return .None }
+        legacy_lighting: legacy
+    }
+    check_render_options(options) catch {
+        ShadingError.Invalid { .. } => return .None,
+    }
+    .Some(options)
+}
+
+/// Optional finite number from a JSON object. Absent keeps `fallback`; present
+/// but not a number (or not finite) rejects the whole option bundle.
+fn rpc_number(params: std.json.Value, key: str, fallback: f64) -> Option<f64> {
+    if params.get_view(key) is .Some(value) {
+        let number = value.as_f64() ?? { return .None }
+        if !std.f64.is_finite(number) {
+            return .None
+        }
+        return .Some(number)
+    }
+    .Some(fallback)
+}
+
+fn rpc_color(params: std.json.Value, key: str, fallback: u32) -> Option<u32> {
+    if params.get_view(key) is .Some(value) {
+        let text = value.as_str() ?? { return .None }
+        let id = color_to_id(text.trim()) catch {
+            MaterialError.Invalid { .. } => return .None,
+        }
+        return .Some(id)
+    }
+    .Some(fallback)
+}
+
+fn rpc_tone_map(params: std.json.Value, fallback: ToneMap) -> Option<ToneMap> {
+    if params.get_view("tone_map") is .Some(value) {
+        let text = value.as_str() ?? { return .None }
+        return tone_map_parse(text.trim())
+    }
+    .Some(fallback)
+}
+
+/// Optional number param: absent -> `.Some(.None)`, present but null -> `.None`,
+/// present but not finite -> the enclosing option set is rejected.
+fn rpc_optional_number(params: std.json.Value, key: str) -> Option<Option<f64>> {
+    if params.get_view(key) is .Some(value) {
+        if value.is_null() {
+            return .Some(.None)
+        }
+        let number = value.as_f64() ?? { return .None }
+        if !std.f64.is_finite(number) {
+            return .None
+        }
+        return .Some(.Some(number))
+    }
+    .Some(.None)
+}
+
+fn rpc_optional_vec3(params: std.json.Value, primary: str, alias: str) -> Option<Option<Vec3>> {
+    if params.get_view(primary) is .Some(value) {
+        if value.is_null() {
+            return .Some(.None)
+        }
+        let parsed = agent_vec3(value, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, primary) catch {
+            _ => return .None,
+        }
+        return .Some(.Some(parsed))
+    }
+    if params.get_view(alias) is .Some(value) {
+        if value.is_null() {
+            return .Some(.None)
+        }
+        let parsed = agent_vec3(value, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, alias) catch {
+            _ => return .None,
+        }
+        return .Some(.Some(parsed))
+    }
+    .Some(.None)
+}
+
+fn rpc_parse_projection(params: std.json.Value) -> Option<Option<bool>> {
+    if params.get_view("projection") is .Some(value) {
+        let text = value.as_str() ?? { return .None }
+        let lower = std.text.ascii_lower_str(text)
+        if lower == "perspective" {
+            return .Some(.Some(false))
+        }
+        if lower == "orthographic" || lower == "ortho" {
+            return .Some(.Some(true))
+        }
+        return .None
+    }
+    if params.get_view("perspective") is .Some(_) {
+        return .Some(.Some(false))
+    }
+    if params.get_view("orthographic") is .Some(value) {
+        return .Some(.Some(value.as_bool() ?? { return .None }))
+    }
+    .Some(.None)
+}
+
+/// Resolve the camera for a `render` / `render_frame` JSON-RPC call.
+///
+/// Same rules as the CLI: orthographic unless the request or the scene says
+/// otherwise, and perspective-only parameters on an orthographic render are an
+/// error rather than being silently dropped.
+pub fn rpc_camera_request(params: std.json.Value, s: Scene, width: u32, height: u32) -> Option<CameraRequest> fails { CameraError } {
+    let view = if params.get_view("view") is .Some(value) {
+        let text = value.as_str() ?? { return .None }
+        parse_view(std.text.ascii_lower_str(text)) ?? { return .None }
+    } else {
+        View.Iso
+    }
+    let requested = rpc_parse_projection(params) ?? { return .None }
+    let projection = resolve_projection(s.settings, requested)
+    let settings = s.settings
+    let pos = rpc_optional_vec3(params, "camera_pos", "pos") ?? { return .None }
+    let target = rpc_optional_vec3(params, "look_at", "target") ?? { return .None }
+    let fov = rpc_optional_number(params, "fov") ?? { return .None }
+    let focal = rpc_optional_number(params, "focal") ?? { return .None }
+    let roll = rpc_optional_number(params, "roll") ?? { return .None }
+    let near = rpc_optional_number(params, "near") ?? { return .None }
+    let far = rpc_optional_number(params, "far") ?? { return .None }
+    if projection is .Orthographic {
+        let perspective_keys = pos is .Some(_) || target is .Some(_) || fov is .Some(_)
+            || focal is .Some(_) || roll is .Some(_) || near is .Some(_) || far is .Some(_)
+        if perspective_keys {
+            fail camera_invalid("camera_pos, look_at, fov, focal, roll, near and far only apply to perspective renders; add \"projection\": \"perspective\" (or set \"orthographic\": false in the scene settings) because the fixed iso/front/side/top views ignore them")
+        }
+    }
+    // An explicit focal length wins; otherwise the scene's stored millimetres.
+    let focal_value: Option<f64> = if focal is .Some(value) { Option<f64>.Some(value) } else { Option<f64>.Some(settings.focal_length_mm) }
+    let camera = perspective_camera(
+        pos ?? s.camera.pos
+        target ?? s.camera.target
+        s.camera.up
+        fov
+        focal_value
+        roll ?? settings.roll_deg
+        near ?? settings.near
+        far ?? settings.far
+        width
+        height
+    )?
+    Option<CameraRequest>.Some(CameraRequest { projection, view, camera })
 }
 
 fn rpc_options(params: std.json.Value) -> Options fails { AgentError } {
@@ -202,10 +370,6 @@ fn rpc_render_frame(params: std.json.Value, dir: str, max_tris: u64) -> str need
     let frame = rpc_motion_frame(params) ?? {
         return envelope_err(EnvelopeError { kind: .InvalidParams, message: "frame must be a non-negative integer" }, "null")
     }
-    let view_text = rpc_param_str(params, "view") ?? "iso"
-    let view = parse_view(view_text) ?? {
-        return envelope_err(EnvelopeError { kind: .Usage, message: "unknown view '$view_text'. expected front, side, top or iso" }, "null")
-    }
     let out = rpc_param_str(params, "out") ?? "frame-$frame.png"
     let width = rpc_param_uint(params, "width", 512).to_u32()
     let height = rpc_param_uint(params, "height", 512).to_u32()
@@ -215,9 +379,15 @@ fn rpc_render_frame(params: std.json.Value, dir: str, max_tris: u64) -> str need
     let s = load_scene_ok(dir, max_tris) ?? {
         return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
     }
-    let png = motion_render_png(s.clone(), frame, view, width, height, options) catch {
+    let request = rpc_camera_request(params, s, width, height) catch {
+        CameraError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+    } ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: CAMERA_ERROR }, "null")
+    }
+    let png = motion_render_camera_png(s.clone(), frame, request, width, height, options) catch {
         MotionError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
         MotionError.NotFound { message } => return envelope_err(EnvelopeError { kind: .NotFound, message }, "null"),
+        MotionError.InvalidCamera { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
         MeshError.IndexOutOfRange { .. } | MeshError.DegenerateTriangle { .. } | MeshError.NonFiniteVertex { .. } | MeshError.BudgetExceeded { .. } => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not render frame $frame" }, "null"),
     }
     make_parent_dirs(out) catch {
@@ -229,7 +399,8 @@ fn rpc_render_frame(params: std.json.Value, dir: str, max_tris: u64) -> str need
     let ssaa = options.ssaa
     let shadows = inspect_bool(options.shadows)
     let light = light_state_json(active_directional_light(s))
-    envelope_ok("{\"rendered\":\"${json_escape(out)}\",\"frame\":$frame,\"view\":\"${json_escape(view_text)}\",\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", summary_json(s))
+    let view = camera_state_json(request)
+    envelope_ok("{\"rendered\":\"${json_escape(out)}\",\"frame\":$frame,\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", summary_json(s))
 }
 
 // Execute one method against the scene in `dir`. Returns the envelope text.
@@ -430,21 +601,29 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         }
         envelope_ok("{\"snapshot\":\"$name\"}", summary_json(s))
     } else if method == "render" {
-        let view_text = rpc_param_str(params, "view") ?? "iso"
-        let view = parse_view(view_text) ?? {
-            return envelope_err(EnvelopeError { kind: .Usage, message: "unknown view '$view_text'. expected front, side, top or iso" }, "null")
-        }
         let out = rpc_param_str(params, "out") ?? "render.png"
         let width = rpc_param_uint(params, "width", 512).to_u32()
         let height = rpc_param_uint(params, "height", 512).to_u32()
+        // An unknown view is a usage error, exactly as it was before Part B.
+        if params.get_view("view") is .Some(view_value) {
+            let view_text = view_value.as_str() ?? ""
+            if parse_view(std.text.ascii_lower_str(view_text)) is .None {
+                return envelope_err(EnvelopeError { kind: .Usage, message: "unknown view '$view_text'. expected front, side, top or iso" }, "null")
+            }
+        }
         let options = rpc_render_options(params) ?? {
-            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4" }, "null")
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, shadow_bias 0-16 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, and sky_color/ground_color use #rrggbb" }, "null")
         }
         let s = load_scene(dir, max_tris) catch {
             _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
         }
-        let png = render_png_with_options(s, view, width, height, options) catch {
-            _ => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not render scene" }, "null")
+        let request = rpc_camera_request(params, s, width, height) catch {
+            CameraError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+        } ?? {
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: CAMERA_ERROR }, "null")
+        }
+        let png = render_camera_png(s, request, width, height, options) catch {
+            CameraError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidMesh, message }, "null"),
         }
         make_parent_dirs(out) catch {
             error => return envelope_err(EnvelopeError { kind: .Io, message: "could not create parent directory for '$out': $error" }, "null")
@@ -455,7 +634,9 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         let ssaa = options.ssaa
         let shadows = inspect_bool(options.shadows)
         let light = light_state_json(active_directional_light(s))
-        envelope_ok("{\"rendered\":\"${json_escape(out)}\",\"view\":\"$view_text\",\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", summary_json(s))
+        let quality = render_options_json(options)
+        let view = camera_state_json(request)
+        envelope_ok("{\"rendered\":\"${json_escape(out)}\",\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light,\"quality\":$quality}", summary_json(s))
     } else if method == "rollback" {
         let name = rpc_param_str(params, "name") ?? ""
         let before = load_scene_ok(dir, max_tris) ?? {

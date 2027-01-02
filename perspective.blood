@@ -1,0 +1,398 @@
+namespace blender
+
+// Perspective camera system for Y-up world space.
+//
+// The orthographic presets (iso/front/side/top) stay first-class and untouched:
+// `render_with_options` in raster.blood never calls into this file, and
+// `Camera.new(view, ..)` never reads `fov`/`focal`/`roll`/`near`/`far`, which is
+// exactly why the iso/front/side/top PNGs stay byte-identical.
+
+/// Full-frame 35 mm sensor width, the reference Blender uses.
+pub const SENSOR_WIDTH_MM: f64 = 36.0
+/// Vertical field of view is derived from the sensor height, which follows the
+/// sensor width by the output aspect ratio: `sensor_h = 36 / aspect`. A 36x24
+/// (3:2) frame therefore has `sensor_h = 24 mm`.
+pub const DEFAULT_FOCAL_LENGTH_MM: f64 = 35.0
+/// Smallest focal length that still yields a sane field of view. Anything at or
+/// below 0 is rejected; a tiny positive value is legal and simply very wide.
+pub const MIN_FOCAL_LENGTH_MM: f64 = 0.001
+/// Field-of-view limits, exclusive of 0 and 180 which are degenerate.
+pub const MIN_FOV_DEG: f64 = 1.0
+pub const MAX_FOV_DEG: f64 = 179.0
+
+pub const DEFAULT_NEAR: f64 = 0.1
+pub const DEFAULT_FAR: f64 = 500.0
+/// Near-plane epsilon: a clipped vertex lands exactly on the plane, so the
+/// depth compare uses this instead of 0 to avoid re-clipping the same sliver.
+const CLIP_EPSILON: f64 = 1e-7
+
+@derive(std.Show)
+pub enum CameraError {
+    Invalid { message: str },
+}
+
+fn camera_invalid(message: str) -> CameraError {
+    CameraError.Invalid { message: message.clone() }
+}
+
+/// Vertical field of view in degrees for a focal length.
+///
+/// Vertical FOV uses the sensor height, which for a 36 mm wide full-frame sensor
+/// is `36 / aspect`. For a 3:2 output that is 24 mm, so the 35 mm default gives
+/// `2 * atan(12 / 35) = 37.85 deg` vertically, matching a 50.07 deg horizontal
+/// view. `fov_deg = 2 * atan(18 / focal_mm)` is the *horizontal* relation for the
+/// same sensor, and `horizontal_fov_from_focal` exposes it directly.
+pub fn fov_from_focal(focal_mm: f64, aspect: f64) -> f64 {
+    if !(focal_mm > 0.0) || !(aspect > 0.0) {
+        return 45.0
+    }
+    let sensor_height = SENSOR_WIDTH_MM / aspect
+    2.0 * std.f64.atan(sensor_height * 0.5 / focal_mm) * 180.0 / std.f64.PI
+}
+
+/// Inverse of `fov_from_focal`. Stays a true inverse over the whole legal range,
+/// so `fov -> focal -> fov` is stable to well below a thousandth of a degree.
+pub fn focal_from_fov(fov_deg: f64, aspect: f64) -> f64 {
+    if !(fov_deg > 0.0) || !(fov_deg < 180.0) || !(aspect > 0.0) {
+        return DEFAULT_FOCAL_LENGTH_MM
+    }
+    let sensor_height = SENSOR_WIDTH_MM / aspect
+    let half = fov_deg * 0.5 * std.f64.PI / 180.0
+    (sensor_height * 0.5) / std.f64.tan(half)
+}
+
+/// Horizontal field of view for a focal length on the 36 mm sensor:
+/// `2 * atan(18 / focal_mm)`. This is the relation a lens spec sheet quotes.
+pub fn horizontal_fov_from_focal(focal_mm: f64) -> f64 {
+    if !(focal_mm > 0.0) {
+        return 45.0
+    }
+    2.0 * std.f64.atan(SENSOR_WIDTH_MM * 0.5 / focal_mm) * 180.0 / std.f64.PI
+}
+
+/// Inverse of `horizontal_fov_from_focal`.
+pub fn focal_from_horizontal_fov(fov_deg: f64) -> f64 {
+    if !(fov_deg > 0.0) || !(fov_deg < 180.0) {
+        return DEFAULT_FOCAL_LENGTH_MM
+    }
+    let half = fov_deg * 0.5 * std.f64.PI / 180.0
+    (SENSOR_WIDTH_MM * 0.5) / std.f64.tan(half)
+}
+
+/// Reject a focal length that cannot produce a usable image.
+pub fn check_focal_length(focal_mm: f64) -> () fails { CameraError } {
+    if !std.f64.is_finite(focal_mm) || focal_mm <= 0.0 {
+        fail camera_invalid("focal_length_mm must be a finite number greater than 0 (35 mm is the default)")
+    }
+    if focal_mm < MIN_FOCAL_LENGTH_MM {
+        fail camera_invalid("focal_length_mm must be at least $MIN_FOCAL_LENGTH_MM mm")
+    }
+}
+
+/// Reject a field of view outside the usable 1..179 degree range.
+pub fn check_fov(fov_deg: f64) -> () fails { CameraError } {
+    if !std.f64.is_finite(fov_deg) || fov_deg < MIN_FOV_DEG || fov_deg > MAX_FOV_DEG {
+        fail camera_invalid("fov must be between $MIN_FOV_DEG and $MAX_FOV_DEG degrees")
+    }
+}
+
+/// Reject a near/far pair that cannot define a valid depth range.
+pub fn check_clipping(near: f64, far: f64) -> () fails { CameraError } {
+    if !std.f64.is_finite(near) || near <= 0.0 {
+        fail camera_invalid("near must be a finite number greater than 0 (0.1 is the default)")
+    }
+    if !std.f64.is_finite(far) || far <= 0.0 {
+        fail camera_invalid("far must be a finite number greater than 0 (500 is the default)")
+    }
+    if near >= far {
+        fail camera_invalid("near ($near) must be less than far ($far)")
+    }
+}
+
+/// Resolve the field of view a caller asked for.
+///
+/// `fov_deg` wins when given; otherwise `focal_mm` is converted. When neither is
+/// given the camera keeps its own `fov_deg`, which itself defaults to the 35 mm
+/// focal length for the output aspect ratio.
+pub fn resolve_fov(
+    base_fov_deg: f64
+    explicit_fov: Option<f64>
+    explicit_focal: Option<f64>
+    aspect: f64
+) -> f64 fails { CameraError } {
+    if explicit_fov is .Some(value) {
+        check_fov(value)?
+        return value
+    }
+    if explicit_focal is .Some(value) {
+        check_focal_length(value)?
+        return fov_from_focal(value, aspect)
+    }
+    base_fov_deg
+}
+
+/// A validated perspective view. Kept separate from `Camera` so this maths can be
+/// unit-tested without a rasterizer and so orthographic code never sees it.
+@derive(Copy)
+pub struct PerspectiveCamera {
+    pub pos: Vec3
+    pub target: Vec3
+    pub up: Vec3
+    /// Vertical field of view in degrees.
+    pub fov_deg: f64
+    /// The focal length `fov_deg` corresponds to, in millimetres on a 36 mm
+    /// sensor. Carried so a caller can read back what it asked for.
+    pub focal_mm: f64
+    /// Roll (Dutch tilt) in degrees around the view axis.
+    pub roll_deg: f64
+    pub near: f64
+    pub far: f64
+}
+
+/// The orthonormal basis of a perspective view, plus its eye point.
+/// `forward` points from the eye into the scene, so a larger view depth is
+/// farther away: the opposite of the orthographic `Camera.forward` convention.
+@derive(Copy)
+pub struct ViewBasis {
+    pub eye: Vec3
+    pub right: Vec3
+    pub up: Vec3
+    pub forward: Vec3
+    pub fov_deg: f64
+    pub near: f64
+    pub far: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn check_perspective(camera: PerspectiveCamera) -> () fails { CameraError } {
+    if !camera.pos.is_finite() || !camera.target.is_finite() || !camera.up.is_finite() {
+        fail camera_invalid("camera pos, target and up must be finite")
+    }
+    check_fov(camera.fov_deg)?
+    check_focal_length(camera.focal_mm)?
+    if !std.f64.is_finite(camera.roll_deg) || camera.roll_deg < -180.0 || camera.roll_deg > 180.0 {
+        fail camera_invalid("camera roll_deg must be between -180 and 180 degrees")
+    }
+    check_clipping(camera.near, camera.far)?
+    let offset = camera.target.sub(camera.pos)
+    if offset.length() == 0.0 {
+        fail camera_invalid("camera target must differ from camera pos")
+    }
+    if camera.up.length() == 0.0 {
+        fail camera_invalid("camera up must not be zero")
+    }
+    // up parallel to the view direction leaves the frame underdetermined.
+    if camera.up.cross(offset).length() == 0.0 {
+        fail camera_invalid("camera up must not be parallel to the view direction")
+    }
+}
+
+/// Build the orthonormal basis of a perspective view, roll included.
+///
+/// Right-handed, Y-up: `right = normalize(forward x world_up)`, `up = right x
+/// forward`. Roll then rotates `right`/`up` about `forward`, so a positive roll
+/// tilts the horizon counter-clockwise on screen.
+pub fn PerspectiveCamera.basis(camera: PerspectiveCamera, width: u32, height: u32) -> ViewBasis {
+    let forward = camera.target.sub(camera.pos).normalized()
+    let world_up = camera.up.normalized()
+    let raw_right = forward.cross(world_up)
+    let right0 = if raw_right.length() == 0.0 {
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    } else {
+        raw_right.normalized()
+    }
+    let up0 = right0.cross(forward).normalized()
+    let radians = camera.roll_deg * std.f64.PI / 180.0
+    let cos_r = std.f64.cos(radians)
+    let sin_r = std.f64.sin(radians)
+    let right = right0.scale(cos_r).add(up0.scale(sin_r))
+    let up = up0.scale(cos_r).sub(right0.scale(sin_r))
+    ViewBasis {
+        eye: camera.pos
+        right
+        up
+        forward
+        fov_deg: camera.fov_deg
+        near: camera.near
+        far: camera.far
+        width: width.to_f64()
+        height: height.to_f64()
+    }
+}
+
+/// Focal length in pixels along the vertical axis.
+fn basis_focal_pixels(b: ViewBasis) -> f64 {
+    let half = b.fov_deg * 0.5 * std.f64.PI / 180.0
+    (b.height * 0.5) / std.f64.tan(half)
+}
+
+/// Project a world point. `depth` is the distance in front of the eye: positive
+/// in front, growing with distance. Points behind the near plane get a depth
+/// below `near` and must be clipped before use.
+pub fn ViewBasis.project(b: ViewBasis, p: Vec3) -> ScreenPoint {
+    let delta = p.sub(b.eye)
+    let depth = delta.dot(b.forward)
+    let focal = basis_focal_pixels(b)
+    // Guard the division so a point on the eye plane stays finite.
+    let safe = if std.f64.abs(depth) < 1e-9 { 1e-9 } else { depth }
+    ScreenPoint {
+        x: b.width * 0.5 + delta.dot(b.right) * focal / safe
+        y: b.height * 0.5 - delta.dot(b.up) * focal / safe
+        depth
+    }
+}
+
+/// Depth tint coordinate: 0 at the near plane, 1 at the far plane, so the
+/// existing depth tint still reads sensibly under perspective.
+pub fn ViewBasis.depth_fraction(b: ViewBasis, depth: f64) -> f64 {
+    let extent = b.far - b.near
+    if extent > 0.0 {
+        std.f64.clamp((depth - b.near) / extent, 0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+/// Clip a triangle against the near plane (Sutherland-Hodgman, one plane).
+///
+/// Returns (0 or 1 triangle, 0 or 1 second triangle). Fully-in-front triangles
+/// come back in the first slot unchanged; fully-behind produce nothing; a
+/// straddling triangle is split so every surviving vertex has `depth >= near`.
+/// Order is preserved, which the rasterizer's winding test relies on.
+pub fn clip_near(a: Vec3, b: Vec3, c: Vec3, basis: ViewBasis) -> (Vec<Vec3>, Vec<Vec3>) {
+    let near = basis.near + CLIP_EPSILON
+    let verts = [a, b, c]
+    let depths = [
+        a.sub(basis.eye).dot(basis.forward),
+        b.sub(basis.eye).dot(basis.forward),
+        c.sub(basis.eye).dot(basis.forward),
+    ]
+    let inside = [depths[0] >= near, depths[1] >= near, depths[2] >= near]
+    let in_count = (if inside[0] { 1u64 } else { 0u64 })
+        + (if inside[1] { 1u64 } else { 0u64 })
+        + (if inside[2] { 1u64 } else { 0u64 })
+    if in_count == 3 {
+        let first = Vec.new<Vec3>()
+        let _ = first.push(move a)
+        let _ = first.push(move b)
+        let _ = first.push(move c)
+        return (first, Vec.new<Vec3>())
+    }
+    if in_count == 0 {
+        return (Vec.new<Vec3>(), Vec.new<Vec3>())
+    }
+    // Walk the edges in order: emit each inside vertex, and the crossing point
+    // on any edge that changes side. The result is a convex 3- or 4-gon.
+    let poly = Vec.with_capacity<Vec3>(4)
+    for i in 0..3 {
+        let j = (i + 1u64) % 3
+        if inside[i] {
+            let _ = poly.push(move verts[i])
+        }
+        if inside[i] != inside[j] {
+            let t = (near - depths[i]) / (depths[j] - depths[i])
+            let point = verts[i].add(verts[j].sub(verts[i]).scale(t))
+            let _ = poly.push(move point)
+        }
+    }
+    let first = Vec.new<Vec3>()
+    let second = Vec.new<Vec3>()
+    if poly.len() < 3 {
+        return (first, second)
+    }
+    if poly.len() == 3 {
+        let _ = first.push(move poly[0])
+        let _ = first.push(move poly[1])
+        let _ = first.push(move poly[2])
+        return (first, second)
+    }
+    // Quad: fan from vertex 0 preserves the winding.
+    let _ = first.push(move poly[0])
+    let _ = first.push(move poly[1])
+    let _ = first.push(move poly[2])
+    let _ = second.push(move poly[0])
+    let _ = second.push(move poly[2])
+    let _ = second.push(move poly[3])
+    (first, second)
+}
+
+/// Build and validate a perspective camera for an output of `width x height`.
+///
+/// `fov_deg` wins over `focal_mm` when both are supplied; pass `.None` for the
+/// one you do not care about. The camera keeps the field of view it was built
+/// with plus the focal length that field of view corresponds to, so a caller can
+/// always read back both numbers.
+pub fn perspective_camera(
+    pos: Vec3
+    target: Vec3
+    up: Vec3
+    fov_deg: Option<f64>
+    focal_mm: Option<f64>
+    roll_deg: f64
+    near: f64
+    far: f64
+    width: u32
+    height: u32
+) -> PerspectiveCamera fails { CameraError } {
+    if width == 0 || height == 0 {
+        fail camera_invalid("render width and height must be greater than 0")
+    }
+    let aspect = width.to_f64() / height.to_f64()
+    let resolved = resolve_fov(DEFAULT_FOCAL_LENGTH_MM, fov_deg, focal_mm, aspect)?
+    let focal = focal_from_fov(resolved, aspect)
+    let camera = PerspectiveCamera {
+        pos
+        target
+        up
+        fov_deg: resolved
+        focal_mm: focal
+        roll_deg
+        near
+        far
+    }
+    check_perspective(camera)?
+    camera
+}
+
+/// The scene's `camera` block as a perspective camera.
+///
+/// `SceneCamera.fov_deg` defaults to 45 degrees, which is what a v1..v3 scene.json
+/// carries. When the scene's `settings.focal_length_mm` has been explicitly set
+/// the focal length wins, so a scene authored in millimetres renders at the
+/// millimetres it asked for.
+pub fn perspective_camera_for_scene(s: Scene, width: u32, height: u32) -> PerspectiveCamera fails { CameraError } {
+    let settings = s.settings
+    perspective_camera(
+        s.camera.pos
+        s.camera.target
+        s.camera.up
+        .None
+        .Some(settings.focal_length_mm)
+        settings.roll_deg
+        settings.near
+        settings.far
+        width
+        height
+    )?
+}
+
+/// Describe the active camera as JSON, for CLI and JSON-RPC responses.
+pub fn perspective_to_json(camera: PerspectiveCamera) -> str {
+    let px = format_f64(camera.pos.x)
+    let py = format_f64(camera.pos.y)
+    let pz = format_f64(camera.pos.z)
+    let tx = format_f64(camera.target.x)
+    let ty = format_f64(camera.target.y)
+    let tz = format_f64(camera.target.z)
+    let ux = format_f64(camera.up.x)
+    let uy = format_f64(camera.up.y)
+    let uz = format_f64(camera.up.z)
+    let fov = format_f64(camera.fov_deg)
+    let focal = format_f64(camera.focal_mm)
+    let roll = format_f64(camera.roll_deg)
+    let near = format_f64(camera.near)
+    let far = format_f64(camera.far)
+    let projection = "perspective"
+    "{\"projection\":\"$projection\",\"pos\":{\"x\":$px,\"y\":$py,\"z\":$pz},\"target\":{\"x\":$tx,\"y\":$ty,\"z\":$tz},\"up\":{\"x\":$ux,\"y\":$uy,\"z\":$uz},\"fov_deg\":$fov,\"focal_length_mm\":$focal,\"roll_deg\":$roll,\"near\":$near,\"far\":$far}"
+}

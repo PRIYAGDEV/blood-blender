@@ -1,0 +1,505 @@
+﻿namespace blender
+
+// Tests for the perspective camera: fov<->focal conversion, projection maths,
+// roll, near-plane clipping, validation, and the interplay with shadows, SSAA,
+// alpha and animation. Every camera is built through `perspective_camera` (the
+// same constructor the CLI and JSON-RPC use), so these tests exercise the real
+// validation path rather than hand-assembled structs.
+//
+// `same_bytes` and `non_background_count` live in raster_tests.blood.
+
+fn perspective_at(pos: Vec3, target: Vec3, fov: f64, roll: f64) -> PerspectiveCamera fails { CameraError } {
+    perspective_camera(
+        pos
+        target
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        Option<f64>.Some(fov)
+        Option<f64>.None
+        roll
+        DEFAULT_NEAR
+        DEFAULT_FAR
+        640u32
+        360u32
+    )?
+}
+
+/// The control-room camera: 1920x1080, 35 mm, from (4, 3, 1.8) at (0, 0, 1.2),
+/// with the 3 degree Dutch tilt the proof render uses.
+fn perspective_control_room_camera() -> PerspectiveCamera fails { CameraError } {
+    perspective_camera(
+        Vec3 { x: 4.0, y: 3.0, z: 1.8 }
+        Vec3 { x: 0.0, y: 0.0, z: 1.2 }
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        Option<f64>.None
+        Option<f64>.Some(35.0)
+        3.0
+        DEFAULT_NEAR
+        DEFAULT_FAR
+        1920u32
+        1080u32
+    )?
+}
+
+fn with_fov(base: PerspectiveCamera, fov: f64) -> PerspectiveCamera fails { CameraError } {
+    perspective_at(base.pos, base.target, fov, base.roll_deg)?
+}
+
+fn with_roll(base: PerspectiveCamera, roll: f64) -> PerspectiveCamera fails { CameraError } {
+    perspective_at(base.pos, base.target, base.fov_deg, roll)?
+}
+
+/// Validate one camera configuration without caring about the result.
+fn camera_valid(pos: Vec3, target: Vec3, up: Vec3, fov: f64, near: f64, far: f64) -> () fails { CameraError } {
+    let _ = perspective_camera(
+        pos
+        target
+        up
+        Option<f64>.Some(fov)
+        Option<f64>.None
+        0.0
+        near
+        far
+        640u32
+        360u32
+    )?
+}
+
+fn view_depth(world: Vec3, basis: ViewBasis) -> f64 {
+    world.sub(basis.eye).dot(basis.forward)
+}
+
+// ---------------------------------------------------------------------------
+// fov <-> focal length on a 36 mm full-frame sensor
+// ---------------------------------------------------------------------------
+
+test "perspective horizontal fov matches the 36mm full-frame relation" {
+    // The relation the brief pins: fov = 2*atan(18 / f_mm), in degrees.
+    let expected = 2.0 * std.f64.atan(18.0 / 35.0) * 180.0 / std.f64.PI
+    assert approx(horizontal_fov_from_focal(35.0), expected, 1e-12)
+    assert approx(horizontal_fov_from_focal(50.0), 2.0 * std.f64.atan(18.0 / 50.0) * 180.0 / std.f64.PI, 1e-12)
+    assert approx(horizontal_fov_from_focal(24.0), 2.0 * std.f64.atan(18.0 / 24.0) * 180.0 / std.f64.PI, 1e-12)
+    // The default focal length is the 35 mm the brief asks for.
+    assert DEFAULT_FOCAL_LENGTH_MM == 35.0
+    assert SENSOR_WIDTH_MM == 36.0
+    // A long lens is narrower than a short one.
+    assert horizontal_fov_from_focal(200.0) < horizontal_fov_from_focal(24.0)
+}
+
+test "perspective focal length round trips through fov for every aspect" {
+    let aspects: [f64; 5] = [1.0, 16.0 / 9.0, 4.0 / 3.0, 21.0 / 9.0, 0.5]
+    let focals: [f64; 6] = [14.0, 24.0, 35.0, 50.0, 85.0, 200.0]
+    for aspect in aspects {
+        for focal in focals {
+            let fov = fov_from_focal(focal, aspect)
+            let back = focal_from_fov(fov, aspect)
+            assert approx(back, focal, 1e-9)
+            // fov -> focal -> fov is stable too.
+            assert approx(fov_from_focal(back, aspect), fov, 1e-9)
+        }
+    }
+    // The horizontal pair round trips as well.
+    for focal in focals {
+        let h = horizontal_fov_from_focal(focal)
+        assert approx(focal_from_horizontal_fov(h), focal, 1e-9)
+        assert approx(horizontal_fov_from_focal(focal_from_horizontal_fov(h)), h, 1e-9)
+    }
+    // A 3:2 frame has a 24 mm sensor height, so 35 mm sees 2*atan(12/35) down.
+    assert approx(fov_from_focal(35.0, 1.5), 2.0 * std.f64.atan(12.0 / 35.0) * 180.0 / std.f64.PI, 1e-12)
+    // A square output uses the full 36 mm as its sensor height.
+    assert approx(fov_from_focal(50.0, 1.0), 2.0 * std.f64.atan(18.0 / 50.0) * 180.0 / std.f64.PI, 1e-12)
+}
+
+// ---------------------------------------------------------------------------
+// Validation: every rejection names the key and the range
+// ---------------------------------------------------------------------------
+
+test "perspective rejects a non-positive focal length" {
+    let zero = try { check_focal_length(0.0)? }
+    assert zero.is_err()
+    match zero {
+        .Err(.Invalid { message }) => assert message.contains("focal_length_mm"),
+        _ => assert false,
+    }
+    assert try { check_focal_length(-35.0)? }.is_err()
+    assert try { check_focal_length(std.f64.INFINITY)? }.is_err()
+    assert try { check_focal_length(35.0)? }.is_ok()
+}
+
+test "perspective rejects fov outside 1 to 179 degrees" {
+    let too_wide = try { check_fov(180.0)? }
+    assert too_wide.is_err()
+    match too_wide {
+        .Err(.Invalid { message }) => assert message.contains("fov"),
+        _ => assert false,
+    }
+    assert try { check_fov(0.5)? }.is_err()
+    assert try { check_fov(0.0)? }.is_err()
+    assert try { check_fov(-10.0)? }.is_err()
+    assert try { check_fov(std.f64.NAN)? }.is_err()
+    // Both ends of the accepted range work.
+    assert try { check_fov(MIN_FOV_DEG)? }.is_ok()
+    assert try { check_fov(MAX_FOV_DEG)? }.is_ok()
+    // Through the constructor, which is what the CLI and RPC call.
+    assert try { perspective_at(Vec3 { x: 0.0, y: 0.0, z: 5.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 200.0, 0.0)? } .is_err()
+    assert try { perspective_at(Vec3 { x: 0.0, y: 0.0, z: 5.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 0.5, 0.0)? } .is_err()
+}
+
+test "perspective rejects near greater than or equal to far" {
+    let inverted = try { check_clipping(10.0, 1.0)? }
+    assert inverted.is_err()
+    match inverted {
+        .Err(.Invalid { message }) => assert message.contains("less than far"),
+        _ => assert false,
+    }
+    // near == far is also rejected: it is a zero-width depth range.
+    assert try { check_clipping(1.0, 1.0)? }.is_err()
+    assert try { check_clipping(0.0, 10.0)? }.is_err()
+    assert try { check_clipping(-1.0, 10.0)? }.is_err()
+    assert try { check_clipping(0.1, 0.1)? }.is_err()
+    assert try { check_clipping(DEFAULT_NEAR, DEFAULT_FAR)? }.is_ok()
+}
+
+test "perspective rejects degenerate framing" {
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    // A camera cannot look at itself.
+    assert try { camera_valid(Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, up, 45.0, DEFAULT_NEAR, DEFAULT_FAR)? } .is_err()
+    // up parallel to the view direction underdetermines the frame.
+    assert try { camera_valid(Vec3 { x: 0.0, y: 1.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, up, 45.0, DEFAULT_NEAR, DEFAULT_FAR)? } .is_err()
+    // A zero output dimension has no aspect ratio.
+    assert try {
+        perspective_camera(
+            Vec3 { x: 0.0, y: 2.0, z: 5.0 }
+            Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            up
+            Option<f64>.Some(45.0)
+            Option<f64>.None
+            0.0
+            DEFAULT_NEAR
+            DEFAULT_FAR
+            0u32
+            360u32
+        )?
+    } .is_err()
+    // The plain good case still validates.
+    check_perspective(perspective_control_room_camera()?)?
+}
+
+// ---------------------------------------------------------------------------
+// Projection maths
+// ---------------------------------------------------------------------------
+
+test "perspective projection puts the target on the optical centre" {
+    let camera = perspective_control_room_camera()?
+    let basis = camera.basis(1920u32, 1080u32)
+    let centre = basis.project(camera.target)
+    assert approx(centre.x, 960.0, 1e-6)
+    assert approx(centre.y, 540.0, 1e-6)
+    assert centre.depth > 0.0
+    // Depth grows with distance, the opposite of the orthographic convention.
+    let near_point = camera.pos.add(basis.forward.scale(2.0))
+    let far_point = camera.pos.add(basis.forward.scale(8.0))
+    assert basis.project(near_point).depth < basis.project(far_point).depth
+    // Screen-right is right of centre, screen-up is above centre.
+    assert basis.project(camera.target.add(basis.right.scale(1.0))).x > 960.0
+    assert basis.project(camera.target.add(basis.up.scale(1.0))).y < 540.0
+    // The basis is orthonormal and right handed.
+    assert approx(basis.right.length(), 1.0, 1e-12)
+    assert approx(basis.up.length(), 1.0, 1e-12)
+    assert approx(basis.forward.length(), 1.0, 1e-12)
+    assert approx(basis.right.dot(basis.up), 0.0, 1e-12)
+    assert approx(basis.right.dot(basis.forward), 0.0, 1e-12)
+    assert approx(basis.up.dot(basis.forward), 0.0, 1e-12)
+}
+
+test "perspective projection halves the width of a doubled distance" {
+    // The defining property of the perspective divide: a fixed world length
+    // subtends exactly half the pixels at twice the distance.
+    let camera = perspective_control_room_camera()?
+    let basis = camera.basis(1920u32, 1080u32)
+    let near_centre = camera.pos.add(basis.forward.scale(5.0))
+    let far_centre = camera.pos.add(basis.forward.scale(10.0))
+    let near_width = basis.project(near_centre.add(basis.right.scale(0.5))).x - basis.project(near_centre.sub(basis.right.scale(0.5))).x
+    let far_width = basis.project(far_centre.add(basis.right.scale(0.5))).x - basis.project(far_centre.sub(basis.right.scale(0.5))).x
+    assert near_width > 0.0
+    assert far_width > 0.0
+    assert approx(near_width / far_width, 2.0, 1e-9)
+}
+
+test "perspective depth fraction spans near to far" {
+    let camera = perspective_control_room_camera()?
+    let basis = camera.basis(640u32, 360u32)
+    assert approx(basis.depth_fraction(camera.near), 0.0, 1e-12)
+    assert approx(basis.depth_fraction(camera.far), 1.0, 1e-12)
+    assert approx(basis.depth_fraction((camera.near + camera.far) * 0.5), 0.5, 1e-9)
+    // Clamped outside the range.
+    assert basis.depth_fraction(0.0) == 0.0
+    assert basis.depth_fraction(1e9) == 1.0
+}
+
+// ---------------------------------------------------------------------------
+// Roll / Dutch tilt
+// ---------------------------------------------------------------------------
+
+test "perspective roll rotates the frame around the view axis" {
+    let camera = perspective_control_room_camera()?
+    // The control-room camera already carries the 3 degree tilt the proof render
+    // uses, so "level" means the same camera with the roll removed.
+    let level = with_roll(camera, 0.0)?.basis(1920u32, 1080u32)
+    let tilted = with_roll(camera, 3.0)?.basis(1920u32, 1080u32)
+    // Roll never moves the view axis.
+    assert approx(tilted.forward.x, level.forward.x, 1e-12)
+    assert approx(tilted.forward.y, level.forward.y, 1e-12)
+    assert approx(tilted.forward.z, level.forward.z, 1e-12)
+    // And the rolled basis stays orthonormal.
+    assert approx(tilted.right.length(), 1.0, 1e-12)
+    assert approx(tilted.up.length(), 1.0, 1e-12)
+    assert approx(tilted.right.dot(tilted.up), 0.0, 1e-12)
+    assert approx(tilted.right.dot(tilted.forward), 0.0, 1e-12)
+    // The rotation between level and tilted right is exactly the roll angle.
+    let cos_r = std.f64.cos(3.0 * std.f64.PI / 180.0)
+    assert approx(tilted.right.dot(level.right), cos_r, 1e-12)
+    assert approx(tilted.up.dot(level.up), cos_r, 1e-12)
+    // The roll genuinely changed the basis rather than being a no-op.
+    assert !approx(tilted.right.dot(level.right), 1.0, 1e-6)
+}
+
+test "perspective roll tilts a horizon point vertically" {
+    let camera = perspective_control_room_camera()?
+    // Build all three from the same pose so only roll differs.
+    let level = with_roll(camera, 0.0)?.basis(1920u32, 1080u32)
+    let tilted = with_roll(camera, 6.0)?.basis(1920u32, 1080u32)
+    let flipped = with_roll(camera, -6.0)?.basis(1920u32, 1080u32)
+    // A point on the level horizon sits at mid-frame with no roll and moves off
+    // it by equal and opposite amounts for +/- roll.
+    let horizon = camera.target.add(level.right.scale(2.0))
+    let level_y = level.project(horizon).y
+    let tilted_y = tilted.project(horizon).y
+    let flipped_y = flipped.project(horizon).y
+    assert approx(level_y, 540.0, 1e-6)
+    assert approx(tilted_y - level_y, -(flipped_y - level_y), 1e-6)
+    assert tilted_y != level_y
+}
+
+test "perspective roll changes the pixels and stays deterministic" {
+    let s = raster_scene()?
+    let level_camera = perspective_at(Vec3 { x: 6.0, y: 4.0, z: 6.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 50.0, 0.0)?
+    let tilted_camera = with_roll(level_camera, 12.0)?
+    let level = render_perspective(s, level_camera, 96u32, 96u32, quality_options(true, 1u32))?
+    let tilted = render_perspective(s, tilted_camera, 96u32, 96u32, quality_options(true, 1u32))?
+    assert !same_bytes(level.pixels, tilted.pixels)
+    let again = render_perspective(s, tilted_camera, 96u32, 96u32, quality_options(true, 1u32))?
+    assert same_bytes(tilted.pixels, again.pixels)
+}
+
+// ---------------------------------------------------------------------------
+// Near-plane clipping
+// ---------------------------------------------------------------------------
+
+test "near clip keeps a triangle in front untouched" {
+    let camera = perspective_control_room_camera()?
+    let basis = camera.basis(640u32, 360u32)
+    let a = camera.pos.add(basis.forward.scale(5.0)).add(basis.right.scale(-1.0))
+    let b = camera.pos.add(basis.forward.scale(5.0)).add(basis.right.scale(1.0))
+    let c = camera.pos.add(basis.forward.scale(7.0))
+    let pieces = clip_near(a, b, c, basis)
+    assert pieces.0.len() == 3u64
+    assert pieces.1.len() == 0u64
+    // Vertex order survives, which the rasterizer's winding test relies on.
+    assert pieces.0[0].x == a.x
+    assert pieces.0[1].x == b.x
+    assert pieces.0[2].x == c.x
+}
+
+test "near clip drops a triangle entirely behind the camera" {
+    let camera = perspective_control_room_camera()?
+    let basis = camera.basis(640u32, 360u32)
+    let behind = camera.pos.sub(basis.forward.scale(5.0))
+    let pieces = clip_near(
+        behind.add(basis.right.scale(-1.0))
+        behind.add(basis.right.scale(1.0))
+        behind.add(basis.up.scale(1.0))
+        basis
+    )
+    assert pieces.0.len() == 0u64
+    assert pieces.1.len() == 0u64
+}
+
+test "near clip yields one triangle when one vertex is in front" {
+    let camera = perspective_control_room_camera()?
+    let basis = camera.basis(640u32, 360u32)
+    let front = camera.pos.add(basis.forward.scale(5.0)).add(basis.right.scale(1.0))
+    let back_a = camera.pos.sub(basis.forward.scale(5.0)).add(basis.right.scale(-2.0))
+    let back_b = camera.pos.sub(basis.forward.scale(5.0)).add(basis.right.scale(2.0))
+    let pieces = clip_near(front, back_a, back_b, basis)
+    assert pieces.0.len() == 3u64
+    assert pieces.1.len() == 0u64
+    for i in 0..pieces.0.len() {
+        assert view_depth(pieces.0[i], basis) >= basis.near
+    }
+}
+
+test "near clip yields two triangles when two vertices are in front" {
+    let camera = perspective_control_room_camera()?
+    let basis = camera.basis(640u32, 360u32)
+    let a = camera.pos.add(basis.forward.scale(5.0)).add(basis.right.scale(-2.0))
+    let b = camera.pos.add(basis.forward.scale(5.0)).add(basis.right.scale(2.0))
+    let c = camera.pos.sub(basis.forward.scale(5.0))
+    let pieces = clip_near(a, b, c, basis)
+    assert pieces.0.len() == 3u64
+    assert pieces.1.len() == 3u64
+    for i in 0..pieces.0.len() {
+        assert view_depth(pieces.0[i], basis) >= basis.near
+    }
+    for i in 0..pieces.1.len() {
+        assert view_depth(pieces.1[i], basis) >= basis.near
+    }
+    // The two triangles fan from the first quad vertex and share its diagonal,
+    // so they tile the clipped quad with no gap and no double count.
+    assert pieces.0[0].x == pieces.1[0].x
+    assert pieces.0[2].x == pieces.1[1].x
+}
+
+test "near clip lands the crossing on the near plane" {
+    let camera = perspective_control_room_camera()?
+    let basis = camera.basis(640u32, 360u32)
+    // One vertex 1 m in front, two well behind.
+    let front = camera.pos.add(basis.forward.scale(1.0))
+    let back = camera.pos.sub(basis.forward.scale(3.0))
+    let pieces = clip_near(front, back.add(basis.right.scale(1.0)), back.add(basis.up.scale(1.0)), basis)
+    assert pieces.0.len() == 3u64
+    let epsilon = 1e-6
+    for i in 0..pieces.0.len() {
+        let depth = view_depth(pieces.0[i], basis)
+        assert depth >= basis.near - epsilon
+        // Each vertex is either the original front vertex or a crossing that
+        // landed on the near plane.
+        assert approx(depth, basis.near, epsilon) || approx(depth, 1.0, epsilon)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering, and interplay with shadows / SSAA / alpha / render_frame
+// ---------------------------------------------------------------------------
+
+test "perspective render is deterministic and draws geometry" {
+    let s = raster_scene()?
+    let camera = perspective_at(Vec3 { x: 6.0, y: 4.0, z: 6.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 45.0, 0.0)?
+    let first = render_perspective(s, camera, 128u32, 128u32, quality_options(true, 2u32))?
+    let second = render_perspective(s, camera, 128u32, 128u32, quality_options(true, 2u32))?
+    assert first.w == 128u32
+    assert first.h == 128u32
+    assert first.pixels.len() == 128 * 128 * 4
+    assert same_bytes(first.pixels, second.pixels)
+    assert non_background_count(first) > 0u64
+    for i in 0..first.pixels.len() / 4 {
+        assert first.pixels[i * 4 + 3] == 255u8
+    }
+}
+
+test "perspective render survives geometry crossing the camera" {
+    let s = raster_scene()?
+    // The camera sits inside the scene, so triangles straddle the near plane.
+    let camera = perspective_at(Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: -5.0 }, 60.0, 0.0)?
+    let first = render_perspective(s, camera, 64u32, 64u32, quality_options(true, 1u32))?
+    let second = render_perspective(s, camera, 64u32, 64u32, quality_options(true, 1u32))?
+    assert same_bytes(first.pixels, second.pixels)
+    // Nothing exploded or wrapped: every pixel is a written byte and the frame
+    // is not blank.
+    for i in 0..first.pixels.len() / 4 {
+        assert first.pixels[i * 4 + 3] == 255u8
+    }
+    assert non_background_count(first) > 0u64
+}
+
+test "perspective fov changes framing" {
+    let s = raster_scene()?
+    let narrow = perspective_at(Vec3 { x: 6.0, y: 4.0, z: 6.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 15.0, 0.0)?
+    let wide = with_fov(narrow, 90.0)?
+    let tight = render_perspective(s, narrow, 96u32, 96u32, quality_options(true, 1u32))?
+    let open = render_perspective(s, wide, 96u32, 96u32, quality_options(true, 1u32))?
+    // A different field of view must produce different pixels.
+    assert !same_bytes(tight.pixels, open.pixels)
+    // A narrow lens magnifies the subject, so it covers more of the frame than a
+    // wide one, which pulls back and brings in more background.
+    assert non_background_count(tight) > non_background_count(open)
+    // Both are deterministic.
+    let tight_again = render_perspective(s, narrow, 96u32, 96u32, quality_options(true, 1u32))?
+    assert same_bytes(tight.pixels, tight_again.pixels)
+}
+
+test "perspective shadows change the output and stay deterministic" {
+    let s = raster_shadow_scene()?
+    let camera = perspective_at(Vec3 { x: 5.0, y: 4.0, z: 5.0 }, Vec3 { x: 0.0, y: 0.5, z: 0.0 }, 50.0, 0.0)?
+    let on = render_perspective(s, camera, 64u32, 64u32, quality_options(true, 1u32))?
+    let off = render_perspective(s, camera, 64u32, 64u32, quality_options(false, 1u32))?
+    assert !same_bytes(on.pixels, off.pixels)
+    let again = render_perspective(s, camera, 64u32, 64u32, quality_options(true, 1u32))?
+    assert same_bytes(on.pixels, again.pixels)
+}
+
+test "perspective SSAA is deterministic at every supported factor" {
+    let s = raster_scene()?
+    let camera = perspective_control_room_camera()?
+    let factors = [1u32, 2u32, 4u32]
+    for ssaa in factors {
+        let a = render_perspective(s, camera, 48u32, 48u32, quality_options(true, ssaa))?
+        let b = render_perspective(s, camera, 48u32, 48u32, quality_options(true, ssaa))?
+        assert same_bytes(a.pixels, b.pixels)
+        assert a.pixels.len() == 48 * 48 * 4
+    }
+    // Supersampling genuinely changes the result rather than being a no-op.
+    let one = render_perspective(s, camera, 48u32, 48u32, quality_options(true, 1u32))?
+    let four = render_perspective(s, camera, 48u32, 48u32, quality_options(true, 4u32))?
+    assert !same_bytes(one.pixels, four.pixels)
+}
+
+test "perspective output stays opaque end to end" {
+    let s = raster_scene()?
+    let camera = perspective_at(Vec3 { x: 6.0, y: 4.0, z: 6.0 }, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 45.0, 3.0)?
+    let rendered = render_perspective(s, camera, 64u32, 64u32, quality_options(true, 1u32))?
+    // Alpha is composited into RGB exactly as on the orthographic path, so the
+    // output buffer is fully opaque.
+    for i in 0..rendered.pixels.len() / 4 {
+        assert rendered.pixels[i * 4 + 3] == 255u8
+    }
+    assert non_background_count(rendered) > 0u64
+}
+
+test "perspective render_frame samples animation deterministically" {
+    let s = animated_perspective_scene()?
+    let camera = perspective_control_room_camera()?
+    let request = CameraRequest { projection: .Perspective, view: .Iso, camera }
+    let a = motion_render_camera_png(s.clone(), 0u64, request, 64u32, 64u32, quality_options(true, 1u32))?
+    let b = motion_render_camera_png(s.clone(), 0u64, request, 64u32, 64u32, quality_options(true, 1u32))?
+    assert same_bytes(a, b)
+    // A different frame is a different pose.
+    let c = motion_render_camera_png(s, 20u64, request, 64u32, 64u32, quality_options(true, 1u32))?
+    assert !same_bytes(a, c)
+}
+
+test "perspective render_frame agrees with rendering the sampled still" {
+    let s = animated_perspective_scene()?
+    let camera = perspective_control_room_camera()?
+    let request = CameraRequest { projection: .Perspective, view: .Iso, camera }
+    let frame = motion_render_camera_png(s.clone(), 0u64, request, 64u32, 64u32, quality_options(true, 1u32))?
+    // `render_frame` samples the pose and then renders; doing the two steps by
+    // hand must produce the identical PNG.
+    let posed = motion_sample_scene(s, 0u64)?
+    let by_hand = render_perspective_png(posed, camera, 64u32, 64u32, quality_options(true, 1u32))?
+    assert same_bytes(frame, by_hand)
+}
+
+/// Two objects plus one keyframed object with motion across frames, enough to
+/// exercise animation sampling under a perspective camera.
+fn animated_perspective_scene() -> Scene fails { SceneError, MeshError, MotionError } {
+    let s = raster_scene()?
+    s.add(Node {
+        name: "spin"
+        parent: .None
+        transform: raster_transform(0.0, 2.0, 0.0)
+        mesh: cube(0.6)?
+    })?
+    let with_key = motion_set_keyframe(move s, "spin", 0u64, raster_transform(0.0, 2.0, 0.0), Option<str>.None, Option<str>.None)?
+    // A second keyframe at frame 20 moves the cube, so frames differ.
+    motion_set_keyframe(move with_key, "spin", 20u64, raster_transform(1.5, 2.0, 0.0), Option<str>.None, Option<str>.None)?
+}

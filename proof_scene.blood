@@ -1,0 +1,210 @@
+﻿namespace blender
+
+// Build the sci-fi control-room proof scene and write it as scene.json.
+//
+// Room: 6 x 4 x 3 m (X x Y x Z), floor at y = 0, ceiling at y = 3, walls at
+// x = +/-3 and z = +/-2. Six consoles sit on the floor with translucent glass
+// tops and a cyan emissive strip along the front edge. A holographic torus
+// floats above the consoles, rotating about Y and pulsing its emission.
+//
+// Everything here is authored in metres and Y-up, matching the kernel.
+
+fn proof_vec3(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+/// The holo rings keep a fixed position and scale, so their keyframes only vary
+/// the rotation. This builds the full transform for one keyframe.
+fn proof_holo_transform(x: f64, pitch: f64, yaw: f64, roll: f64) -> Transform {
+    Transform {
+        pos: proof_vec3(x, 2.15, -1.15)
+        rot_deg: proof_vec3(pitch, yaw, roll)
+        scale: proof_vec3(1.0, 1.0, 1.0)
+    }
+}
+
+fn proof_box(name: str, pos: Vec3, size: Vec3, material: Option<str>) -> Node fails { MeshError } {
+    // `cube(2.0)` spans -1..1 on every axis, so a scale of size/2 gives the
+    // requested dimensions.
+    Node {
+        name: name.clone()
+        parent: .None
+        transform: Transform {
+            pos
+            rot_deg: proof_vec3(0.0, 0.0, 0.0)
+            scale: proof_vec3(size.x * 0.5, size.y * 0.5, size.z * 0.5)
+        }
+        mesh: cube(2.0)?
+        material: material.clone()
+    }
+}
+
+fn proof_material(name: str, color: str, metallic: f64, roughness: f64, emission: f64, alpha: f64) -> Material {
+    Material {
+        name: name.clone()
+        base_color: color.clone()
+        metallic
+        roughness
+        emission
+        alpha
+    }
+}
+
+fn proof_add_box(mut s: Scene, name: str, pos: Vec3, size: Vec3, material: str) -> () fails { SceneError, MeshError } {
+    let node = proof_box(name, pos, size, Option<str>.Some(material.clone()))?
+    s.add(node)?
+}
+
+/// Build the control room as a Scene.
+pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError } {
+    let s = Scene.new(200_000)
+    s.units = "m"
+
+    // --- materials ---------------------------------------------------------
+    // Dark concrete for the room shell: rough, barely metallic.
+    s.add_material(proof_material("concrete", "#2b2f36", 0.1, 0.8, 0.0, 1.0))?
+    // Console bodies: slightly brushed, darker than the walls.
+    s.add_material(proof_material("console", "#1b1f26", 0.3, 0.55, 0.0, 1.0))?
+    // Glass console tops: translucent, near-mirror when seen at a grazing angle.
+    s.add_material(proof_material("glass", "#9fd8ff", 0.05, 0.1, 0.0, 0.35))?
+    // Cyan emissive strip along each console's front edge.
+    s.add_material(proof_material("strip", "#22e6ff", 0.0, 0.3, 2.0, 1.0))?
+    // Holographic torus: emissive blue. The base emission is 1.0 so the pulse
+    // below runs the absolute range 0.5..2.0 the brief specifies.
+    s.add_material(proof_material("holo", "#4aa8ff", 0.0, 0.25, 1.0, 1.0))?
+    // Floor inlay accent so the interior reads as a designed space.
+    s.add_material(proof_material("inlay", "#3a4757", 0.2, 0.6, 0.15, 1.0))?
+
+    // --- room shell --------------------------------------------------------
+    // Floor: 6 x 3 in X/Z, a thin slab under y = 0.
+    proof_add_box(mut s, "floor", proof_vec3(0.0, -0.05, 0.0), proof_vec3(6.0, 0.1, 4.0), "concrete")?
+    // Ceiling above y = 3.
+    proof_add_box(mut s, "ceiling", proof_vec3(0.0, 3.05, 0.0), proof_vec3(6.0, 0.1, 4.0), "concrete")?
+    // Four walls, each a thin slab inside the 6 x 4 footprint.
+    proof_add_box(mut s, "wall_back", proof_vec3(0.0, 1.5, -2.05), proof_vec3(6.0, 3.0, 0.1), "concrete")?
+    proof_add_box(mut s, "wall_front", proof_vec3(0.0, 1.5, 2.05), proof_vec3(6.0, 3.0, 0.1), "concrete")?
+    proof_add_box(mut s, "wall_left", proof_vec3(-3.05, 1.5, 0.0), proof_vec3(0.1, 3.0, 4.0), "concrete")?
+    proof_add_box(mut s, "wall_right", proof_vec3(3.05, 1.5, 0.0), proof_vec3(0.1, 3.0, 4.0), "concrete")?
+    // A raised platform under the console row gives the shot a foreground edge.
+    proof_add_box(mut s, "platform", proof_vec3(0.0, 0.06, -0.4), proof_vec3(5.2, 0.12, 2.2), "inlay")?
+
+    // --- six consoles ------------------------------------------------------
+    // Two rows of three, facing the camera. Each console is 1.2 x 0.6 x 1.0 m
+    // (width x depth x height) with a glass top and a glowing front strip.
+    let console_width = 1.2
+    let console_depth = 0.6
+    let console_height = 1.0
+    let xs: [f64; 3] = [-1.7, 0.0, 1.7]
+    let rows: [f64; 2] = [-1.35, 0.05]
+    let index: u64 = 0
+    for row_z in rows {
+        for x in xs {
+            let n = index
+            let body = "console_$n"
+            let top = "console_top_$n"
+            let strip = "console_strip_$n"
+            // Body sits on the platform, centred on its own footprint.
+            proof_add_box(mut s, body, proof_vec3(x, 0.12 + console_height * 0.5, row_z), proof_vec3(console_width, console_height, console_depth), "console")?
+            // Glass top: a thin slab slightly proud of the body.
+            proof_add_box(mut s, top, proof_vec3(x, 0.12 + console_height + 0.02, row_z), proof_vec3(console_width + 0.04, 0.04, console_depth + 0.04), "glass")?
+            // Emissive strip on the front edge (+Z face of the body).
+            proof_add_box(mut s, strip, proof_vec3(x, 0.12 + console_height * 0.62, row_z + console_depth * 0.5 + 0.015), proof_vec3(console_width * 0.9, 0.05, 0.02), "strip")?
+            index += 1
+        }
+    }
+
+    // --- holographic torus -------------------------------------------------
+    // Authored above the centre of the room so it reads against the back wall.
+    // The rest pose is tilted about X so the ring is seen edge-on: a torus is
+    // rotationally symmetric about its own axis, so spinning it about its own Y
+    // would be invisible. Tilting first makes the Y spin read on screen.
+    s.add(Node {
+        name: "holo_torus"
+        parent: .None
+        transform: Transform {
+            pos: proof_vec3(0.0, 2.15, -1.15)
+            rot_deg: proof_vec3(62.0, 0.0, 0.0)
+            scale: proof_vec3(1.0, 1.0, 1.0)
+        }
+        mesh: torus(0.5, 0.02, 48u32, 12u32)?
+        material: Option<str>.Some("holo")
+        // One slow Y revolution over 120 frames, plus a full emission pulse
+        // across the same span: 1.0 -> 2.0 -> 0.5 -> 1.0, i.e. the 0.5..2.0
+        // range the brief asks for, reached twice per cycle.
+        keyframes: [
+            Keyframe { frame: 0, transform: proof_holo_transform(0.0, 62.0, 0.0, 0.0), emission: 1.0 }
+            Keyframe { frame: 30, transform: proof_holo_transform(0.0, 62.0, 90.0, 0.0), emission: 2.0 }
+            Keyframe { frame: 60, transform: proof_holo_transform(0.0, 62.0, 180.0, 0.0), emission: 1.0 }
+            Keyframe { frame: 90, transform: proof_holo_transform(0.0, 62.0, 270.0, 0.0), emission: 0.5 }
+            Keyframe { frame: 120, transform: proof_holo_transform(0.0, 62.0, 360.0, 0.0), emission: 1.0 }
+        ]
+        easing: "linear"
+        loop_mode: "loop"
+    })?
+    // A second, larger ring at a different tilt so the hologram reads as a
+    // volume rather than a single loop.
+    s.add(Node {
+        name: "holo_ring"
+        parent: .None
+        transform: Transform {
+            pos: proof_vec3(0.0, 2.15, -1.15)
+            rot_deg: proof_vec3(-48.0, 0.0, 24.0)
+            scale: proof_vec3(1.0, 1.0, 1.0)
+        }
+        mesh: torus(0.68, 0.012, 48u32, 10u32)?
+        material: Option<str>.Some("holo")
+        // Counter-rotating, and pulsing out of phase with the inner ring so the
+        // hologram reads as live rather than as one rigid object.
+        keyframes: [
+            Keyframe { frame: 0, transform: proof_holo_transform(0.0, -48.0, 0.0, 24.0), emission: 1.0 }
+            Keyframe { frame: 30, transform: proof_holo_transform(0.0, -48.0, -90.0, 24.0), emission: 0.5 }
+            Keyframe { frame: 60, transform: proof_holo_transform(0.0, -48.0, -180.0, 24.0), emission: 1.0 }
+            Keyframe { frame: 90, transform: proof_holo_transform(0.0, -48.0, -270.0, 24.0), emission: 2.0 }
+            Keyframe { frame: 120, transform: proof_holo_transform(0.0, -48.0, -360.0, 24.0), emission: 1.0 }
+        ]
+        easing: "linear"
+        loop_mode: "loop"
+    })?
+    // Emissive halo behind the hologram so the pulsing emission reads against a
+    // lit surface rather than the dark wall alone.
+    proof_add_box(mut s, "holo_backdrop", proof_vec3(0.0, 2.15, -1.62), proof_vec3(2.0, 1.4, 0.04), "inlay")?
+    // --- lighting ----------------------------------------------------------
+    // A single key from above and behind the camera, enough to model the room
+    // without flattening it.
+    set_directional_light(mut s, Option<str>.None, proof_vec3(-0.45, -1.0, -0.3), 1.9, "#ffffff", true)?
+
+    // --- camera ------------------------------------------------------------
+    // The proof framing: (4, 3, 1.8) looking at (0, 0, 1.2), 35 mm, 3 deg roll.
+    s.camera.pos = proof_vec3(4.0, 3.0, 1.8)
+    s.camera.target = proof_vec3(0.0, 0.0, 1.2)
+    s.camera.up = proof_vec3(0.0, 1.0, 0.0)
+
+    // --- render settings ---------------------------------------------------
+    s.settings.orthographic = false
+    s.settings.focal_length_mm = 35.0
+    s.settings.roll_deg = 3.0
+    s.settings.near = 0.1
+    s.settings.far = 500.0
+    // Quality shading so the emissive strips and metal read as intended.
+    s.settings.legacy_lighting = false
+    s.settings.shadow_radius = 2.0
+    s.settings.shadow_bias = 1.0
+    s.settings.ambient_intensity = 0.35
+    s.settings.sky_color = color_to_id("#1a2230") ?? WHITE_COLOR_ID
+    s.settings.ground_color = color_to_id("#0d1014") ?? 0u32
+    s.settings.tone_map = .Aces
+    s.settings.exposure = 1.1
+    s
+}
+
+/// Write the control room to `path` so the proof render can be reproduced.
+pub fn write_control_room(path: str) -> () needs { std.sys.Fs } fails { SceneError, MeshError, LightError, std.sys.IoError } {
+    let s = build_control_room()?
+    if std.path.parent_view(path) is .Some(parent) {
+        if parent != "" && parent != "." {
+            std.sys.Fs.make_dir_all(parent.to_owned())?
+        }
+    }
+    std.sys.write_text(path, scene_to_json(s))?
+}
+

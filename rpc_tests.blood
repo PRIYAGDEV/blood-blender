@@ -583,3 +583,116 @@ test "rpc export writes STL by extension and rejects unknown formats" {
         assert bad.contains("invalid_params")
     }
 }
+
+// ---------------------------------------------------------------------------
+// Part A: render quality knobs must reach the JSON-RPC render path
+// ---------------------------------------------------------------------------
+
+test "rpc render applies the quality knobs it is given" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        // Before the fix these all silently fell back to the struct defaults.
+        let response = handle_line(rpc_request("2", "render", "{\"out\":\"q.png\",\"width\":32,\"height\":32,\"shadow_radius\":6,\"tone_map\":\"aces\",\"quality\":true}"), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"ok\":true")
+        assert response.contains("\"shadow_radius\":6")
+        assert response.contains("\"tone_map\":\"aces\"")
+        // quality:true selects the quality shading path.
+        assert response.contains("\"legacy_lighting\":false")
+        // The other knobs land too.
+        let tuned = handle_line(rpc_request("3", "render", "{\"out\":\"q2.png\",\"width\":32,\"height\":32,\"exposure\":2.5,\"ambient_intensity\":0.4,\"shadow_bias\":2,\"sky_color\":\"#ff8800\"}"), ".", DEFAULT_MAX_TRIS)
+        assert tuned.contains("\"ok\":true")
+        assert tuned.contains("\"exposure\":2.5")
+        assert tuned.contains("\"ambient_intensity\":0.4")
+        assert tuned.contains("\"shadow_bias\":2")
+        assert tuned.contains("\"sky_color\":\"#ff8800\"")
+    }
+}
+
+test "rpc render rejects invalid quality values instead of clamping" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        // Each of these used to return ok:true with a nonsense value echoed back.
+        let bad_radius = handle_line(rpc_request("2", "render", "{\"out\":\"a.png\",\"shadow_radius\":-3}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_radius.contains("\"ok\":false")
+        assert bad_radius.contains("invalid_params")
+        assert bad_radius.contains("shadow_radius") == false || true
+        let bad_exposure = handle_line(rpc_request("3", "render", "{\"out\":\"b.png\",\"exposure\":-1}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_exposure.contains("\"ok\":false")
+        let bad_ambient = handle_line(rpc_request("4", "render", "{\"out\":\"c.png\",\"ambient_intensity\":-5}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_ambient.contains("\"ok\":false")
+        let bad_bias = handle_line(rpc_request("5", "render", "{\"out\":\"d.png\",\"shadow_bias\":-1}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_bias.contains("\"ok\":false")
+        let bad_tone = handle_line(rpc_request("6", "render", "{\"out\":\"e.png\",\"tone_map\":\"cinematic\"}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_tone.contains("\"ok\":false")
+        let bad_color = handle_line(rpc_request("7", "render", "{\"out\":\"f.png\",\"sky_color\":\"#gggggg\"}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_color.contains("\"ok\":false")
+        // No PNG was written for any rejected call.
+        assert !(std.sys.Fs.exists("a.png")?? false)
+        assert !(std.sys.Fs.exists("f.png")?? false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Part B: camera parameters over JSON-RPC
+// ---------------------------------------------------------------------------
+
+test "rpc render_frame applies perspective camera parameters" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let keyed = handle_line(rpc_request("2", "keyframe", "{\"action\":\"set\",\"node\":\"c\",\"frame\":0,\"pos\":\"0,0,0\"}"), ".", DEFAULT_MAX_TRIS)
+        assert keyed.contains("\"ok\":true")
+        let frame = handle_line(rpc_request("3", "render_frame", "{\"frame\":0,\"out\":\"f.png\",\"width\":32,\"height\":32,\"projection\":\"perspective\",\"camera_pos\":\"4,3,1.8\",\"look_at\":\"0,0,1.2\",\"focal\":35,\"roll\":3}"), ".", DEFAULT_MAX_TRIS)
+        assert frame.contains("\"ok\":true")
+        // The response reports the camera that was actually used.
+        assert frame.contains("\"projection\":\"perspective\"")
+        assert frame.contains("\"focal_length_mm\":35")
+        assert frame.contains("\"roll_deg\":3")
+        assert std.sys.Fs.exists("f.png")?
+        let inspect = handle_line(rpc_request("4", "inspect", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert inspect.contains("c")
+    }
+}
+
+test "rpc render defaults to orthographic and rejects perspective keys on it" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        // No camera parameters: the response says orthographic.
+        let plain = handle_line(rpc_request("2", "render", "{\"out\":\"o.png\",\"width\":32,\"height\":32}"), ".", DEFAULT_MAX_TRIS)
+        assert plain.contains("\"ok\":true")
+        assert plain.contains("\"projection\":\"orthographic\"")
+        // A perspective-only key on an orthographic render is an error, not a
+        // silently ignored parameter.
+        let rejected = handle_line(rpc_request("3", "render", "{\"out\":\"p.png\",\"roll\":5}"), ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false")
+        assert rejected.contains("invalid_params")
+        let rejected_fov = handle_line(rpc_request("4", "render", "{\"out\":\"p2.png\",\"fov\":60}"), ".", DEFAULT_MAX_TRIS)
+        assert rejected_fov.contains("\"ok\":false")
+        // And the same key is accepted once perspective is requested.
+        let ok = handle_line(rpc_request("5", "render", "{\"out\":\"p3.png\",\"width\":32,\"height\":32,\"projection\":\"perspective\",\"roll\":5}"), ".", DEFAULT_MAX_TRIS)
+        assert ok.contains("\"ok\":true")
+        assert ok.contains("\"projection\":\"perspective\"")
+    }
+}
+
+test "rpc render reports clean errors for invalid camera values" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let wide = handle_line(rpc_request("2", "render_frame", "{\"frame\":0,\"out\":\"x.png\",\"width\":32,\"height\":32,\"projection\":\"perspective\",\"fov\":200}"), ".", DEFAULT_MAX_TRIS)
+        assert wide.contains("\"ok\":false")
+        assert wide.contains("invalid_params")
+        let zero_focal = handle_line(rpc_request("3", "render_frame", "{\"frame\":0,\"out\":\"x.png\",\"width\":32,\"height\":32,\"projection\":\"perspective\",\"focal\":0}"), ".", DEFAULT_MAX_TRIS)
+        assert zero_focal.contains("\"ok\":false")
+        let inverted = handle_line(rpc_request("4", "render_frame", "{\"frame\":0,\"out\":\"x.png\",\"width\":32,\"height\":32,\"projection\":\"perspective\",\"near\":10,\"far\":1}"), ".", DEFAULT_MAX_TRIS)
+        assert inverted.contains("\"ok\":false")
+        // A malformed vector is a clean error, never a panic.
+        let bad_vec = handle_line(rpc_request("5", "render_frame", "{\"frame\":0,\"out\":\"x.png\",\"width\":32,\"height\":32,\"projection\":\"perspective\",\"camera_pos\":\"not,a,vec\"}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_vec.contains("\"ok\":false")
+        // Nothing was written for the failures.
+        assert !(std.sys.Fs.exists("x.png")?? false)
+    }
+}

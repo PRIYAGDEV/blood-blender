@@ -1,0 +1,232 @@
+namespace blender
+
+// Perspective rendering. Kept in its own module so the orthographic path in
+// raster.blood is untouched: `render_with_options` never calls into this file,
+// which is what keeps the iso/front/side/top presets byte-identical.
+
+/// Draw one already-clipped perspective triangle into the buffers.
+///
+/// Depth convention is "larger is farther", the opposite of the orthographic
+/// camera, so this buffer starts at +infinity and keeps the smallest value.
+fn perspective_triangle(
+    move pixels: Vec<u8>
+    move depths: Vec<f64>
+    a: Vertex
+    b: Vertex
+    c: Vertex
+    basis: ViewBasis
+    light: Light
+    material: ResolvedMaterial
+    shadow_map: ShadowMap
+    shadows: bool
+    options: RenderOptions
+    shadow_sample: ShadowSampleOptions
+    width: u64
+    height: u64
+) -> (Vec<u8>, Vec<f64>) {
+    let area = edge(a.p, b.p, c.p.x, c.p.y)
+    if area <= 0.0 || !std.f64.is_finite(area) {
+        return (pixels, depths)
+    }
+    // Backface test in world space: the face normal must point back towards the
+    // eye. Using the centroid avoids depending on which winding a primitive uses.
+    let face = b.world.sub(a.world).cross(c.world.sub(a.world)).normalized()
+    let centroid = a.world.add(b.world).add(c.world).scale(1.0 / 3.0)
+    if face.dot(basis.eye.sub(centroid)) <= 0.0 {
+        return (pixels, depths)
+    }
+    let min_x = std.f64.max(std.f64.floor(std.f64.min(a.p.x, std.f64.min(b.p.x, c.p.x))), 0.0)
+    let max_x = std.f64.min(std.f64.ceil(std.f64.max(a.p.x, std.f64.max(b.p.x, c.p.x))), width.to_f64() - 1.0)
+    let min_y = std.f64.max(std.f64.floor(std.f64.min(a.p.y, std.f64.min(b.p.y, c.p.y))), 0.0)
+    let max_y = std.f64.min(std.f64.ceil(std.f64.max(a.p.y, std.f64.max(b.p.y, c.p.y))), height.to_f64() - 1.0)
+    let x = min_x
+    while x <= max_x {
+        let y = min_y
+        while y <= max_y {
+            let px = x + 0.5
+            let py = y + 0.5
+            if covered(a.p, b.p, px, py) && covered(b.p, c.p, px, py) && covered(c.p, a.p, px, py) {
+                let wa = edge(b.p, c.p, px, py) / area
+                let wb = edge(c.p, a.p, px, py) / area
+                let wc = edge(a.p, b.p, px, py) / area
+                // 1/depth interpolates linearly in screen space, so the
+                // perspective-correct depth is the reciprocal of the
+                // interpolated reciprocal.
+                let inv = wa / a.p.depth + wb / b.p.depth + wc / c.p.depth
+                if inv > 0.0 {
+                    let depth = 1.0 / inv
+                    let index = y.to_u64() * width + x.to_u64()
+                    if depth < depths[index] {
+                        // Perspective-correct world position for shading and
+                        // shadow lookup.
+                        let wsum = wa / a.p.depth + wb / b.p.depth + wc / c.p.depth
+                        let sa = (wa / a.p.depth) / wsum
+                        let sb = (wb / b.p.depth) / wsum
+                        let sc = (wc / c.p.depth) / wsum
+                        let world = a.world.scale(sa).add(b.world.scale(sb)).add(c.world.scale(sc))
+                        let shadowed = shadows && light.shadows && shadow_pcf(shadow_map, world, face, shadow_sample.radius, shadow_sample.normal_offset)
+                        let color = shade_surface_with_options(face, basis.forward, basis.depth_fraction(depth), light, material, shadowed, options)
+                        depths[index] = depth
+                        pixels = write_pixel(move pixels, index * 4, color)
+                    }
+                }
+            }
+            y += 1.0
+        }
+        x += 1.0
+    }
+    (pixels, depths)
+}
+
+fn perspective_vertex(p: Vec3, basis: ViewBasis, offset_x: f64, offset_y: f64) -> Vertex {
+    let projected = basis.project(p)
+    let screen = ScreenPoint {
+        x: projected.x + offset_x
+        y: projected.y + offset_y
+        depth: projected.depth
+    }
+    Vertex { p: screen, world: p }
+}
+
+/// Emit a clipped triangle piece (3 vertices in screen space) if it survived.
+fn perspective_piece(
+    move pixels: Vec<u8>
+    move depths: Vec<f64>
+    tri: Vec<Vec3>
+    basis: ViewBasis
+    light: Light
+    material: ResolvedMaterial
+    shadow_map: ShadowMap
+    shadows: bool
+    options: RenderOptions
+    shadow_sample: ShadowSampleOptions
+    offset_x: f64
+    offset_y: f64
+    width: u64
+    height: u64
+) -> (Vec<u8>, Vec<f64>) {
+    if tri.len() < 3 {
+        return (pixels, depths)
+    }
+    let a = perspective_vertex(tri[0], basis, offset_x, offset_y)
+    let b = perspective_vertex(tri[1], basis, offset_x, offset_y)
+    let c = perspective_vertex(tri[2], basis, offset_x, offset_y)
+    perspective_triangle(move pixels, move depths, a, b, c, basis, light, material, shadow_map, shadows, options, shadow_sample, width, height)
+}
+
+fn perspective_node(
+    s: Scene
+    node_index: u64
+    basis: ViewBasis
+    light: Light
+    shadow_map: ShadowMap
+    shadows: bool
+    options: RenderOptions
+    shadow_sample: ShadowSampleOptions
+    offset_x: f64
+    offset_y: f64
+    move pixels: Vec<u8>
+    move depths: Vec<f64>
+    width: u64
+    height: u64
+) -> (Vec<u8>, Vec<f64>) fails { MeshError } {
+    let mesh = s.nodes[node_index].mesh
+    mesh.validate_topology()?
+    let world = world_matrix(s, s.nodes[node_index].name.clone())?
+    let material = resolved_material(s, node_index)
+    for i in 0..mesh.triangles.len() {
+        let t = mesh.triangles[i]
+        let pa = world.transform_point(mesh.positions[t.a.to_u64()])
+        let pb = world.transform_point(mesh.positions[t.b.to_u64()])
+        let pc = world.transform_point(mesh.positions[t.c.to_u64()])
+        // Near-plane clip first: from here on every vertex has depth >= near,
+        // so the projection below can never divide by a tiny or negative depth
+        // and a triangle crossing the eye cannot wrap across the frame.
+        let pieces = clip_near(pa, pb, pc, basis)
+        let first = perspective_piece(move pixels, move depths, pieces.0, basis, light, material, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
+        pixels = first.0
+        depths = first.1
+        let second = perspective_piece(move pixels, move depths, pieces.1, basis, light, material, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
+        pixels = second.0
+        depths = second.1
+    }
+    (pixels, depths)
+}
+
+fn perspective_sample(
+    s: Scene
+    basis: ViewBasis
+    light: Light
+    shadow_map: ShadowMap
+    shadows: bool
+    options: RenderOptions
+    shadow_sample: ShadowSampleOptions
+    offset_x: f64
+    offset_y: f64
+    width: u32
+    height: u32
+) -> Vec<u8> fails { MeshError } {
+    let pixel_count = width.to_u64() * height.to_u64()
+    let pixels = Vec.filled<u8>(pixel_count * 4, 255u8)
+    for i in 0..pixel_count {
+        pixels[i * 4] = BACKGROUND_R
+        pixels[i * 4 + 1] = BACKGROUND_G
+        pixels[i * 4 + 2] = BACKGROUND_B
+    }
+    // Perspective depth grows with distance, so the clear value is +infinity.
+    let depths = Vec.filled<f64>(pixel_count, std.f64.INFINITY)
+    let w = width.to_u64()
+    let h = height.to_u64()
+    for i in 0..s.nodes.len() {
+        let result = perspective_node(s, i, basis, light, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, move pixels, move depths, w, h)?
+        pixels = result.0
+        depths = result.1
+    }
+    pixels
+}
+
+/// Render a scene through a perspective camera. SSAA, shadows, materials and
+/// animation all flow through the same option bundle as the orthographic path,
+/// so no feature works in one and not the other.
+pub fn render_perspective(s: Scene, camera: PerspectiveCamera, width: u32, height: u32, options: RenderOptions) -> image.Image fails { MeshError, CameraError, ShadingError } {
+    check_perspective(camera)?
+    check_dimensions(width, height, options.ssaa)?
+    check_render_options(options)?
+    let pixel_count = width.to_u64() * height.to_u64()
+    let basis = camera.basis(width, height)
+    let light = active_directional_light(s)
+    let shadow_map = if options.shadows && light.shadows && light.energy > 0.0 {
+        shadow_map_build(build_shadow_triangles(s)?, light_vector(light), shadow_extent(scene_bounds(s)?))
+    } else {
+        shadow_map_empty()
+    }
+    let shadow_sample = shadow_sample_options(options)
+    let sums = Vec.filled<u64>(pixel_count * 3, 0u64)
+    let sample_count = options.ssaa.to_u64() * options.ssaa.to_u64()
+    for sy in 0..options.ssaa {
+        for sx in 0..options.ssaa {
+            let offset_x = (sx.to_f64() + 0.5) / options.ssaa.to_f64() - 0.5
+            let offset_y = (sy.to_f64() + 0.5) / options.ssaa.to_f64() - 0.5
+            let sample = perspective_sample(s, basis, light, shadow_map, options.shadows, options, shadow_sample, offset_x, offset_y, width, height)?
+            for i in 0..pixel_count {
+                sums[i * 3] += sample[i * 4].to_u64()
+                sums[i * 3 + 1] += sample[i * 4 + 1].to_u64()
+                sums[i * 3 + 2] += sample[i * 4 + 2].to_u64()
+            }
+        }
+    }
+    let pixels = Vec.filled<u8>(pixel_count * 4, 255u8)
+    for i in 0..pixel_count {
+        pixels[i * 4] = ((sums[i * 3] + sample_count / 2) / sample_count).to_u8()
+        pixels[i * 4 + 1] = ((sums[i * 3 + 1] + sample_count / 2) / sample_count).to_u8()
+        pixels[i * 4 + 2] = ((sums[i * 3 + 2] + sample_count / 2) / sample_count).to_u8()
+        pixels[i * 4 + 3] = 255u8
+    }
+    image.Image { w: width, h: height, pixels }
+}
+
+/// Encode a perspective render as PNG.
+pub fn render_perspective_png(s: Scene, camera: PerspectiveCamera, width: u32, height: u32, options: RenderOptions) -> Vec<u8> fails { MeshError, CameraError, ShadingError } {
+    let rendered = render_perspective(s, camera, width, height, options)?
+    encode_rendered(rendered)?
+}

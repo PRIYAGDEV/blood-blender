@@ -183,4 +183,163 @@ test "snapshot rejects unsupported future schema versions cleanly" {
     let future = "{\"schema_version\":99,\"max_tris\":100,\"units\":\"m\",\"nodes\":[]}"
     let result: Option<Scene> = try { scene_from_json(future)? }
     assert result.is_none()
+    // The failure is a typed UnsupportedSchema, not a parse error, so an agent
+    // can tell "written by a newer tool" from "corrupt file".
+    let direct = try { scene_from_json(future)? }
+    match direct {
+        .Err(.UnsupportedSchema { version }) => assert version == 99u64,
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema backward compatibility: v1, v2 and v3 documents must keep loading with
+// the iso defaults, and v4 must round trip the perspective camera exactly.
+// ---------------------------------------------------------------------------
+
+/// Build a legacy-format document: encode a real scene, then delete the
+/// `settings` block and rewrite the schema version. That models exactly what an
+/// older writer produced (identical geometry, no settings) without hand-authoring
+/// vertex data that the mesh validator would have to accept.
+fn legacy_document(schema_version: u64) -> str fails { SceneError, MeshError } {
+    let s = Scene.new(1000)
+    s.add(Node {
+        name: "cube"
+        parent: .None
+        transform: Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+        mesh: cube(2.0)?
+    })?
+    let full = scene_to_json(s)
+    let cut = full.find(",\"settings\":") ?? full.len()
+    let nodes_at = full.find(",\"nodes\":") ?? full.len()
+    let marker = "{\"schema_version\":"
+    let rest_start = marker.len()
+    while rest_start < full.len() && full.byte(rest_start) >= 48u8 && full.byte(rest_start) <= 57u8 {
+        rest_start += 1
+    }
+    let out = "{\"schema_version\":"
+    let version = schema_version
+    out.push("$version")
+    out.push(full[rest_start..cut].clone())
+    out.push(full[nodes_at..full.len()].clone())
+    out
+}
+
+test "snapshot v2 document without a settings block loads with iso defaults" {
+    let document = legacy_document(2u64)?
+    // The hand-built document really does lack a settings block.
+    assert !document.contains("\"settings\"")
+    let s = scene_from_json(document)?
+    assert s.schema_version == SCENE_SCHEMA_VERSION
+    // Every camera key holds its backward-compatible default.
+    let defaults = default_scene_settings()
+    assert s.settings.orthographic
+    assert s.settings.roll_deg == defaults.roll_deg
+    assert s.settings.near == defaults.near
+    assert s.settings.far == defaults.far
+    assert s.settings.focal_length_mm == defaults.focal_length_mm
+    assert s.settings.legacy_lighting == defaults.legacy_lighting
+    assert resolve_projection(s.settings, Option<bool>.None) is .Orthographic
+    // It renders, and byte-identically to the same geometry with explicit
+    // default settings: the missing block changed nothing.
+    let rendered = render(s, .Iso, 64u32, 64u32)?
+    let explicit = scene_from_json(document)?
+    explicit.settings = defaults
+    let rendered_explicit = render(explicit, .Iso, 64u32, 64u32)?
+    assert rendered.pixels.len() == rendered_explicit.pixels.len()
+    for i in 0..rendered.pixels.len() {
+        assert rendered.pixels[i] == rendered_explicit.pixels[i]
+    }
+    // Re-encoding writes the current schema version and the settings block.
+    let encoded = scene_to_json(s)
+    assert encoded.contains("\"schema_version\":$SCENE_SCHEMA_VERSION")
+    assert encoded.contains("\"settings\":")
+    assert encoded.contains("\"orthographic\":true")
+    assert scene_to_json(scene_from_json(encoded)?) == encoded
+}
+
+test "snapshot v1 document still loads and renders" {
+    let document = legacy_document(1u64)?
+    let s = scene_from_json(document)?
+    assert s.schema_version == SCENE_SCHEMA_VERSION
+    assert s.settings.orthographic
+    assert s.settings.focal_length_mm == DEFAULT_FOCAL_LENGTH_MM
+    assert s.nodes.len() == 1
+    let rendered = render(s, .Iso, 64u32, 64u32)?
+    assert rendered.w == 64u32
+    // Round trips cleanly, twice, with identical bytes both times.
+    let once = scene_to_json(s)
+    let reloaded = scene_from_json(once)?
+    let twice = scene_to_json(reloaded)
+    assert once == twice
+}
+
+test "snapshot v3 document without camera keys keeps the iso defaults" {
+    let s = scene_from_json("{\"schema_version\":3,\"max_tris\":100,\"units\":\"m\",\"nodes\":[],\"settings\":{\"shadow_radius\":2,\"ambient_intensity\":0.3,\"exposure\":1.5,\"tone_map\":\"aces\",\"shadow_bias\":1}}")?
+    // v3 quality values survive...
+    assert s.settings.shadow_radius == 2.0
+    assert s.settings.ambient_intensity == 0.3
+    assert s.settings.exposure == 1.5
+    assert s.settings.tone_map is .Aces
+    // ...while the v4 camera keys fall back to their defaults. A document with no
+    // `camera` block gets the default 60 degree camera, so the derived focal
+    // length is whatever that field of view corresponds to at this aspect, not
+    // the bare 35 mm default.
+    assert s.settings.orthographic
+    assert s.settings.roll_deg == 0.0
+    assert s.settings.near == DEFAULT_NEAR
+    assert s.settings.far == DEFAULT_FAR
+    // The document has no `camera` block, so there is no field of view to derive
+    // a focal length from and the 35 mm default stands.
+    assert approx(s.settings.focal_length_mm, DEFAULT_FOCAL_LENGTH_MM, 1e-9)
+    // A v3 document with no camera block at all keeps the 35 mm default, because
+    // there is then no field of view to derive from.
+    let no_camera = scene_from_json("{\"schema_version\":3,\"max_tris\":100,\"units\":\"m\",\"nodes\":[],\"settings\":{\"shadow_radius\":2}}")?
+    assert approx(no_camera.settings.focal_length_mm, DEFAULT_FOCAL_LENGTH_MM, 1e-9)
+    // Either way the projection is orthographic, so the focal length cannot
+    // change a single rendered byte.
+    assert resolve_projection(no_camera.settings, Option<bool>.None) is .Orthographic
+}
+
+test "snapshot v4 document carries the perspective camera through a round trip" {
+    let s = Scene.new(100)
+    s.settings.orthographic = false
+    s.settings.focal_length_mm = 35.0
+    s.settings.roll_deg = 3.0
+    s.settings.near = 0.05
+    s.settings.far = 250.0
+    s.camera.pos = Vec3 { x: 4.0, y: 3.0, z: 1.8 }
+    s.camera.target = Vec3 { x: 0.0, y: 0.0, z: 1.2 }
+    let encoded = scene_to_json(s)
+    assert encoded.contains("\"schema_version\":$SCENE_SCHEMA_VERSION")
+    assert encoded.contains("\"orthographic\":false")
+    let reloaded = scene_from_json(encoded)?
+    assert !reloaded.settings.orthographic
+    assert reloaded.settings.focal_length_mm == 35.0
+    assert reloaded.settings.roll_deg == 3.0
+    assert reloaded.settings.near == 0.05
+    assert reloaded.settings.far == 250.0
+    assert reloaded.camera.pos.x == 4.0
+    assert reloaded.camera.target.z == 1.2
+    // Re-encoding is byte-identical: nothing drifts in the round trip.
+    assert scene_to_json(reloaded) == encoded
+    // The reloaded scene resolves to the perspective projection.
+    assert resolve_projection(reloaded.settings, Option<bool>.None) is .Perspective
+}
+
+test "snapshot rejects a settings block with an unusable camera value" {
+    // near >= far cannot render, so it is rejected at load time.
+    let inverted: Option<Scene> = try { scene_from_json("{\"schema_version\":4,\"max_tris\":100,\"units\":\"m\",\"nodes\":[],\"settings\":{\"near\":10,\"far\":1}}")? }
+    assert inverted.is_none()
+    let zero_focal: Option<Scene> = try { scene_from_json("{\"schema_version\":4,\"max_tris\":100,\"units\":\"m\",\"nodes\":[],\"settings\":{\"focal_length_mm\":0}}")? }
+    assert zero_focal.is_none()
+    let negative_focal: Option<Scene> = try { scene_from_json("{\"schema_version\":4,\"max_tris\":100,\"units\":\"m\",\"nodes\":[],\"settings\":{\"focal_length_mm\":-35}}")? }
+    assert negative_focal.is_none()
+    let bad_roll: Option<Scene> = try { scene_from_json("{\"schema_version\":4,\"max_tris\":100,\"units\":\"m\",\"nodes\":[],\"settings\":{\"roll_deg\":400}}")? }
+    assert bad_roll.is_none()
+    let bad_tone: Option<Scene> = try { scene_from_json("{\"schema_version\":4,\"max_tris\":100,\"units\":\"m\",\"nodes\":[],\"settings\":{\"tone_map\":\"cinematic\"}}")? }
+    assert bad_tone.is_none()
+    // A valid v4 settings block still loads.
+    let good: Option<Scene> = try { scene_from_json("{\"schema_version\":4,\"max_tris\":100,\"units\":\"m\",\"nodes\":[],\"settings\":{\"orthographic\":false,\"focal_length_mm\":35,\"roll_deg\":3,\"near\":0.1,\"far\":500}}")? }
+    assert good.is_some()
 }

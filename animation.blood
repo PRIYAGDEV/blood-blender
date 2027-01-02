@@ -13,6 +13,10 @@ namespace blender
 @derive(Copy) pub struct Keyframe {
     pub frame: u64
     pub transform: Transform
+    /// Multiplier applied to the node's material emission at this frame. 1.0
+    /// leaves the material untouched, which is why it is the default: every
+    /// existing keyframe keeps its exact previous meaning.
+    pub emission: f64 = 1.0
 }
 
 @derive(Copy, Show) pub enum Easing {
@@ -194,6 +198,64 @@ fn easing_name(easing: Easing) -> str {
 pub fn sample_keyframes(keys: Vec<Keyframe>, frame: u64, easing: str) -> Option<Transform> {
     let parsed = parse_easing(easing) ?? { return .None }
     sample_parsed(keys, frame, parsed)
+}
+
+/// Emission multiplier at a frame, interpolated the same way as the transform.
+/// A node with no keyframes, or one whose keys all carry the default 1.0, keeps
+/// its material emission unchanged.
+pub fn sample_emission(keys: Vec<Keyframe>, frame: u64, easing: str) -> Option<f64> {
+    let parsed_easing = parse_easing(easing) ?? { return .None }
+    if keys.is_empty() {
+        return .None
+    }
+    let bounds = keyframe_bounds(keys)
+    let first = bounds.0
+    let last = bounds.1
+    if key_at_frame(keys, frame) is .Some(exact) {
+        return .Some(exact.emission)
+    }
+    if frame < first {
+        let key = key_at_frame(keys, first) ?? { return .None }
+        return .Some(key.emission)
+    }
+    if frame > last {
+        let key = key_at_frame(keys, last) ?? { return .None }
+        return .Some(key.emission)
+    }
+    let before: Option<Keyframe> = .None
+    let after: Option<Keyframe> = .None
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if key.frame < frame {
+            if before is .Some(current) {
+                if key.frame >= current.frame {
+                    before = .Some(key.clone())
+                }
+            } else {
+                before = .Some(key.clone())
+            }
+        }
+        if key.frame > frame {
+            if after is .Some(current) {
+                if key.frame <= current.frame {
+                    after = .Some(key.clone())
+                }
+            } else {
+                after = .Some(key.clone())
+            }
+        }
+    }
+    if before is .Some(a) && after is .Some(b) {
+        if b.frame == a.frame {
+            return .Some(b.emission)
+        }
+        let span = (b.frame - a.frame).to_f64()
+        let travelled = (frame - a.frame).to_f64()
+        let t = ease_value(easing, travelled / span) ?? { return .None }
+        let _ = parsed_easing
+        return .Some(a.emission + (b.emission - a.emission) * t)
+    }
+    .None
 }
 
 fn pingpong_offset(first: u64, last: u64, offset: u64) -> u64 {

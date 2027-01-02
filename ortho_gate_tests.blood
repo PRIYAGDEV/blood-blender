@@ -1,0 +1,139 @@
+namespace blender
+
+// Byte-identity gate for the orthographic presets.
+//
+// Part B added a perspective camera. These tests are the proof that it did not
+// disturb the iso/front/side/top path: each preset is rendered through the
+// public `render_png_with_options` entry point, hashed with SHA-256, and
+// compared against a digest pinned from the build before perspective existed.
+// If one of these changes, an orthographic render changed, which is a
+// regression no matter how good the new frame looks.
+//
+// The pinned digests were produced from `E:\bloodender\quality-proof\scene.json`
+// (a 20-object diorama) with:
+//   blender.exe render --view iso   --width 1024 --height 1024 --ssaa 2 --shadows on
+//   blender.exe render --view iso   --width  512 --height  512 --ssaa 1 --shadows on
+//   blender.exe render --view front --width  512 --height  512 --ssaa 1 --shadows on
+//   blender.exe render --view side  --width  512 --height  512 --ssaa 1 --shadows on
+//   blender.exe render --view top   --width  512 --height  512 --ssaa 1 --shadows on
+//
+// The test reads that file from disk when it exists. When it does not (a
+// checkout without the proof tree) the scene comparison is skipped explicitly
+// rather than silently passing, and the structural checks below still run.
+
+pub const ORTHO_GATE_ISO_SSAA2: str = "2cb486044c144b8fa642d55ac3cab07b20f7b68f25e14a07dccb57276e551cf2"
+pub const ORTHO_GATE_ISO_SSAA1: str = "469395a907d4465382f996b87339b066bf2d3a631186095304acbd1ac66bdd66"
+pub const ORTHO_GATE_FRONT: str = "e4d9ba0db6da7bd871c6738165e42fc03783e61375617c1d72e819d539ca9a95"
+pub const ORTHO_GATE_SIDE: str = "7d791f096aacfb923b7427e36657b7f1bb03cb1277d2523ab6da5c13cbd7f704"
+pub const ORTHO_GATE_TOP: str = "e0dfd7eff17efd8fc181118a4c8b49d702e6b2c1bf2920f96a659fab4a0af8fe"
+
+pub fn ortho_gate_scene_path() -> str {
+    "E:\\bloodender\\quality-proof\\scene.json"
+}
+
+/// SHA-256 of a PNG buffer as lowercase hex.
+pub fn ortho_png_digest(bytes: Vec<u8>) -> str {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(bytes)
+    std.enc.hex_32(hasher.finish())
+}
+
+fn ortho_gate_node(name: str, pos: Vec3, move mesh: IndexedMesh) -> Node {
+    Node {
+        name: name.clone()
+        parent: .None
+        transform: Transform { pos, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+        mesh
+    }
+}
+
+test "orthographic presets render byte-identically to the pinned gate hashes" {
+    provide { std.sys.Host } {
+        // Without the proof tree the digest comparison cannot be made; say so
+        // loudly instead of passing a test that compared nothing.
+        let available = std.sys.Fs.exists(ortho_gate_scene_path()) catch { _ => false }
+        if !available {
+            let _ = dbg("ortho gate: quality-proof/scene.json not found, digest comparison skipped")
+            return
+        }
+        let text = std.sys.Fs.read_text(ortho_gate_scene_path()) catch { _ => "" }
+        let s = scene_from_json(text)?
+        let iso2 = render_png_with_options(s, .Iso, 1024u32, 1024u32, quality_options(true, 2u32))?
+        assert ortho_png_digest(iso2) == ORTHO_GATE_ISO_SSAA2
+        let iso1 = render_png_with_options(s, .Iso, 512u32, 512u32, quality_options(true, 1u32))?
+        assert ortho_png_digest(iso1) == ORTHO_GATE_ISO_SSAA1
+        let front = render_png_with_options(s, .Front, 512u32, 512u32, quality_options(true, 1u32))?
+        assert ortho_png_digest(front) == ORTHO_GATE_FRONT
+        let side = render_png_with_options(s, .Side, 512u32, 512u32, quality_options(true, 1u32))?
+        assert ortho_png_digest(side) == ORTHO_GATE_SIDE
+        let top = render_png_with_options(s, .Top, 512u32, 512u32, quality_options(true, 1u32))?
+        assert ortho_png_digest(top) == ORTHO_GATE_TOP
+        // A second iso render is byte-identical: determinism, not just the gate.
+        let iso2_again = render_png_with_options(s, .Iso, 1024u32, 1024u32, quality_options(true, 2u32))?
+        assert same_bytes(iso2, iso2_again)
+    }
+}
+
+test "orthographic presets ignore every perspective camera setting" {
+    let s = Scene.new(200)
+    s.add(ortho_gate_node("cube", Vec3 { x: 0.0, y: 0.0, z: 0.0 }, cube(1.5)?))?
+    let baseline = render_png_with_options(s, .Iso, 96u32, 96u32, quality_options(true, 2u32))?
+    // Setting every perspective knob must not change a single byte: the
+    // orthographic renderer never reads these fields.
+    let altered = s.clone()
+    altered.settings.orthographic = false
+    altered.settings.roll_deg = 37.0
+    altered.settings.focal_length_mm = 8.0
+    altered.settings.near = 0.5
+    altered.settings.far = 12.0
+    altered.camera.pos = Vec3 { x: -9.0, y: 7.0, z: 2.0 }
+    altered.camera.target = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    altered.camera.fov_deg = 110.0
+    let shifted = render_png_with_options(altered, .Iso, 96u32, 96u32, quality_options(true, 2u32))?
+    assert same_bytes(baseline, shifted)
+    // The same holds for the other three presets.
+    let views: [View; 3] = [View.Front, View.Side, View.Top]
+    for view in views {
+        let a = render_png_with_options(s, view, 64u32, 64u32, quality_options(true, 1u32))?
+        let b = render_png_with_options(altered, view, 64u32, 64u32, quality_options(true, 1u32))?
+        assert same_bytes(a, b)
+    }
+}
+
+test "orthographic and perspective renders of the same scene differ" {
+    let s = Scene.new(200)
+    s.add(ortho_gate_node("cube", Vec3 { x: 0.0, y: 0.0, z: 0.0 }, cube(1.5)?))?
+    let ortho = render_png_with_options(s, .Iso, 96u32, 96u32, quality_options(true, 1u32))?
+    // A perspective camera on the iso direction still converges instead of
+    // staying parallel, so the bytes must differ.
+    let camera = perspective_camera(
+        Vec3 { x: 6.0, y: 4.0, z: 6.0 }
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        Option<f64>.Some(45.0)
+        Option<f64>.None
+        0.0
+        DEFAULT_NEAR
+        DEFAULT_FAR
+        96u32
+        96u32
+    )?
+    let persp = render_perspective_png(s, camera, 96u32, 96u32, quality_options(true, 1u32))?
+    assert !same_bytes(ortho, persp)
+}
+
+test "projection resolution follows the request then the scene" {
+    let settings = default_scene_settings()
+    // Nothing asked: the scene decides, and the default is orthographic.
+    assert resolve_projection(settings, Option<bool>.None) is .Orthographic
+    // An explicit request wins over the scene.
+    assert resolve_projection(settings, Option<bool>.Some(false)) is .Perspective
+    assert resolve_projection(settings, Option<bool>.Some(true)) is .Orthographic
+    // A scene that opts into perspective wins when the request says nothing.
+    let persp = default_scene_settings()
+    persp.orthographic = false
+    assert resolve_projection(persp, Option<bool>.None) is .Perspective
+    assert resolve_projection(persp, Option<bool>.Some(true)) is .Orthographic
+    assert projection_name(.Orthographic) == "orthographic"
+    assert projection_name(.Perspective) == "perspective"
+}

@@ -3,6 +3,10 @@ namespace blender
 @derive(Show) pub enum MotionError {
     Invalid { message: str },
     NotFound { message: str },
+    /// The camera could not be built for this frame. Carried separately so the
+    /// CLI and RPC can report the underlying message instead of a blanket
+    /// "could not render".
+    InvalidCamera { message: str },
 }
 
 fn motion_invalid(message: str) -> MotionError {
@@ -17,6 +21,7 @@ pub fn motion_error_envelope(error: MotionError) -> str {
     match error {
         .Invalid { message } => envelope_err(EnvelopeError { kind: .InvalidParams, message: message.clone() }, "null"),
         .NotFound { message } => envelope_err(EnvelopeError { kind: .NotFound, message: message.clone() }, "null"),
+        .InvalidCamera { message } => envelope_err(EnvelopeError { kind: .InvalidParams, message: message.clone() }, "null"),
     }
 }
 
@@ -125,16 +130,23 @@ pub fn motion_sample_scene(move s: Scene, frame: u64) -> Scene fails { MotionErr
         if s.nodes[i].keyframes.is_empty() {
             continue
         }
-        let node = s.nodes[i]
         let sampled = sample_keyframes_looped(
-            node.keyframes,
+            s.nodes[i].keyframes,
             frame,
-            node.easing,
-            node.loop_mode
+            s.nodes[i].easing,
+            s.nodes[i].loop_mode
         ) ?? {
-            fail motion_invalid("could not sample object '${node.name}' at frame $frame; check its easing and loop mode")
+            let obj_name = s.nodes[i].name.clone()
+            fail motion_invalid("could not sample object '$obj_name' at frame $frame; check its easing and loop mode")
         }
+        // Emission pulses alongside the transform. A node whose keys never set
+        // an emission multiplier stays at 1.0, so existing animations are
+        // unchanged. Sampled before the node is mutated so the borrow ends here.
+        let emission = sample_emission(s.nodes[i].keyframes, frame, s.nodes[i].easing)
         s.nodes[i].transform = sampled
+        if emission is .Some(scale) {
+            s.nodes[i].emission_scale = scale
+        }
     }
     s
 }
@@ -149,4 +161,23 @@ pub fn motion_render_png(
 ) -> Vec<u8> fails { MotionError, MeshError } {
     let posed = motion_sample_scene(move s, frame)?
     render_png_with_options(posed, view, width, height, options)?
+}
+
+/// Render one animation frame through a resolved camera.
+///
+/// The pose is sampled first and then rendered by exactly the same code path as
+/// a still, so perspective, shadows, SSAA and tone mapping behave identically in
+/// `render-frame` and `render`.
+pub fn motion_render_camera_png(
+    move s: Scene
+    frame: u64
+    request: CameraRequest
+    width: u32
+    height: u32
+    options: RenderOptions
+) -> Vec<u8> fails { MotionError, MeshError } {
+    let posed = motion_sample_scene(move s, frame)?
+    render_camera_png(posed, request, width, height, options) catch {
+        CameraError.Invalid { message } => fail .InvalidCamera { message },
+    }
 }

@@ -1,0 +1,209 @@
+namespace blender
+
+// Tests for the sci-fi control-room proof scene.
+//
+// The scene is the artefact the proof renders are produced from, so it is
+// checked like any other code: it must build, hold the requested dimensions, and
+// render deterministically through the perspective camera the brief specifies.
+
+/// The proof camera: (4, 3, 1.8) looking at (0, 0, 1.2), 35 mm, 3 degree roll.
+pub fn control_room_proof_camera(width: u32, height: u32) -> PerspectiveCamera fails { CameraError } {
+    perspective_camera(
+        Vec3 { x: 4.0, y: 3.0, z: 1.8 }
+        Vec3 { x: 0.0, y: 0.0, z: 1.2 }
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        Option<f64>.None
+        Option<f64>.Some(35.0)
+        3.0
+        DEFAULT_NEAR
+        DEFAULT_FAR
+        width
+        height
+    )?
+}
+
+test "control room builds with the specified contents" {
+    let s = build_control_room()?
+    // Room shell: floor, ceiling, four walls, plus a raised platform.
+    assert s.find("floor") is .Some(_)
+    assert s.find("ceiling") is .Some(_)
+    assert s.find("wall_back") is .Some(_)
+    assert s.find("wall_front") is .Some(_)
+    assert s.find("wall_left") is .Some(_)
+    assert s.find("wall_right") is .Some(_)
+    // Six consoles, each with a glass top and an emissive strip.
+    for i in 0..6u64 {
+        assert s.find("console_$i") is .Some(_)
+        assert s.find("console_top_$i") is .Some(_)
+        assert s.find("console_strip_$i") is .Some(_)
+    }
+    // The holographic torus with its rotation keyframes.
+    let torus_index = s.find("holo_torus") ?? 0u64
+    assert s.nodes[torus_index].keyframes.len() == 5u64
+    assert s.nodes[torus_index].loop_mode == "loop"
+    // The room really is 6 x 4 x 3 in world space.
+    let shell = s.world_aabb("floor")?
+    assert approx(shell.max.x - shell.min.x, 6.0, 1e-6)
+    assert approx(shell.max.z - shell.min.z, 4.0, 1e-6)
+    let back = s.world_aabb("wall_back")?
+    assert approx(back.max.y - back.min.y, 3.0, 1e-6)
+    // Every material the scene references exists.
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].material is .Some(name) {
+            assert s.find_material(name) is .Some(_)
+        }
+    }
+    // The scene fits its triangle budget.
+    assert check_scene_budget(s)
+}
+
+/// Non-failing budget check for a test: returns true when the scene fits.
+fn check_scene_budget(s: Scene) -> bool {
+    let result: Option<()> = try { s.check_budget()? }
+    result.is_some()
+}
+
+test "control room is a perspective scene at the proof framing" {
+    let s = build_control_room()?
+    assert !s.settings.orthographic
+    assert approx(s.settings.focal_length_mm, 35.0, 1e-12)
+    assert approx(s.settings.roll_deg, 3.0, 1e-12)
+    assert approx(s.camera.pos.x, 4.0, 1e-12)
+    assert approx(s.camera.pos.y, 3.0, 1e-12)
+    assert approx(s.camera.pos.z, 1.8, 1e-12)
+    assert approx(s.camera.target.z, 1.2, 1e-12)
+    assert resolve_projection(s.settings, Option<bool>.None) is .Perspective
+    // The scene survives a JSON round trip unchanged.
+    let encoded = scene_to_json(s)
+    let reloaded = scene_from_json(encoded)?
+    assert scene_to_json(reloaded) == encoded
+    assert !reloaded.settings.orthographic
+    assert approx(reloaded.settings.roll_deg, 3.0, 1e-12)
+}
+
+test "control room renders deterministically through the proof camera" {
+    let s = build_control_room()?
+    let camera = control_room_proof_camera(1920u32, 1080u32)?
+    // Frame 60 of the animation, as the brief specifies.
+    let posed = motion_sample_scene(s, 60u64)?
+    let first = render_perspective_png(posed, camera, 1920u32, 1080u32, quality_options(true, 1u32))?
+    let second = render_perspective_png(posed, camera, 1920u32, 1080u32, quality_options(true, 1u32))?
+    assert same_bytes(first, second)
+    // It is a real interior: far more of the frame is geometry than background.
+    let rendered = render_perspective(posed, camera, 320u32, 180u32, quality_options(true, 1u32))?
+    let drawn = non_background_count(rendered)
+    let total = rendered.pixels.len() / 4
+    assert drawn > total * 3u64 / 4u64
+}
+
+test "control room torus rotates across the animation" {
+    let s = build_control_room()?
+    // Look from inside the room so wall_right does not occlude the torus.
+    let interior_cam = perspective_camera(
+        Vec3 { x: 1.8, y: 2.35, z: 1.65 }
+        Vec3 { x: 0.0, y: 2.0, z: -1.15 }
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        Option<f64>.None
+        Option<f64>.Some(35.0)
+        3.0
+        DEFAULT_NEAR
+        DEFAULT_FAR
+        320u32
+        180u32
+    )?
+    // Sampling two frames poses the torus at different Y rotations, so the
+    // rendered frames differ.
+    let frame0 = motion_render_camera_png(s.clone(), 0u64, CameraRequest { projection: .Perspective, view: .Iso, camera: interior_cam }, 320u32, 180u32, quality_options(true, 1u32))?
+    let frame30 = motion_render_camera_png(s.clone(), 30u64, CameraRequest { projection: .Perspective, view: .Iso, camera: interior_cam }, 320u32, 180u32, quality_options(true, 1u32))?
+    assert !same_bytes(frame0, frame30)
+    // The same frame is reproducible.
+    let frame30_again = motion_render_camera_png(s, 30u64, CameraRequest { projection: .Perspective, view: .Iso, camera: interior_cam }, 320u32, 180u32, quality_options(true, 1u32))?
+    assert same_bytes(frame30, frame30_again)
+}
+
+test "control room scene json is written for the proof tree" {
+    provide { std.sys.MemFs } {
+        // Writing through MemFs proves the serialisation path without touching
+        // the real proof directory during tests. The directory is created here
+        // rather than assumed to exist.
+        let s = build_control_room()?
+        std.sys.Fs.make_dir_all("camera-proof")?
+        std.sys.write_text("camera-proof/scene.json", scene_to_json(s))?
+        assert std.sys.Fs.exists("camera-proof/scene.json")?
+        let text = std.sys.Fs.read_text("camera-proof/scene.json")?
+        let reloaded = scene_from_json(text)?
+        assert reloaded.nodes.len() == s.nodes.len()
+        assert reloaded.find("holo_torus") is .Some(_)
+        // The written document is the perspective scene the proof needs.
+        assert !reloaded.settings.orthographic
+        assert approx(reloaded.settings.focal_length_mm, 35.0, 1e-12)
+    }
+}
+
+test "control room hologram rotates and pulses across the animation" {
+    let s = build_control_room()?
+    let index = s.find("holo_torus") ?? 0u64
+    let node = s.nodes[index]
+    assert node.keyframes.len() == 5u64
+    // The sampled pose really does change across frames.
+    let pose0 = motion_sample_scene(s.clone(), 0u64)?
+    let pose30 = motion_sample_scene(s.clone(), 30u64)?
+    let pose60 = motion_sample_scene(s.clone(), 60u64)?
+    let pose90 = motion_sample_scene(s.clone(), 90u64)?
+    assert !approx(pose0.nodes[index].transform.rot_deg.y, pose30.nodes[index].transform.rot_deg.y, 1e-9)
+    assert !approx(pose0.nodes[index].transform.rot_deg.y, pose90.nodes[index].transform.rot_deg.y, 1e-9)
+    // The emission scale reaches both ends of the requested 0.5..2.0 range.
+    assert approx(pose30.nodes[index].emission_scale, 2.0, 1e-9)
+    assert approx(pose90.nodes[index].emission_scale, 0.5, 1e-9)
+    // Half a turn by frame 60.
+    assert approx(pose60.nodes[index].transform.rot_deg.y, 180.0, 1e-9)
+    // Static geometry never picks up an emission multiplier.
+    let floor_index = s.find("floor") ?? 0u64
+    assert pose30.nodes[floor_index].emission_scale == 1.0
+}
+
+test "emission scale is omitted from JSON at its default and round trips otherwise" {
+    let s = Scene.new(100)
+    s.add(Node { name: "plain", parent: .None, transform: Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }, mesh: cube(1.0)? })?
+    let plain = scene_to_json(s)
+    // A default node writes neither field, so old scenes encode unchanged.
+    assert !plain.contains("emission_scale")
+    assert !plain.contains("\"emission\"")
+    let keyed = Scene.new(100)
+    keyed.add(Node {
+        name: "pulse"
+        parent: .None
+        transform: Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+        mesh: cube(1.0)?
+        keyframes: [
+            Keyframe { frame: 0, transform: Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }, emission: 0.5 }
+            Keyframe { frame: 10, transform: Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }, emission: 2.0 }
+        ]
+    })?
+    let encoded = scene_to_json(keyed)
+    assert encoded.contains("\"emission\":0.5")
+    assert encoded.contains("\"emission\":2")
+    // And it survives a round trip byte for byte.
+    let reloaded = scene_from_json(encoded)?
+    assert scene_to_json(reloaded) == encoded
+    assert reloaded.nodes[0].keyframes[0].emission == 0.5
+    assert reloaded.nodes[0].keyframes[1].emission == 2.0
+}
+
+test "emission sampling interpolates and defaults to one" {
+    let keys = Vec.new<Keyframe>()
+    let _ = keys.push(move Keyframe { frame: 0, transform: Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }, emission: 0.5 })
+    let _ = keys.push(move Keyframe { frame: 10, transform: Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }, emission: 2.0 })
+    // Exact keys return their own value.
+    assert approx(sample_emission(keys, 0u64, "linear") ?? 0.0, 0.5, 1e-12)
+    assert approx(sample_emission(keys, 10u64, "linear") ?? 0.0, 2.0, 1e-12)
+    // The midpoint is the midpoint.
+    assert approx(sample_emission(keys, 5u64, "linear") ?? 0.0, 1.25, 1e-12)
+    // Outside the range it holds the nearest end.
+    assert approx(sample_emission(keys, 100u64, "linear") ?? 0.0, 2.0, 1e-12)
+    // A keyframe that never sets an emission uses the default 1.0, which is what
+    // keeps pre-existing animations byte-identical.
+    let plain = Vec.new<Keyframe>()
+    let _ = plain.push(move Keyframe { frame: 0, transform: Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } } })
+    assert approx(sample_emission(plain, 0u64, "linear") ?? 0.0, 1.0, 1e-12)
+}

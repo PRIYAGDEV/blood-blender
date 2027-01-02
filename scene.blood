@@ -11,6 +11,10 @@ pub struct Node {
     pub keyframes: Vec<Keyframe> = []
     pub easing: str = "linear"
     pub loop_mode: str = "once"
+    /// Per-node multiplier on the material's emission. Animation moves this to
+    /// pulse a hologram; 1.0 leaves the material exactly as authored, which is
+    /// why it is the default and why scenes that never set it are unchanged.
+    pub emission_scale: f64 = 1.0
 }
 
 pub struct Material {
@@ -41,9 +45,10 @@ pub struct SceneCamera {
 
 /// Nodes deliberately use a Vec: insertion order defines lookup, traversal and
 /// overlap output, so repeated runs produce byte-identical results.
-/// Scene-level quality and camera settings. `scene.json` schema v3 adds this
-/// block; a v1 or v2 document simply does not have it and gets the legacy
-/// defaults below, which render byte-identically to before schema v3 existed.
+/// Scene-level quality and camera settings. `scene.json` schema v3 added this
+/// block and schema v4 added `focal_length_mm`; a v1, v2 or v3 document simply
+/// does not carry the newer keys and gets the legacy defaults below, which
+/// render byte-identically to before either existed.
 @derive(Copy)
 pub struct SceneSettings {
     // Part A quality knobs.
@@ -57,11 +62,15 @@ pub struct SceneSettings {
     /// False selects the quality shading path (hemisphere fill + tone mapping).
     pub legacy_lighting: bool = true
     // Part B camera. `orthographic` is the backward-compatible mode: the
-    // fixed iso/front/side/top presets ignore every other camera field.
+    // fixed iso/front/side/top presets ignore every other camera field, which
+    // is what keeps them byte-identical.
     pub orthographic: bool = true
+    /// Focal length on a 36 mm full-frame sensor, in millimetres.
+    pub focal_length_mm: f64 = DEFAULT_FOCAL_LENGTH_MM
+    /// Roll (Dutch tilt) in degrees around the view axis.
     pub roll_deg: f64 = 0.0
-    pub near: f64 = 0.1
-    pub far: f64 = 500.0
+    pub near: f64 = DEFAULT_NEAR
+    pub far: f64 = DEFAULT_FAR
 }
 
 pub fn default_scene_settings() -> SceneSettings {
@@ -75,9 +84,10 @@ pub fn default_scene_settings() -> SceneSettings {
         shadow_bias: SHADOW_DEFAULT_BIAS_TEXELS
         legacy_lighting: true
         orthographic: true
+        focal_length_mm: DEFAULT_FOCAL_LENGTH_MM
         roll_deg: 0.0
-        near: 0.1
-        far: 500.0
+        near: DEFAULT_NEAR
+        far: DEFAULT_FAR
     }
 }
 
@@ -92,8 +102,44 @@ pub struct Scene {
     pub settings: SceneSettings
 }
 
-pub const SCENE_SCHEMA_VERSION: u64 = 3
+pub const SCENE_SCHEMA_VERSION: u64 = 4
 const MAX_PARENT_DEPTH: u64 = 64
+
+/// Which projection a render should use. Kept as a value rather than a pair of
+/// booleans so call sites cannot express the nonsense state of "orthographic and
+/// perspective at once".
+@derive(Copy) pub enum Projection {
+    /// The fixed iso/front/side/top camera fitted to the scene AABB.
+    Orthographic
+    /// The scene `camera` block seen through `SceneSettings`.
+    Perspective
+}
+
+pub fn projection_name(p: Projection) -> str {
+    match p {
+        .Orthographic => "orthographic",
+        .Perspective => "perspective",
+    }
+}
+
+/// Resolve the projection for a render request.
+///
+/// `requested` is the caller's explicit wish: `.Some(true)` means orthographic,
+/// `.Some(false)` perspective. When absent the scene decides, and a scene that
+/// predates schema v4 decides `Orthographic` because `settings` then holds the
+/// legacy defaults.
+pub fn resolve_projection(settings: SceneSettings, requested: Option<bool>) -> Projection {
+    let orthographic = if requested is .Some(value) {
+        value
+    } else {
+        settings.orthographic
+    }
+    if orthographic {
+        .Orthographic
+    } else {
+        .Perspective
+    }
+}
 
 pub fn default_scene_camera() -> SceneCamera {
     SceneCamera {

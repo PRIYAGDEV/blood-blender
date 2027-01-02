@@ -226,6 +226,11 @@ pub fn apply_material_patch(mut s: Scene, node_index: u64, patch: MaterialPatch)
 }
 
 pub fn resolved_material(s: Scene, node_index: u64) -> ResolvedMaterial {
+    // A node may scale its material's emission so animation can pulse a
+    // hologram without editing the shared material. 1.0 (the default) leaves the
+    // material exactly as authored.
+    let raw_scale = s.nodes[node_index].emission_scale
+    let node_scale = if std.f64.is_finite(raw_scale) && raw_scale >= 0.0 { raw_scale } else { 1.0 }
     if s.nodes[node_index].material is .Some(name) {
         if s.find_material(name) is .Some(index) {
             let material = s.materials[index]
@@ -236,7 +241,7 @@ pub fn resolved_material(s: Scene, node_index: u64) -> ResolvedMaterial {
                 base
                 metallic: material.metallic
                 roughness: material.roughness
-                emission: material.emission
+                emission: material.emission * node_scale
             }
         }
     }

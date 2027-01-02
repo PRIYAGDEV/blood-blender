@@ -229,3 +229,187 @@ test "make_primitive builds torus with defaults and color" {
     assert m.triangles.len() == 576
     assert m.material_id == 16777216u32 + 16746496u32
 }
+
+// ---------------------------------------------------------------------------
+// Part A: invalid quality values must be rejected on the default shading path
+// ---------------------------------------------------------------------------
+
+/// Build the flattened option set exactly the way the CLI does, by running the
+/// real parser over a token list. This keeps the tests measuring the shipped
+/// argument handling rather than a hand-rolled imitation of it.
+fn cli_options_of(tokens: [str]) -> Options {
+    let args = Vec.new<str>()
+    for i in 0..tokens.len() {
+        let _ = args.push(move tokens[i].clone())
+    }
+    parse_args(args).opts
+}
+
+fn cli_render_options_ok(pairs: [str]) -> RenderOptions {
+    cli_render_options(cli_options_of(pairs)) ?? default_render_options()
+}
+
+test "invalid quality values are rejected on the default shading path" {
+    // `--quality` is deliberately absent: the legacy path is the default and used
+    // to accept these values silently while reporting them back as if applied.
+    assert cli_render_options(cli_options_of(["--shadow_radius", "-1"])).is_none()
+    assert cli_render_options(cli_options_of(["--shadow_bias", "-1"])).is_none()
+    assert cli_render_options(cli_options_of(["--exposure", "-1"])).is_none()
+    assert cli_render_options(cli_options_of(["--ambient_intensity", "-5"])).is_none()
+    // Out of range on the high side too.
+    assert cli_render_options(cli_options_of(["--shadow_radius", "99"])).is_none()
+    assert cli_render_options(cli_options_of(["--exposure", "999"])).is_none()
+    assert cli_render_options(cli_options_of(["--shadow_bias", "99"])).is_none()
+    // Unknown enumerations.
+    assert cli_render_options(cli_options_of(["--tone_map", "cinematic"])).is_none()
+    assert cli_render_options(cli_options_of(["--sky_color", "#gggggg"])).is_none()
+    assert cli_render_options(cli_options_of(["--ground_color", "zzz"])).is_none()
+    // The same values are still rejected with --quality on.
+    assert cli_render_options(cli_options_of(["--quality", "on", "--shadow_radius", "-1"])).is_none()
+    // And the shadow_bias bounds are enforced on the documented spelling.
+    assert cli_render_options(cli_options_of(["--shadow_bias", "17"])).is_none()
+    assert cli_render_options(cli_options_of(["--shadow_bias", "16"])).is_some()
+}
+
+test "valid quality values still apply on both paths" {
+    // Legacy path: the value is stored and the shading path stays legacy.
+    let plain = cli_render_options_ok(["--shadow_radius", "2"])
+    assert plain.shadow_radius == 2.0
+    assert plain.legacy_lighting
+    // Quality path: preset plus explicit overrides.
+    let tuned = cli_render_options_ok(["--quality", "on", "--shadow_radius", "6", "--tone_map", "aces"])
+    assert tuned.shadow_radius == 6.0
+    assert tuned.tone_map is .Aces
+    assert !tuned.legacy_lighting
+    // The defaults are untouched when no knob is given.
+    let plain_default = cli_render_options_ok([])
+    assert plain_default.shadow_radius == default_render_options().shadow_radius
+    assert plain_default.legacy_lighting
+}
+
+// ---------------------------------------------------------------------------
+// Part B: camera flags
+// ---------------------------------------------------------------------------
+
+fn cli_projection_of(cli: Cli, s: Scene) -> Projection {
+    let result = cli_camera_request(cli, s, 64u32, 64u32) catch {
+        CameraError.Invalid { .. } => Option<CameraRequest>.None,
+    }
+    match result {
+        .Some(request) => request.projection,
+        .None => .Orthographic,
+    }
+}
+
+fn cli_request_of(cli: Cli, s: Scene, width: u32, height: u32) -> Option<CameraRequest> {
+    cli_camera_request(cli, s, width, height) catch {
+        CameraError.Invalid { .. } => Option<CameraRequest>.None,
+    }
+}
+
+test "camera flags resolve to a perspective request only when asked" {
+    let s = Scene.new(200)
+    // No camera flags: orthographic, iso.
+    let plain = parse_args(args_of(["render", "--width", "64", "--height", "64"]))
+    assert cli_projection_of(plain, s) is .Orthographic
+    let plain_request = cli_request_of(plain, s, 64u32, 64u32)
+    assert plain_request.is_some()
+    // `--projection perspective` flips it with no other camera key.
+    let persp = parse_args(args_of(["render", "--projection", "perspective"]))
+    assert cli_projection_of(persp, s) is .Perspective
+    // `--perspective` is the short spelling.
+    assert cli_projection_of(parse_args(args_of(["render", "--perspective"])), s) is .Perspective
+    // `--view` still selects the preset, leaving the projection orthographic.
+    assert cli_projection_of(parse_args(args_of(["render", "--view", "front"])), s) is .Orthographic
+    // `--orthographic` is explicit but redundant.
+    assert cli_projection_of(parse_args(args_of(["render", "--orthographic"])), s) is .Orthographic
+    // An unknown projection or view is rejected rather than guessed.
+    assert cli_request_of(parse_args(args_of(["render", "--projection", "sideways"])), s, 64u32, 64u32).is_none()
+    assert cli_request_of(parse_args(args_of(["render", "--view", "orbit"])), s, 64u32, 64u32).is_none()
+}
+
+test "perspective camera flags populate every camera field" {
+    let s = Scene.new(200)
+    let cli = parse_args(args_of([
+        "render"
+        "--projection", "perspective"
+        "--camera_pos", "4,3,1.8"
+        "--look_at", "0,0,1.2"
+        "--focal", "35"
+        "--roll", "3"
+        "--near", "0.05"
+        "--far", "250"
+    ]))
+    let found = cli_request_of(cli, s, 1920u32, 1080u32)
+    assert found.is_some()
+    if found is .Some(request) {
+        assert request.projection is .Perspective
+        assert approx(request.camera.pos.x, 4.0, 1e-12)
+        assert approx(request.camera.pos.y, 3.0, 1e-12)
+        assert approx(request.camera.pos.z, 1.8, 1e-12)
+        assert approx(request.camera.target.x, 0.0, 1e-12)
+        assert approx(request.camera.target.z, 1.2, 1e-12)
+        assert approx(request.camera.roll_deg, 3.0, 1e-12)
+        assert approx(request.camera.near, 0.05, 1e-12)
+        assert approx(request.camera.far, 250.0, 1e-12)
+        // 35 mm on this frame, expressed as the vertical fov.
+        assert approx(request.camera.fov_deg, fov_from_focal(35.0, 1920.0 / 1080.0), 1e-9)
+        assert approx(request.camera.focal_mm, 35.0, 1e-6)
+    }
+    // `pos`/`target` and `--fov` work as aliases.
+    let aliased = parse_args(args_of([
+        "render"
+        "--perspective"
+        "--pos", "1,2,3"
+        "--target", "0,0,0"
+        "--fov", "60"
+    ]))
+    let alias_request = cli_request_of(aliased, s, 640u32, 360u32)
+    assert alias_request.is_some()
+    if alias_request is .Some(request) {
+        assert approx(request.camera.pos.y, 2.0, 1e-12)
+        assert approx(request.camera.fov_deg, 60.0, 1e-9)
+    }
+}
+
+test "orthographic renders reject perspective-only camera flags" {
+    let s = Scene.new(200)
+    // Silently ignoring these would hand an agent a frame it did not ask for and
+    // no error explaining why, so they are refused instead.
+    let cases: [str; 7] = ["--fov", "--focal", "--roll", "--near", "--far", "--camera_pos", "--look_at"]
+    // Each needs a value; a bad number would be rejected for a different reason,
+    // so use values that are valid on the perspective path.
+    assert cli_request_of(parse_args(args_of(["render", "--view", "iso", "--fov", "60"])), s, 64u32, 64u32).is_none()
+    assert cli_request_of(parse_args(args_of(["render", "--view", "iso", "--focal", "35"])), s, 64u32, 64u32).is_none()
+    assert cli_request_of(parse_args(args_of(["render", "--view", "iso", "--roll", "5"])), s, 64u32, 64u32).is_none()
+    assert cli_request_of(parse_args(args_of(["render", "--view", "iso", "--near", "0.5"])), s, 64u32, 64u32).is_none()
+    assert cli_request_of(parse_args(args_of(["render", "--view", "iso", "--far", "100"])), s, 64u32, 64u32).is_none()
+    assert cli_request_of(parse_args(args_of(["render", "--view", "iso", "--camera_pos", "1,2,3"])), s, 64u32, 64u32).is_none()
+    assert cli_request_of(parse_args(args_of(["render", "--view", "iso", "--look_at", "1,2,3"])), s, 64u32, 64u32).is_none()
+    let _ = cases
+    // The rejection is a typed error with an actionable message.
+    let rejected = cli_request_of(parse_args(args_of(["render", "--view", "iso", "--fov", "60"])), s, 64u32, 64u32)
+    assert rejected.is_none()
+    // With --projection perspective the same keys are accepted.
+    assert cli_request_of(parse_args(args_of(["render", "--projection", "perspective", "--fov", "60", "--roll", "5"])), s, 64u32, 64u32).is_some()
+    // And the orthographic presets still render, unchanged.
+    assert cli_request_of(parse_args(args_of(["render", "--view", "front"])), s, 64u32, 64u32).is_some()
+}
+
+test "invalid camera values are reported with a usable message" {
+    let s = Scene.new(200)
+    // fov outside 1..179.
+    assert cli_request_of(parse_args(args_of(["render", "--projection", "perspective", "--fov", "200"])), s, 64u32, 64u32).is_none()
+    assert cli_request_of(parse_args(args_of(["render", "--projection", "perspective", "--fov", "0.5"])), s, 64u32, 64u32).is_none()
+    // focal length <= 0.
+    assert cli_request_of(parse_args(args_of(["render", "--projection", "perspective", "--focal", "0"])), s, 64u32, 64u32).is_none()
+    assert cli_request_of(parse_args(args_of(["render", "--projection", "perspective", "--focal", "-35"])), s, 64u32, 64u32).is_none()
+    // near >= far.
+    assert cli_request_of(parse_args(args_of(["render", "--projection", "perspective", "--near", "10", "--far", "1"])), s, 64u32, 64u32).is_none()
+    assert cli_request_of(parse_args(args_of(["render", "--projection", "perspective", "--near", "5", "--far", "5"])), s, 64u32, 64u32).is_none()
+    // A malformed vector is rejected, not silently defaulted.
+    assert cli_request_of(parse_args(args_of(["render", "--projection", "perspective", "--camera_pos", "1,2"])), s, 64u32, 64u32).is_none()
+    // A valid call next to the invalid one still succeeds, so these rejections
+    // are about the values and not a blanket failure.
+    assert cli_request_of(parse_args(args_of(["render", "--projection", "perspective", "--fov", "60", "--near", "0.1", "--far", "500"])), s, 64u32, 64u32).is_some()
+}

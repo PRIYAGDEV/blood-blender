@@ -318,14 +318,21 @@ fn agent_light(value: std.json.Value, base: Light) -> Light fails { AgentError }
 
 fn agent_camera(value: std.json.Value, base: SceneCamera) -> SceneCamera fails { AgentError } {
     agent_expect_object(value, "camera")?
+    // `look_at` is accepted as an alias for `target`, so the vocabulary an agent
+    // already uses for a render request also works when storing a camera.
+    let target = if value.get_view("look_at") is .Some(look) {
+        agent_vec3(look, base.target, "look_at")?
+    } else {
+        agent_vec3_field(value, "target", base.target)?
+    }
     let camera = SceneCamera {
         pos: agent_vec3_field(value, "pos", base.pos)?
-        target: agent_vec3_field(value, "target", base.target)?
+        target
         up: agent_vec3_field(value, "up", base.up)?
         fov_deg: agent_number_field(value, "fov_deg", base.fov_deg)?
     }
-    if camera.fov_deg <= 0.0 || camera.fov_deg >= 180.0 {
-        fail agent_invalid("camera fov_deg must be between 0 and 180")
+    if !std.f64.is_finite(camera.fov_deg) || camera.fov_deg <= 0.0 || camera.fov_deg >= 180.0 {
+        fail agent_invalid("camera fov_deg must be more than 0 and less than 180 degrees")
     }
     if camera.up.length() == 0.0 {
         fail agent_invalid("camera up must not be zero")
@@ -369,6 +376,7 @@ pub fn agent_settings(value: std.json.Value, base: SceneSettings) -> SceneSettin
         shadow_bias: agent_number_field(value, "shadow_bias", start.shadow_bias)?
         legacy_lighting: agent_bool_field(value, "legacy_lighting", if preset { false } else { start.legacy_lighting })?
         orthographic: agent_bool_field(value, "orthographic", start.orthographic)?
+        focal_length_mm: agent_number_field(value, "focal_length_mm", start.focal_length_mm)?
         roll_deg: agent_number_field(value, "roll_deg", start.roll_deg)?
         near: agent_number_field(value, "near", start.near)?
         far: agent_number_field(value, "far", start.far)?

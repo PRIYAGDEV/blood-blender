@@ -89,6 +89,7 @@ pub fn quality_scene_settings() -> SceneSettings {
         shadow_bias: preset.shadow_bias
         legacy_lighting: preset.legacy_lighting
         orthographic: defaults.orthographic
+        focal_length_mm: defaults.focal_length_mm
         roll_deg: defaults.roll_deg
         near: defaults.near
         far: defaults.far
@@ -112,6 +113,21 @@ pub fn check_scene_settings(settings: SceneSettings) -> () fails { ShadingError 
     }
     let _ = id_to_vec3(settings.sky_color)
     let _ = id_to_vec3(settings.ground_color)
+    // Camera settings are validated through the same function the render
+    // surfaces use, so a stored document cannot carry a value that would fail
+    // at render time instead of at load time.
+    check_camera_settings(settings) catch {
+        CameraError.Invalid { message } => fail .Invalid { message },
+    }
+}
+
+/// Validate everything in the camera half of `SceneSettings`.
+pub fn check_camera_settings(settings: SceneSettings) -> () fails { CameraError } {
+    check_focal_length(settings.focal_length_mm)?
+    check_clipping(settings.near, settings.far)?
+    if !std.f64.is_finite(settings.roll_deg) || settings.roll_deg < -180.0 || settings.roll_deg > 180.0 {
+        fail camera_invalid("roll_deg must be a number between -180 and 180 degrees")
+    }
 }
 
 /// Turn stored settings back into the renderer's option bundle. The two types

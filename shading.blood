@@ -285,7 +285,10 @@ pub fn shading_validate_options(o: Options) -> () fails { ShadingError } {
     shading_validate(o, "shadow_radius", 0.0, 32.0)?
     shading_validate(o, "ambient_intensity", 0.0, 4.0)?
     shading_validate(o, "exposure", 0.0, 64.0)?
-    shading_validate(o, "bias", 0.0, 1.0)?
+    // `shadow_bias` is the flag name; `bias` is kept as the accepted alias the
+    // older CLI documented, so neither spelling can smuggle a bad value in.
+    shading_validate(o, "shadow_bias", 0.0, 16.0)?
+    shading_validate(o, "bias", 0.0, 16.0)?
     if o.get("sky_color") is .Some(raw) {
         shading_validate_color(raw, "sky_color")?
     }

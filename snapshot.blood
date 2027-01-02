@@ -39,6 +39,9 @@ struct SnapshotTransform {
 struct SnapshotKeyframe {
     frame: u64
     transform: SnapshotTransform
+    // Absent in documents written before emission animation existed, so it
+    // defaults to 1.0 and those documents keep their exact meaning.
+    emission: f64 = 1.0
 }
 
 @derive(std.Json)
@@ -51,6 +54,7 @@ struct SnapshotNode {
     keyframes: Vec<SnapshotKeyframe> = []
     easing: str = "linear"
     loop_mode: str = "once"
+    emission_scale: f64 = 1.0
 }
 
 @derive(std.Json)
@@ -82,6 +86,27 @@ struct SnapshotCamera {
     fov_deg: f64
 }
 
+/// Schema v3 added the quality block and schema v4 added the perspective camera
+/// fields. Every key is optional so a v1, v2 or v3 document decodes and then
+/// falls back to the legacy defaults, which is what keeps old scenes rendering
+/// byte-identically.
+@derive(std.Json)
+struct SnapshotSettings {
+    shadow_radius: Option<f64> = .None
+    ambient_intensity: Option<f64> = .None
+    sky_color: Option<str> = .None
+    ground_color: Option<str> = .None
+    exposure: Option<f64> = .None
+    tone_map: Option<str> = .None
+    shadow_bias: Option<f64> = .None
+    legacy_lighting: Option<bool> = .None
+    orthographic: Option<bool> = .None
+    focal_length_mm: Option<f64> = .None
+    roll_deg: Option<f64> = .None
+    near: Option<f64> = .None
+    far: Option<f64> = .None
+}
+
 @derive(std.Json)
 struct SnapshotDocument {
     schema_version: u64 = 1
@@ -91,6 +116,7 @@ struct SnapshotDocument {
     materials: Vec<SnapshotMaterial> = []
     lights: Vec<SnapshotLight> = []
     camera: Option<SnapshotCamera> = .None
+    settings: Option<SnapshotSettings> = .None
 }
 
 fn malformed_snapshot() -> SceneError {
@@ -171,6 +197,12 @@ pub fn keyframes_to_json(keys: Vec<Keyframe>) -> str {
         let frame = keys[i].frame
         out.push("{\"frame\":$frame,\"transform\":")
         out.push(transform_to_json(keys[i].transform))
+        // Only written when it differs from the default, so every pre-existing
+        // keyframe encodes to exactly the bytes it did before.
+        if keys[i].emission != 1.0 {
+            let emission = format_f64(keys[i].emission)
+            out.push(",\"emission\":$emission")
+        }
         out.push("}")
     }
     out.push("]")
@@ -259,6 +291,12 @@ pub fn node_to_json(node: Node) -> str {
         out.push(",\"loop_mode\":")
         push_json_string(mut out, node.loop_mode)
     }
+    // Omitted at the default so a scene that never pulses anything encodes to
+    // exactly the bytes it did before emission animation existed.
+    if node.emission_scale != 1.0 {
+        let emission_scale = format_f64(node.emission_scale)
+        out.push(",\"emission_scale\":$emission_scale")
+    }
     out.push("}")
     out
 }
@@ -287,6 +325,8 @@ pub fn scene_to_json(s: Scene) -> str {
     }
     out.push("],\"camera\":")
     out.push(camera_to_json(s.camera))
+    out.push(",\"settings\":")
+    out.push(settings_to_json(s.settings))
     out.push(",\"nodes\":[")
     for i in 0..s.nodes.len() {
         if i > 0 {
@@ -334,6 +374,7 @@ fn snapshot_keyframes_from_json(move keys: Vec<SnapshotKeyframe>) -> Vec<Keyfram
         let _ = out.push(move Keyframe {
             frame: key.frame
             transform: snapshot_transform_from_json(key.transform)
+            emission: key.emission
         })
     }
     out
@@ -349,6 +390,7 @@ fn snapshot_node_from_json(move n: SnapshotNode) -> Node {
         keyframes: snapshot_keyframes_from_json(n.keyframes)
         easing: n.easing
         loop_mode: n.loop_mode
+        emission_scale: n.emission_scale
     }
 }
 
@@ -384,6 +426,81 @@ fn snapshot_camera_from_json(camera: SnapshotCamera) -> SceneCamera {
     }
 }
 
+/// Render a stored colour id as `#rrggbb`. Id 0 means "unset" and decodes to the
+/// palette fallback, so it is written as true black here; `color_to_id("#000000")`
+/// also returns 0, which makes the round trip exact.
+fn settings_color_text(id: u32) -> str {
+    if id == 0u32 {
+        return "#000000"
+    }
+    id_to_color(id)
+}
+
+/// Encode the `settings` block. Every key is written so a scene that opts into
+/// perspective round-trips its framing exactly.
+pub fn settings_to_json(settings: SceneSettings) -> str {
+    let radius = format_f64(settings.shadow_radius)
+    let ambient = format_f64(settings.ambient_intensity)
+    let exposure = format_f64(settings.exposure)
+    let bias = format_f64(settings.shadow_bias)
+    let tone = tone_map_name(settings.tone_map)
+    let sky = settings_color_text(settings.sky_color)
+    let ground = settings_color_text(settings.ground_color)
+    let legacy = inspect_bool(settings.legacy_lighting)
+    let orthographic = inspect_bool(settings.orthographic)
+    let focal = format_f64(settings.focal_length_mm)
+    let roll = format_f64(settings.roll_deg)
+    let near = format_f64(settings.near)
+    let far = format_f64(settings.far)
+    "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"exposure\":$exposure,\"tone_map\":\"$tone\",\"shadow_bias\":$bias,\"legacy_lighting\":$legacy,\"orthographic\":$orthographic,\"focal_length_mm\":$focal,\"roll_deg\":$roll,\"near\":$near,\"far\":$far}"
+}
+
+/// Apply a partially-present `settings` block on top of `fallback`. Absent keys
+/// keep the fallback, which is what makes a v1..v3 document load with the iso
+/// defaults. An invalid value is a malformed snapshot, never a render surprise.
+fn snapshot_settings_values(doc: SnapshotSettings, fallback: SceneSettings) -> SceneSettings fails { SceneError } {
+    let sky = if doc.sky_color is .Some(text) {
+        color_to_id(text) catch {
+            MaterialError.Invalid { .. } => fail malformed_snapshot(),
+        }
+    } else {
+        fallback.sky_color
+    }
+    let ground = if doc.ground_color is .Some(text) {
+        color_to_id(text) catch {
+            MaterialError.Invalid { .. } => fail malformed_snapshot(),
+        }
+    } else {
+        fallback.ground_color
+    }
+    let tone = if doc.tone_map is .Some(text) {
+        tone_map_parse(text.trim()) ?? {
+            fail malformed_snapshot()
+        }
+    } else {
+        fallback.tone_map
+    }
+    let settings = SceneSettings {
+        shadow_radius: doc.shadow_radius ?? fallback.shadow_radius
+        ambient_intensity: doc.ambient_intensity ?? fallback.ambient_intensity
+        sky_color: sky
+        ground_color: ground
+        exposure: doc.exposure ?? fallback.exposure
+        tone_map: tone
+        shadow_bias: doc.shadow_bias ?? fallback.shadow_bias
+        legacy_lighting: doc.legacy_lighting ?? fallback.legacy_lighting
+        orthographic: doc.orthographic ?? fallback.orthographic
+        focal_length_mm: doc.focal_length_mm ?? fallback.focal_length_mm
+        roll_deg: doc.roll_deg ?? fallback.roll_deg
+        near: doc.near ?? fallback.near
+        far: doc.far ?? fallback.far
+    }
+    check_scene_settings(settings) catch {
+        ShadingError.Invalid { .. } => fail malformed_snapshot(),
+    }
+    settings
+}
+
 fn validate_snapshot_animation(node: Node) -> () fails { SceneError } {
     if parse_easing(node.easing).is_none() || parse_loop_mode(node.loop_mode).is_none() {
         fail malformed_snapshot()
@@ -407,6 +524,16 @@ pub fn scene_from_json(text: str) -> Scene fails { SceneError } {
     s.units = doc.units
     if doc.camera is .Some(camera) {
         s.camera = snapshot_camera_from_json(camera)
+    }
+    if doc.settings is .Some(stored) {
+        s.settings = snapshot_settings_values(stored, s.settings)?
+        // A document that carries a camera field of view but no focal length is
+        // understood in field-of-view terms: derive the focal length so the two
+        // never disagree on a round trip. With no camera block there is no field
+        // of view to derive from, so the 35 mm default stands.
+        if stored.focal_length_mm is .None && doc.camera is .Some(_) {
+            s.settings.focal_length_mm = focal_from_fov(s.camera.fov_deg, 1.0)
+        }
     }
     for material in move doc.materials {
         s.add_material(snapshot_material_from_json(material))?
