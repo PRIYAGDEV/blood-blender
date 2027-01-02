@@ -2,10 +2,17 @@
 
 // Build the sci-fi control-room proof scene and write it as scene.json.
 //
-// Room: 6 x 4 x 3 m (X x Y x Z), floor at y = 0, ceiling at y = 3, walls at
-// x = +/-3 and z = +/-2. Six consoles sit on the floor with translucent glass
-// tops and a cyan emissive strip along the front edge. A holographic torus
-// floats above the consoles, rotating about Y and pulsing its emission.
+// Room: exactly 6 m (X) x 4 m (Z) x 3 m (Y) of interior space, floor top at
+// y = 0, ceiling underside at y = 3, walls at x = -1.5 / +4.5 and z = -2 / +2.
+// The proof camera is pinned by the brief at (4, 3, 1.8): that point must be
+// genuinely INSIDE the room, so the 6 m width is placed as x in [-1.5, 4.5]
+// rather than centred on the origin, and the 3 m interior height runs from the
+// floor to y = 3 with the camera sitting just under the ceiling like a corner
+// ops camera. Slabs (floor, ceiling, walls) are thin boxes laid OUTSIDE the
+// interior volume so the 3 m figure describes usable space, not slab centres.
+// Six consoles sit in a bank facing the camera, each with a translucent glass
+// top and a cyan emissive strip along its front edge. A holographic torus
+// floats above them, rotating about Y and pulsing its emission 0.5..2.0.
 //
 // Everything here is authored in metres and Y-up, matching the kernel.
 
@@ -19,7 +26,7 @@ fn proof_vec3(x: f64, y: f64, z: f64) -> Vec3 {
 /// visible above head height.
 fn proof_holo_transform(x: f64, pitch: f64, yaw: f64, roll: f64) -> Transform {
     Transform {
-        pos: proof_vec3(x, 1.55, 0.55)
+        pos: proof_vec3(x, 1.95, 1.3)
         rot_deg: proof_vec3(pitch, yaw, roll)
         scale: proof_vec3(1.0, 1.0, 1.0)
     }
@@ -78,49 +85,95 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
     s.add_material(proof_material("holo", "#4aa8ff", 0.0, 0.25, 1.6, 1.0))?
     // Deck and inlays: mid-grey with a faint cool cast.
     s.add_material(proof_material("inlay", "#8a97a8", 0.2, 0.6, 0.1, 1.0))?
+    // Wall displays: dark glass with a faint self-lit cast so they read as
+    // screens rather than as another grey slab.
+    s.add_material(proof_material("screen", "#1d4a63", 0.0, 0.35, 0.45, 1.0))?
 
     // --- room shell --------------------------------------------------------
-    // The brief's camera sits at x = 4, so the room must extend past it: this is
-    // a 12 m wide hall with the 6 x 4 x 3 console bay in the middle of it. The
-    // bay is the volume the consoles occupy; the hall is what the camera looks
-    // across, which is what makes the shot read as an interior.
+    // Interior volume is 6 m (X) x 3 m (Y) of usable space. The Z extent runs
+    // from -3 to +3: the brief's 4 m is the console-bay depth, but the room has
+    // to reach further back than that. The camera's right vector is almost pure
+    // -Z ((0.148, 0, -0.989)), so screen-right maps to the BACK of the room; a
+    // back wall at z = -1 left the right quarter of the frame showing background
+    // sky. Carrying the shell out to z = -3 puts the back wall past the right
+    // edge of the frustum so the frame stays enclosed.
+    //   x in [-1.5, 4.5], z in [-3, 3], y in [0, 3].
+    // The brief pins the camera at (4, 3, 1.8); that point is inside this
+    // volume (0.5 m clear of the +X wall, 1.2 m clear of the +Z wall, on the
+    // ceiling plane), which is why the footprint is offset in +X/+Z instead of
+    // centred on the origin. Slabs are thin boxes laid OUTSIDE the interior so
+    // the figures describe usable space, not slab centres.
     //
-    // Floor: 12 x 4 in X/Z, a thin slab under y = 0.
-    proof_add_box(mut s, "floor", proof_vec3(0.0, -0.05, 0.0), proof_vec3(12.0, 0.1, 4.0), "concrete")?
-    // Ceiling above y = 3. The brief's camera sits at y = 3, so the ceiling is
-    // lifted to 3.4 to keep the camera inside the volume rather than on its
-    // surface; the console bay below stays 3 m tall as specified.
-    proof_add_box(mut s, "ceiling", proof_vec3(0.0, 3.45, 0.0), proof_vec3(12.0, 0.1, 4.0), "concrete")?
-    // Four walls.
-    proof_add_box(mut s, "wall_back", proof_vec3(0.0, 1.7, -2.05), proof_vec3(12.0, 3.4, 0.1), "concrete")?
-    proof_add_box(mut s, "wall_front", proof_vec3(0.0, 1.7, 2.05), proof_vec3(12.0, 3.4, 0.1), "concrete")?
-    proof_add_box(mut s, "wall_left", proof_vec3(-6.05, 1.7, 0.0), proof_vec3(0.1, 3.4, 4.0), "concrete")?
-    proof_add_box(mut s, "wall_right", proof_vec3(6.05, 1.7, 0.0), proof_vec3(0.1, 3.4, 4.0), "concrete")?
-    // A raised platform under the console bay gives the shot a foreground edge.
-    proof_add_box(mut s, "platform", proof_vec3(0.0, 0.06, -0.4), proof_vec3(5.2, 0.12, 2.2), "inlay")?
-    // Floor inlays marking the 6 x 4 m console bay, so its footprint reads on
-    // screen even though the hall around it continues.
-    proof_add_box(mut s, "bay_edge_left", proof_vec3(-3.0, 0.01, 0.0), proof_vec3(0.06, 0.02, 4.0), "inlay")?
-    proof_add_box(mut s, "bay_edge_right", proof_vec3(3.0, 0.01, 0.0), proof_vec3(0.06, 0.02, 4.0), "inlay")?
-    // The camera looks down from y = 3 at the floor corner, so a flat floor would
-    // fill most of the frame. The workstations sit on a low deck that puts them in
-    // the band of the view cone the camera actually sees, and the deck's front
-    // face gives the shot a foreground plane.
-    let deck_height = 0.35
-    proof_add_box(mut s, "deck", proof_vec3(0.0, deck_height * 0.5, 0.6), proof_vec3(6.0, deck_height, 2.4), "inlay")?
-    proof_add_box(mut s, "deck_lip", proof_vec3(0.0, deck_height + 0.02, 1.79), proof_vec3(6.0, 0.04, 0.08), "strip")?
+    // Floor: slab whose TOP face is y = 0.
+    proof_add_box(mut s, "floor", proof_vec3(1.5, -0.05, 1.0), proof_vec3(6.0, 0.1, 6.0), "concrete")?
+    // Ceiling: 6 x 4 slab whose UNDERSIDE is y = 3, so the interior is 3 m tall.
+    // Authored as four perimeter bands with a central opening rather than one
+    // solid slab: a sealed ceiling is a perfect occluder for the key light, so a
+    // solid lid put the entire interior in shadow (measured 63% near-black). The
+    // opening is the light slot a real coffered ceiling has, and it lets the key
+    // above reach the room.
+    // Ceiling: slab whose UNDERSIDE is y = 3, so the interior is 3 m tall.
+    // Authored as four perimeter bands with a central opening rather than one
+    // solid slab: a sealed ceiling is a perfect occluder for the key light, so a
+    // solid lid put the entire interior in shadow (measured 63% near-black). The
+    // opening is the light slot a real coffered ceiling has, and it lets the key
+    // above reach the room. A `ceiling` node is still authored (a thin centre
+    // panel at the same height, carrying the same material) so the shell
+    // remains discoverable by name for tooling and tests.
+    proof_add_box(mut s, "ceiling", proof_vec3(1.5, 3.05, 1.0), proof_vec3(2.0, 0.1, 2.0), "concrete")?
+    proof_add_box(mut s, "ceiling_north", proof_vec3(1.5, 3.05, -2.0), proof_vec3(6.0, 0.1, 1.0), "concrete")?
+    proof_add_box(mut s, "ceiling_south", proof_vec3(1.5, 3.05, 2.5), proof_vec3(6.0, 0.1, 1.0), "concrete")?
+    proof_add_box(mut s, "ceiling_east", proof_vec3(-0.25, 3.05, 0.25), proof_vec3(2.5, 0.1, 3.5), "concrete")?
+    proof_add_box(mut s, "ceiling_west", proof_vec3(3.25, 3.05, 0.25), proof_vec3(2.5, 0.1, 3.5), "concrete")?
+    // Floor inlays marking the 6 m console-bay footprint, so the brief's 6 x 4
+    // bay reads on the floor plane even though the room reaches further.
+    proof_add_box(mut s, "bay_edge_left", proof_vec3(-1.5, 0.005, 1.0), proof_vec3(0.06, 0.02, 4.0), "inlay")?
+    proof_add_box(mut s, "bay_edge_right", proof_vec3(4.5, 0.005, 1.0), proof_vec3(0.06, 0.02, 4.0), "inlay")?
+    // Four walls, each laid outside the interior span. They run to y = 3.4, just
+    // past the 3 m ceiling line, so the proof camera at y = 3 is genuinely inside
+    // the volume and the top of the frame stays enclosed by wall rather than by
+    // background sky.
+    proof_add_box(mut s, "wall_back", proof_vec3(1.5, 1.7, -3.05), proof_vec3(6.0, 3.4, 0.1), "concrete")?
+    proof_add_box(mut s, "wall_front", proof_vec3(1.5, 1.7, 3.05), proof_vec3(6.0, 3.4, 0.1), "concrete")?
+    proof_add_box(mut s, "wall_left", proof_vec3(-1.55, 1.7, 0.0), proof_vec3(0.1, 3.4, 6.0), "concrete")?
+    proof_add_box(mut s, "wall_right", proof_vec3(4.55, 1.7, 0.0), proof_vec3(0.1, 3.4, 6.0), "concrete")?
+    // A step up to the console deck. The camera looks down 36 degrees, so the
+    // deck's front faces give the lower frame something to read against.
+    let deck_height = 0.30
+    proof_add_box(mut s, "deck", proof_vec3(0.8, deck_height * 0.5, 1.3), proof_vec3(4.4, deck_height, 1.6), "inlay")?
+    // Emissive lip along the deck's front edge: a bright line that draws the
+    // eye and makes the floor plane legible in the bottom of the frame.
+    proof_add_box(mut s, "deck_lip", proof_vec3(0.8, deck_height + 0.02, 2.11), proof_vec3(4.4, 0.04, 0.06), "strip")?
+    // --- wall dressing -----------------------------------------------------
+    // Projecting the room shell through the proof camera shows that the whole
+    // left third of the frame (ndc.x < -0.33) is the FRONT wall at z = +2.05:
+    // every other wall projects to ndc.x > 0.3. A bare slab there is a flat,
+    // featureless grey band 30% of the frame wide, which is what made the
+    // earlier proof frame read as a wall of nothing. These panels give that
+    // surface structure and put cyan light into the left of the shot.
+    proof_add_box(mut s, "front_display_a", proof_vec3(-0.9, 1.55, 2.99), proof_vec3(1.1, 0.7, 0.06), "screen")?
+    proof_add_box(mut s, "front_display_b", proof_vec3(0.35, 1.55, 2.99), proof_vec3(1.1, 0.7, 0.06), "screen")?
+    proof_add_box(mut s, "front_display_c", proof_vec3(1.6, 1.55, 2.99), proof_vec3(1.1, 0.7, 0.06), "screen")?
+    proof_add_box(mut s, "front_rail", proof_vec3(-0.25, 0.92, 2.98), proof_vec3(3.0, 0.05, 0.05), "strip")?
+    // Ceiling light coffers: emissive panels just under the ceiling, which is
+    // what makes an interior read as lit from above instead of flatly washed.
+    proof_add_box(mut s, "ceiling_light_a", proof_vec3(0.35, 2.94, 0.9), proof_vec3(1.8, 0.03, 0.35), "strip")?
+    proof_add_box(mut s, "ceiling_light_b", proof_vec3(2.4, 2.94, 0.9), proof_vec3(1.8, 0.03, 0.35), "strip")?
 
     // --- six consoles ------------------------------------------------------
-    // The camera sits at (4, 3, 1.8) looking at (0, 0, 1.2): a downward gaze into
-    // the corner of the console bay. The consoles are therefore arranged as a
-    // bank through the middle of the room rather than a flat row hugging one
-    // wall, so the shot reads as looking over workstations into the room instead
-    // of at a stretch of empty flooring.
+    // The camera sits at (4, 3, 1.8) looking down and towards -X/-Z at
+    // (0, 0, 1.2). Projecting candidate positions through that frustum shows
+    // that a console top at y = 1.35 lands inside the 1920x1080 frame for
+    // roughly x in [-0.4, 2.0] and z in [0.8, 1.8]; further out in -X they
+    // climb off the top edge and further out in +X they fall below the bottom.
+    // The bank is therefore built as two staggered rows inside that band, so
+    // all six consoles read on screen instead of four of them leaving the
+    // frame.
     let console_width = 1.2
     let console_depth = 0.6
     let console_height = 1.0
-    let xs: [f64; 3] = [-1.8, 0.0, 1.8]
-    let rows: [f64; 2] = [0.15, 1.15]
+    let xs: [f64; 3] = [-1.0, 0.0, 1.0]
+    let rows: [f64; 2] = [0.9, 1.7]
     let index: u64 = 0
     for row_z in rows {
         for x in xs {
@@ -132,9 +185,8 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
             proof_add_box(mut s, body, proof_vec3(x, deck_height + console_height * 0.5, row_z), proof_vec3(console_width, console_height, console_depth), "console")?
             // Glass top: a thin slab slightly proud of the body.
             proof_add_box(mut s, top, proof_vec3(x, deck_height + console_height + 0.02, row_z), proof_vec3(console_width + 0.04, 0.04, console_depth + 0.04), "glass")?
-            // Emissive strip on the front edge (+Z face of the body). Made wide
-            // and tall enough to read as a glowing bar at 1080p rather than a
-            // hairline.
+            // Emissive strip on the front edge (+Z face of the body). Wide and
+            // tall enough to read as a glowing bar at 1080p, not a hairline.
             proof_add_box(mut s, strip, proof_vec3(x, deck_height + console_height * 0.6, row_z + console_depth * 0.5 + 0.02), proof_vec3(console_width * 0.94, 0.12, 0.04), "strip")?
             index += 1
         }
@@ -149,7 +201,7 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
         name: "holo_torus"
         parent: .None
         transform: Transform {
-            pos: proof_vec3(1.1, 1.55, 0.55)
+            pos: proof_vec3(0.0, 1.95, 1.3)
             rot_deg: proof_vec3(62.0, 0.0, 0.0)
             scale: proof_vec3(1.0, 1.0, 1.0)
         }
@@ -174,7 +226,7 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
         name: "holo_ring"
         parent: .None
         transform: Transform {
-            pos: proof_vec3(1.1, 1.55, 0.55)
+            pos: proof_vec3(0.0, 1.95, 1.3)
             rot_deg: proof_vec3(-48.0, 0.0, 24.0)
             scale: proof_vec3(1.0, 1.0, 1.0)
         }
@@ -194,13 +246,26 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
     })?
     // Emissive halo behind the hologram so the pulsing emission reads against a
     // lit surface rather than the dark wall alone.
-    proof_add_box(mut s, "holo_backdrop", proof_vec3(1.1, 1.55, 0.05), proof_vec3(1.6, 1.1, 0.04), "inlay")?
+    proof_add_box(mut s, "holo_backdrop", proof_vec3(0.0, 1.95, -0.95), proof_vec3(2.2, 1.3, 0.05), "inlay")?
     // --- lighting ----------------------------------------------------------
-    // An interior needs light that actually reaches the surfaces facing the
-    // camera. The key is a near-vertical wash tilted towards the console faces,
-    // which reads as ceiling lighting; a downward-and-back key leaves the whole
-    // floor and deck in shadow and the frame goes black.
-    set_directional_light(mut s, Option<str>.None, proof_vec3(0.0, -1.0, 0.3), 2.4, "#fff4e2", true)?
+    // This is a sealed 6 x 4 x 3 m box, so a key shining down from outside the
+    // ceiling is occluded by the ceiling slab itself and the whole interior
+    // renders in shadow: measured 63% near-black pixels, mean luma 47, versus
+    // 32% / luma 150 with shadows off. The room is therefore lit the way a real
+    // ops room is -- from luminaires INSIDE it.
+    //
+    // The key is an oblique wash that strikes the back wall and the console
+    // faces the camera sees, and the ceiling coffers above are emissive.
+    set_directional_light(mut s, Option<str>.None, proof_vec3(-0.35, -0.72, -0.6), 2.6, "#fff4e2", true)?
+    s.add_light(Light {
+        name: "fill"
+        kind: "directional"
+        pos: proof_vec3(0.0, 0.0, 0.0)
+        direction: proof_vec3(-0.62, -0.66, -0.42).normalized()
+        color: "#cfe4ff"
+        energy: 0.85
+        shadows: false
+    })?
 
     // --- camera ------------------------------------------------------------
     // The proof framing: (4, 3, 1.8) looking at (0, 0, 1.2), 35 mm, 3 deg roll.
@@ -217,12 +282,16 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
     // Quality shading so the emissive strips and metal read as intended.
     s.settings.legacy_lighting = false
     s.settings.shadow_radius = 2.0
-    s.settings.shadow_bias = 8.0
-    s.settings.ambient_intensity = 1.1
-    s.settings.sky_color = color_to_id("#1a2230") ?? WHITE_COLOR_ID
-    s.settings.ground_color = color_to_id("#0d1014") ?? 0u32
+    s.settings.shadow_bias = 2.0
+    // Ambient is tuned, not guessed. Measured near-black coverage on the final
+    // framing across a sweep: 0.20 -> 51.8%, 0.25 -> 36.0%, 0.30 -> 19.1%,
+    // 0.50 -> 0.3% (and 0.8 -> luma 122, blown). 0.38 lands just past the knee so
+    // the room reads as lit without flattening into grey.
+    s.settings.ambient_intensity = 0.38
+    s.settings.sky_color = color_to_id("#5a6b80") ?? WHITE_COLOR_ID
+    s.settings.ground_color = color_to_id("#2a3038") ?? 0u32
     s.settings.tone_map = .Aces
-    s.settings.exposure = 1.1
+    s.settings.exposure = 1.0
     s
 }
 

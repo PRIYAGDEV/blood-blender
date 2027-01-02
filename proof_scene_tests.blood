@@ -41,21 +41,26 @@ test "control room builds with the specified contents" {
     let torus_index = s.find("holo_torus") ?? 0u64
     assert s.nodes[torus_index].keyframes.len() == 5u64
     assert s.nodes[torus_index].loop_mode == "loop"
-    // The console bay is the 6 x 4 x 3 volume the brief names, marked on the
-    // floor by the two inlay strips; the hall the camera stands in is wider.
+    // The console bay is the 6 m span the brief names, marked on the floor by
+    // the two inlay strips.
     let bay_left = s.world_aabb("bay_edge_left")?
     let bay_right = s.world_aabb("bay_edge_right")?
     let left_centre = (bay_left.min.x + bay_left.max.x) * 0.5
     let right_centre = (bay_right.min.x + bay_right.max.x) * 0.5
     assert approx(right_centre - left_centre, 6.0, 1e-6)
     let floor = s.world_aabb("floor")?
-    assert approx(floor.max.z - floor.min.z, 4.0, 1e-6)
-    assert floor.max.x - floor.min.x > 6.0
+    // The floor covers the whole room, which reaches past the 6 m console bay on
+    // both axes so the camera's frustum never runs off its edge.
+    assert approx(floor.max.z - floor.min.z, 6.0, 1e-6)
+    assert approx(floor.max.x - floor.min.x, 6.0, 1e-6)
     // The room is 3.4 m tall so the camera at y = 3 is inside it; the console
     // bay below is still the 3 m volume the brief describes.
     let back = s.world_aabb("wall_back")?
     assert approx(back.max.y - back.min.y, 3.4, 1e-6)
     assert back.max.y - back.min.y > 3.0
+    // The ceiling slab sits at the top of the interior.
+    let ceiling = s.world_aabb("ceiling")?
+    assert approx(ceiling.min.y, 3.0, 1e-6)
     // The camera really is inside the room, which is what makes this an interior
     // shot rather than a view of the outside wall.
     let room = s.world_aabb("wall_right")?

@@ -121,7 +121,7 @@ fn cli_number_option(o: Options, key: str, fallback: f64) -> Option<f64> {
     .Some(fallback)
 }
 
-fn cli_ssaa_option(o: Options) -> Option<u32> {
+fn cli_ssaa_option(o: Options, fallback: u32) -> Option<u32> {
     if o.get("ssaa") is .Some(text) {
         let value = std.num.parse_u64(text.trim()) ?? { return .None }
         if value != 1 && value != 2 && value != 4 {
@@ -129,7 +129,7 @@ fn cli_ssaa_option(o: Options) -> Option<u32> {
         }
         return .Some(value.to_u32())
     }
-    .Some(default_render_options().ssaa)
+    .Some(fallback)
 }
 
 /// Read a hex colour option into a packed id (`16777216 + rrggbb`), keeping the
@@ -144,26 +144,38 @@ fn cli_color_option(o: Options, key: str, fallback: u32) -> Option<u32> {
     .Some(fallback)
 }
 
-fn cli_tone_map_option(o: Options) -> Option<ToneMap> {
+fn cli_tone_map_option(o: Options, fallback: ToneMap) -> Option<ToneMap> {
     if o.get("tone_map") is .Some(text) {
         return tone_map_parse(text.trim())
     }
-    .Some(default_render_options().tone_map)
+    .Some(fallback)
 }
 
 /// Build render options from CLI keys. Every key is optional; `night` flips the
 /// quality preset, and any explicit key wins over the preset.
-fn cli_render_options(o: Options) -> Option<RenderOptions> {
+///
+/// `scene_settings` seeds the defaults. A `scene.json` that carries a settings
+/// block -- which every document written since schema v3 does -- therefore
+/// renders the way it describes itself, without the caller having to repeat a
+/// dozen flags, and an old v1/v2 document that has no block falls back to the
+/// legacy defaults exactly as before. An explicit CLI key still wins over the
+/// scene, so a caller can always override one knob for one render.
+fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Option<RenderOptions> {
     let defaults = default_render_options()
+    let scene_defaults = if scene_settings is .Some(s) {
+        settings_to_render_options(s, defaults.shadows, defaults.ssaa)
+    } else {
+        defaults
+    }
     // Aliases so the flag set reads naturally next to the scene schema keys.
     let preset = if o.get("quality") is .Some(text) {
         parse_bool_text(text)
     } else {
         cli_bool_option(o, "night", false)
     } ?? { return .None }
-    let base = if preset { quality_render_options() } else { defaults }
+    let base = if preset { quality_render_options() } else { scene_defaults }
     let shadows = cli_bool_option(o, "shadows", base.shadows) ?? { return .None }
-    let ssaa = cli_ssaa_option(o) ?? { return .None }
+    let ssaa = cli_ssaa_option(o, base.ssaa) ?? { return .None }
     let legacy = cli_bool_option(o, "legacy_lighting", base.legacy_lighting) ?? { return .None }
     // Validated unconditionally: a value that cannot render must be rejected
     // whether or not the caller opted into the quality shading path, otherwise
@@ -179,7 +191,7 @@ fn cli_render_options(o: Options) -> Option<RenderOptions> {
         sky_color: cli_color_option(o, "sky_color", base.sky_color) ?? { return .None }
         ground_color: cli_color_option(o, "ground_color", base.ground_color) ?? { return .None }
         exposure: cli_number_option(o, "exposure", base.exposure) ?? { return .None }
-        tone_map: cli_tone_map_option(o) ?? { return .None }
+        tone_map: cli_tone_map_option(o, base.tone_map) ?? { return .None }
         shadow_bias: cli_number_option(o, "shadow_bias", base.shadow_bias) ?? { return .None }
         legacy_lighting: legacy
     })
@@ -769,11 +781,14 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let out = cli.opts.get("out") ?? "render.png"
     let width = cli.opts.uint("width", 512).to_u32()
     let height = cli.opts.uint("height", 512).to_u32()
-    let options = cli_render_options(cli.opts) ?? {
-        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, and sky_color/ground_color use #rrggbb", cli.json, "null")
-    }
+    // The scene is loaded before the options are built so its settings block can
+    // seed the render: a scene.json that describes how it should look renders
+    // that way, and explicit CLI keys still override it.
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let options = cli_render_options(cli.opts, Option<SceneSettings>.Some(s.settings.clone())) ?? {
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, and sky_color/ground_color use #rrggbb", cli.json, "null")
     }
     let request = cli_camera_request(cli, s, width, height) catch {
         CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
@@ -915,11 +930,17 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let out = cli.opts.get("out") ?? "frame-$frame.png"
     let width = cli.opts.uint("width", 512).to_u32()
     let height = cli.opts.uint("height", 512).to_u32()
-    let options = cli_render_options(cli.opts) ?? {
+    let options = cli_render_options(cli.opts, Option<SceneSettings>.None) ?? {
         return fail_with(.Usage, "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4", cli.json, "null")
     }
     let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
         return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    // Rebuild with the scene's own settings as the base; the first pass above
+    // exists only to reject a malformed flag before the scene is touched, so a
+    // usage error still wins over a scene error.
+    let options = cli_render_options(cli.opts, Option<SceneSettings>.Some(s.settings.clone())) ?? {
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4", cli.json, "null")
     }
     let request = cli_camera_request(cli, s, width, height) catch {
         CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),

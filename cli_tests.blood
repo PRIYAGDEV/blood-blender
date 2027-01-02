@@ -107,7 +107,7 @@ test "group-b CLI render and light option parsers are strict" {
     let _ = o.values.push(move "off")
     let _ = o.keys.push(move "ssaa")
     let _ = o.values.push(move "4")
-    let options = cli_render_options(o) ?? {
+    let options = cli_render_options(o, Option<SceneSettings>.None) ?? {
         assert false
         default_render_options()
     }
@@ -116,11 +116,11 @@ test "group-b CLI render and light option parsers are strict" {
     let bad_ssaa = Options.new()
     let _ = bad_ssaa.keys.push(move "ssaa")
     let _ = bad_ssaa.values.push(move "3")
-    assert cli_render_options(bad_ssaa).is_none()
+    assert cli_render_options(bad_ssaa, Option<SceneSettings>.None).is_none()
     let bad_shadows = Options.new()
     let _ = bad_shadows.keys.push(move "shadows")
     let _ = bad_shadows.values.push(move "maybe")
-    assert cli_render_options(bad_shadows).is_none()
+    assert cli_render_options(bad_shadows, Option<SceneSettings>.None).is_none()
     assert parse_vec3("1,2,nope").is_none()
     let parsed = parse_vec3("1,2,3") ?? {
         assert false
@@ -246,29 +246,29 @@ fn cli_options_of(tokens: [str]) -> Options {
 }
 
 fn cli_render_options_ok(pairs: [str]) -> RenderOptions {
-    cli_render_options(cli_options_of(pairs)) ?? default_render_options()
+    cli_render_options(cli_options_of(pairs), Option<SceneSettings>.None) ?? default_render_options()
 }
 
 test "invalid quality values are rejected on the default shading path" {
     // `--quality` is deliberately absent: the legacy path is the default and used
     // to accept these values silently while reporting them back as if applied.
-    assert cli_render_options(cli_options_of(["--shadow_radius", "-1"])).is_none()
-    assert cli_render_options(cli_options_of(["--shadow_bias", "-1"])).is_none()
-    assert cli_render_options(cli_options_of(["--exposure", "-1"])).is_none()
-    assert cli_render_options(cli_options_of(["--ambient_intensity", "-5"])).is_none()
+    assert cli_render_options(cli_options_of(["--shadow_radius", "-1"]), Option<SceneSettings>.None).is_none()
+    assert cli_render_options(cli_options_of(["--shadow_bias", "-1"]), Option<SceneSettings>.None).is_none()
+    assert cli_render_options(cli_options_of(["--exposure", "-1"]), Option<SceneSettings>.None).is_none()
+    assert cli_render_options(cli_options_of(["--ambient_intensity", "-5"]), Option<SceneSettings>.None).is_none()
     // Out of range on the high side too.
-    assert cli_render_options(cli_options_of(["--shadow_radius", "99"])).is_none()
-    assert cli_render_options(cli_options_of(["--exposure", "999"])).is_none()
-    assert cli_render_options(cli_options_of(["--shadow_bias", "99"])).is_none()
+    assert cli_render_options(cli_options_of(["--shadow_radius", "99"]), Option<SceneSettings>.None).is_none()
+    assert cli_render_options(cli_options_of(["--exposure", "999"]), Option<SceneSettings>.None).is_none()
+    assert cli_render_options(cli_options_of(["--shadow_bias", "99"]), Option<SceneSettings>.None).is_none()
     // Unknown enumerations.
-    assert cli_render_options(cli_options_of(["--tone_map", "cinematic"])).is_none()
-    assert cli_render_options(cli_options_of(["--sky_color", "#gggggg"])).is_none()
-    assert cli_render_options(cli_options_of(["--ground_color", "zzz"])).is_none()
+    assert cli_render_options(cli_options_of(["--tone_map", "cinematic"]), Option<SceneSettings>.None).is_none()
+    assert cli_render_options(cli_options_of(["--sky_color", "#gggggg"]), Option<SceneSettings>.None).is_none()
+    assert cli_render_options(cli_options_of(["--ground_color", "zzz"]), Option<SceneSettings>.None).is_none()
     // The same values are still rejected with --quality on.
-    assert cli_render_options(cli_options_of(["--quality", "on", "--shadow_radius", "-1"])).is_none()
+    assert cli_render_options(cli_options_of(["--quality", "on", "--shadow_radius", "-1"]), Option<SceneSettings>.None).is_none()
     // And the shadow_bias bounds are enforced on the documented spelling.
-    assert cli_render_options(cli_options_of(["--shadow_bias", "17"])).is_none()
-    assert cli_render_options(cli_options_of(["--shadow_bias", "16"])).is_some()
+    assert cli_render_options(cli_options_of(["--shadow_bias", "17"]), Option<SceneSettings>.None).is_none()
+    assert cli_render_options(cli_options_of(["--shadow_bias", "16"]), Option<SceneSettings>.None).is_some()
 }
 
 test "valid quality values still apply on both paths" {
