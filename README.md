@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 392 tests
+   blood test      # 400 tests
    blood build     # produces blender.exe
    ```
 
@@ -255,7 +255,7 @@ Rendering expands live particles into temporary 8-segment, 4-ring sphere instanc
 
 ![Deterministic surface particle emitter rendering glowing instanced spheres](proof/milestone-1-particles.png)
 
-This 512×512 SSAA 2 frame uses a 64-particle surface emitter with two materials, seed 42, velocity and gravity at frame 12. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `23dcff05dc2d634139699dce7a988659524ac72e739d7b673d09a439a2c2ff1b`; scene SHA-256: `2a8d6d23dbfbe3cf882355f2fa488f7ea172ab5b3311219b21c3cde21853daf5`. The reproducible input is [proof/milestone-1-particles.scene.json](proof/milestone-1-particles.scene.json). Blood checks pass with 392/392 tests.
+This 512×512 SSAA 2 frame uses a 64-particle surface emitter with two materials, seed 42, velocity and gravity at frame 12. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `23dcff05dc2d634139699dce7a988659524ac72e739d7b673d09a439a2c2ff1b`; scene SHA-256: `2a8d6d23dbfbe3cf882355f2fa488f7ea172ab5b3311219b21c3cde21853daf5`. The reproducible input is [proof/milestone-1-particles.scene.json](proof/milestone-1-particles.scene.json). Blood checks pass with 400/400 tests.
 
 ## Deterministic bloom and glare (schema v6)
 
@@ -277,7 +277,7 @@ The bright pass uses fixed integer luma and channel arithmetic. Horizontal and v
 
 ![Deterministic post-tone-mapping bloom around an emissive sphere](proof/milestone-2-bloom.png)
 
-This 512×512 SSAA 2 ACES render uses threshold 0.55, radius 8 and intensity 2. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `5933582976a297716ecf41de1396ed68d2c497a3f5daa2856c3ecd83d7024ce8`; scene SHA-256: `8de999ba46571e624b82ca3626865d82f1af94c71cd3d513b07bcd581cbb819f`. The reproducible input is [proof/milestone-2-bloom.scene.json](proof/milestone-2-bloom.scene.json). Blood checks pass with 392/392 tests.
+This 512×512 SSAA 2 ACES render uses threshold 0.55, radius 8 and intensity 2. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `5933582976a297716ecf41de1396ed68d2c497a3f5daa2856c3ecd83d7024ce8`; scene SHA-256: `8de999ba46571e624b82ca3626865d82f1af94c71cd3d513b07bcd581cbb819f`. The reproducible input is [proof/milestone-2-bloom.scene.json](proof/milestone-2-bloom.scene.json). Blood checks pass with 400/400 tests.
 
 ## PNG textures and generated UVs (schema v7)
 
@@ -313,7 +313,7 @@ MCP exposes the flat controls on `scene_add` and `scene_op`, and nested mappings
 
 ![Deterministic PNG albedo normal and bump mapping on a cube](proof/milestone-3-textures.png)
 
-This 512×512 SSAA 2 perspective ACES render uses an 8×8 albedo, normal, and bump PNG set with repeat 2×2, normal strength 0.8, and bump strength 0.6. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `9d03a4f0c01c3e0f6a40430923698073e732fe91126f7af38c708f6ece2546c1`; scene SHA-256: `c99e7cceaa1b63d918312224938c997280521a04d0b3c94c2f859125c25e72df`. The reproducible input is [proof/milestone-3-textures.scene.json](proof/milestone-3-textures.scene.json), with its three referenced images beside it in `proof/`. Blood checks pass with 392/392 tests; MCP unit tests pass 11/11, and the texture, particle, and bloom MCP integrations pass.
+This 512×512 SSAA 2 perspective ACES render uses an 8×8 albedo, normal, and bump PNG set with repeat 2×2, normal strength 0.8, and bump strength 0.6. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `9d03a4f0c01c3e0f6a40430923698073e732fe91126f7af38c708f6ece2546c1`; scene SHA-256: `c99e7cceaa1b63d918312224938c997280521a04d0b3c94c2f859125c25e72df`. The reproducible input is [proof/milestone-3-textures.scene.json](proof/milestone-3-textures.scene.json), with its three referenced images beside it in `proof/`. Blood checks pass with 400/400 tests; MCP unit tests pass 11/11, and the texture, particle, and bloom MCP integrations pass.
 
 ## Deterministic screen-space refraction (schema v8)
 
@@ -333,15 +333,49 @@ This is a single-layer screen-space approximation, not recursive ray-traced glas
 
 ![Deterministic screen-space glass refraction over a textured backdrop](proof/milestone-4-refraction.png)
 
-This 512×512 SSAA 2 perspective ACES render places a transmission 0.92, IOR 1.45, thickness 0.9 glass sphere before a PNG-textured backdrop in node order. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `fe2b2c0a4cda8668c16af0b6fed2e8e66a44fa7ad59694d35f41d91118717e65`; scene SHA-256: `4fa0211b236148b5343db83fe3c44dbf4e0957570bcca3731f9efcc934ade087`. The reproducible input is [proof/milestone-4-refraction.scene.json](proof/milestone-4-refraction.scene.json), with its referenced texture images beside it in `proof/`. Blood checks pass with 392/392 tests; MCP unit tests pass 11/11, and the refraction, texture, particle, and bloom MCP integrations pass.
+This 512×512 SSAA 2 perspective ACES render places a transmission 0.92, IOR 1.45, thickness 0.9 glass sphere before a PNG-textured backdrop in node order. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `fe2b2c0a4cda8668c16af0b6fed2e8e66a44fa7ad59694d35f41d91118717e65`; scene SHA-256: `4fa0211b236148b5343db83fe3c44dbf4e0957570bcca3731f9efcc934ade087`. The reproducible input is [proof/milestone-4-refraction.scene.json](proof/milestone-4-refraction.scene.json), with its referenced texture images beside it in `proof/`. Blood checks pass with 400/400 tests; MCP unit tests pass 11/11, and the refraction, texture, particle, and bloom MCP integrations pass.
+
+## Advanced modelling, curves, text and metaballs
+
+The new operations are available through CLI/RPC `op` and MCP `scene_op`; the new primitive kinds are available through `add`, batch object records, and MCP `scene_add`. They bake ordinary indexed meshes into the existing schema v8 scene format, so no new scene fields are required.
+
+```powershell
+.\blender.exe op smooth subsurface levels=2 --dir . --json
+.\blender.exe op shell solidify thickness=0.12 --dir . --json
+.\blender.exe op reduced decimate ratio=0.45 --dir . --json
+.\blender.exe op cut knife pos=0,0,0 normal=0,1,0 --dir . --json
+.\blender.exe op loop loopcut axis=x offset=0.5 --dir . --json
+.\blender.exe add curve --name ribbon --points='0,0,0;1,0,0;1,1,0' --radius 0.1 --segments 12 --dir . --json
+.\blender.exe add text --name title --text 'BLOOD 42' --size 1 --depth 0.15 --dir . --json
+.\blender.exe add metaball --name blend --balls='0,0,0,0.8;0.8,0,0,0.8' --segments 24 --rings 12 --resolution 24 --dir . --json
+```
+
+| Feature | Deterministic behavior and limit |
+|---|---|
+| `subsurface` | Splits shared triangle edges and applies fixed-order neighbor smoothing. This is a smoothing subdivision surface, not a Catmull-Clark quad implementation; existing linear `subdivide` is unchanged. |
+| `solidify` | Uses the existing normal-offset shell builder, reversing the second shell and bridging boundary edges with rim quads. |
+| `decimate` | Collapses the shortest edge with index-order tie breaking, removes degenerate faces, and compacts unused vertices. `ratio` is in `0..1`; input is capped at 4,096 triangles to bound the deterministic quadratic search. |
+| `knife` | Bisects every triangle against a finite point/normal plane and emits both sides with interpolated UVs. It does not cap the cut. |
+| `loopcut` | Applies the same plane cut through the mesh AABB on `x`, `y`, or `z`, with `offset` strictly between 0 and 1. |
+| `curve` | Builds a capped circular tube along a polyline; `radius` is the bevel radius and `segments` controls the cross-section. Points use `x,y,z;x,y,z;...`. |
+| `text` | Builds extruded geometry from a built-in 5×7 font. Supports A-Z, a-z, 0-9, space, dash, dot, and underscore, up to 64 bytes; unsupported glyphs return `invalid_params`. |
+| `metaball` | Samples a summed inverse-square field from the first ball center with fixed-iteration binary search. `balls` uses `x,y,z,radius;...`, with 1..64 balls and `resolution` 4..64. The radial mesh is intended for star-shaped blended forms, not arbitrary non-star-shaped fields. |
+
+Every generator validates its output and preserves deterministic position, UV, and triangle order. Missing UV arrays are filled deterministically where an operation needs them. Invalid parameters return clean JSON errors without changing scene or history.
+
+### Milestone 5 proof
+
+![Advanced modelling primitives and operations](proof/milestone-5-modelling.png)
+
+This 768×512 SSAA 2 perspective ACES scene contains text, a beveled curve, blended metaballs, a solidified shell, smoothing subdivision, decimation, knife, and loop cut geometry. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `250568e0847d31d9fbfb991b2c73faf7d64d6ab6edd97d2add9bc0de022a5cd3`; scene SHA-256: `4542b8a983e6dd8936f268a85318772e50505f69d2451a9a8c94e3e5c7ecd3c4`. The reproducible input is [proof/milestone-5-modelling.scene.json](proof/milestone-5-modelling.scene.json). Blood checks pass with 400/400 tests; MCP unit tests pass 11/11, and the modelling, refraction, texture, particle, and bloom MCP integrations pass.
 
 ## Verbs
 
 | Verb | Purpose |
 |---|---|
 | `new` | Create an empty scene |
-| `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe` or `torus` (torus takes `--major-radius`/`--minor-radius`, `--segments`, `--rings`), with optional TRS, truecolor, PBR/refractive materials and PNG albedo/normal/bump texture controls |
-| `op <target> <op>` | `transform`, `extrude`, `subdivide`, `bevel`, `material`, `color` or `boolean`; `material` accepts PBR/refraction and PNG texture options and `boolean` accepts `mode`, `with`, `resolution` |
+| `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus`, `curve`, `text` or `metaball` (torus takes `--major-radius`/`--minor-radius`, `--segments`, `--rings`), with optional TRS, truecolor, PBR/refractive materials and PNG albedo/normal/bump texture controls |
+| `op <target> <op>` | `transform`, `extrude`, `solidify`, `subdivide`, `subsurface`, `decimate`, `knife`, `loopcut`, `bevel`, `material`, `color` or `boolean`; `material` accepts PBR/refraction and PNG texture options and `boolean` accepts `mode`, `with`, `resolution` |
 | `import <file.obj>` | Import OBJ positions, UVs, normals and polygon faces as one undoable object addition |
 | `light` | Set directional light name, direction, intensity, truecolor and shadows |
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |

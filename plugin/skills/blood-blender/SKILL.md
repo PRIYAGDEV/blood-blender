@@ -22,8 +22,9 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 - `scene_undo` / `scene_redo` / `scene_history` — persistent undo/redo across calls (`.history.json`)
 
 ### Modeling, Materials & Lighting
-- `scene_add` — add any primitive: `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus` with TRS (`pos`/`rot`/`scale`), PBR/refraction (`color`, `metallic`, `roughness`, `emission`, `alpha`, `transmission`, `ior`, `thickness`), and PNG textures (`texture`, `normal_texture`, `bump_texture`, `texture_repeat`, `texture_offset`, `normal_strength`, `bump_strength`)
-- `scene_op` — `transform`, `extrude`, `subdivide`, `bevel`, `material`, `color`, `boolean` (`union`/`difference`/`intersection`); `material` accepts the same PBR/refraction and PNG texture controls
+- `scene_add` — add any primitive: `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus`, `curve`, `text`, `metaball` with TRS (`pos`/`rot`/`scale`), PBR/refraction (`color`, `metallic`, `roughness`, `emission`, `alpha`, `transmission`, `ior`, `thickness`), and PNG textures (`texture`, `normal_texture`, `bump_texture`, `texture_repeat`, `texture_offset`, `normal_strength`, `bump_strength`)
+- `scene_op` — `transform`, `extrude`, `solidify`, `subdivide`, `subsurface`, `decimate`, `knife`, `loopcut`, `bevel`, `material`, `color`, `boolean` (`union`/`difference`/`intersection`); `material` accepts the same PBR/refraction and PNG texture controls
+- Curve input uses `points: "x,y,z;..."` and `radius`; text uses `text`, `size`, `depth`; metaballs use `balls: "x,y,z,radius;..."`, `segments`, `rings`, `resolution`
 - Nested material records in `scene_create`/`scene_patch` accept `texture: { image, normal_image, bump_image, repeat, offset, normal_strength, bump_strength }`; image paths are relative to `dir`
 - `scene_light` — set active directional light (`direction`, `intensity`/`energy`, `color`, `shadows`)
 

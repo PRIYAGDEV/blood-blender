@@ -192,7 +192,7 @@ fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
     let o = Options.new()
     let keys = o.keys
     let values = o.values
-    let numeric_keys = ["size", "radius", "height", "distance", "major_radius", "minor_radius", "amount", "metallic", "roughness", "emission", "transmission", "ior", "thickness", "normal_strength", "bump_strength"]
+    let numeric_keys = ["size", "radius", "height", "depth", "distance", "major_radius", "minor_radius", "amount", "ratio", "offset", "metallic", "roughness", "emission", "transmission", "ior", "thickness", "normal_strength", "bump_strength"]
     for key in numeric_keys {
         if object.get_view(key) is .Some(value) {
             let number = agent_number_value(value, key)?
@@ -219,7 +219,7 @@ fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
         let _ = keys.push(move "color")
         let _ = values.push(move color)
     }
-    let string_keys = ["mode", "with", "texture", "normal_texture", "bump_texture"]
+    let string_keys = ["mode", "with", "axis", "points", "balls", "text", "texture", "normal_texture", "bump_texture"]
     for key in string_keys {
         if object.get_view(key) is .Some(value) {
             let text = if value.is_null() && (key == "texture" || key == "normal_texture" || key == "bump_texture") {
@@ -231,7 +231,7 @@ fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
             let _ = values.push(move text)
         }
     }
-    let texture_vector_keys = ["texture_repeat", "texture_offset"]
+    let texture_vector_keys = ["texture_repeat", "texture_offset", "normal"]
     for key in texture_vector_keys {
         if object.get_view(key) is .Some(value) {
             let vector = agent_vec3(value, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, key)?
@@ -427,11 +427,11 @@ fn agent_transform(value: std.json.Value, base: Transform) -> Transform fails { 
 }
 
 fn agent_known_kind(kind: str) -> bool {
-    kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe" || kind == "torus"
+    kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe" || kind == "torus" || kind == "curve" || kind == "text" || kind == "metaball"
 }
 
 fn agent_has_geometry_options(value: std.json.Value) -> bool {
-    let keys = ["size", "radius", "height", "segments", "rings", "divisions", "profile"]
+    let keys = ["size", "radius", "height", "segments", "rings", "divisions", "profile", "points", "balls", "text", "depth", "resolution"]
     for key in keys {
         if value.get_view(key) is .Some(_) {
             return true
@@ -500,6 +500,7 @@ fn agent_node(value: std.json.Value, base: Option<Node>, s: Scene) -> Node fails
     } else {
         make_primitive(kind, options) catch {
             PrimitiveError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
+            ModelError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
             _ => fail AgentError { kind: .InvalidMesh, message: "could not build primitive '$kind'" }
         }
     }

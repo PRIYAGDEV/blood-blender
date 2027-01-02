@@ -1,0 +1,120 @@
+namespace blender
+
+fn modelling_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "subdivision surface smooths midpoint topology deterministically" {
+    let base = sphere(1.0, 12u32, 6u32)?
+    let plain = subdivide(base.clone(), 1u32)?
+    let smooth = subdivision_surface(base.clone(), 1u32)?
+    let repeated = subdivision_surface(base, 1u32)?
+    assert smooth.triangles.len() == plain.triangles.len()
+    assert smooth.positions.len() == plain.positions.len()
+    assert mesh_hash(smooth.clone()) != mesh_hash(plain)
+    assert mesh_hash(smooth.clone()) == mesh_hash(repeated)
+    smooth.validate()?
+}
+
+test "decimate reduces triangles with stable edge collapse order" {
+    let base = sphere(1.0, 16u32, 8u32)?
+    let reduced = decimate(base.clone(), 0.5)?
+    let repeated = decimate(base, 0.5)?
+    assert reduced.triangles.len() < 224u64
+    assert reduced.triangles.len() >= 1u64
+    assert mesh_hash(reduced.clone()) == mesh_hash(repeated)
+    reduced.validate()?
+    let invalid: Option<IndexedMesh> = try { decimate(reduced, 0.0)? }
+    assert invalid.is_none()
+}
+
+test "knife and loop cut split triangles deterministically" {
+    let base = cube(2.0)?
+    let cut = knife(base.clone(), zero_vec(), Vec3 { x: 0.0, y: 1.0, z: 0.0 })?
+    let repeated = knife(base.clone(), zero_vec(), Vec3 { x: 0.0, y: 1.0, z: 0.0 })?
+    assert cut.triangles.len() > base.triangles.len()
+    assert mesh_hash(cut.clone()) == mesh_hash(repeated)
+    cut.validate()?
+    let looped = loop_cut(base, "x", 0.5)?
+    assert looped.triangles.len() > 12u64
+    looped.validate()?
+}
+
+test "curve points parse and capped tube mesh is valid" {
+    let points = parse_model_points("0,0,0;1,0,0;1,1,0")?
+    assert points.len() == 3u64
+    let curve = curve_mesh(points, 0.1, 8u32)?
+    assert curve.triangles.len() == 48u64
+    assert mesh_hash(curve.clone()) == mesh_hash(curve_mesh(parse_model_points("0,0,0;1,0,0;1,1,0")?, 0.1, 8u32)?)
+    curve.validate()?
+    let invalid: Option<Vec<Vec3>> = try { parse_model_points("0,0,0")? }
+    assert invalid.is_none()
+}
+
+test "text mesh supports mixed case and rejects unsupported glyphs" {
+    let upper = text_mesh("A", 1.0, 0.1)?
+    let lower = text_mesh("a", 1.0, 0.1)?
+    assert upper.triangles.len() == 216u64
+    assert mesh_hash(upper.clone()) == mesh_hash(lower)
+    upper.validate()?
+    let word = text_mesh("Blood 42", 1.0, 0.1)?
+    word.validate()?
+    let invalid: Option<IndexedMesh> = try { text_mesh("?", 1.0, 0.1)? }
+    assert invalid.is_none()
+}
+
+test "metaball field blends multiple balls deterministically" {
+    let single = metaball_mesh(parse_metaballs("0,0,0,1")?, 16u32, 8u32, 20u32)?
+    let double = metaball_mesh(parse_metaballs("0,0,0,1;0.75,0,0,1")?, 16u32, 8u32, 20u32)?
+    let repeated = metaball_mesh(parse_metaballs("0,0,0,1;0.75,0,0,1")?, 16u32, 8u32, 20u32)?
+    assert single.triangles.len() == 224u64
+    assert double.triangles.len() == single.triangles.len()
+    assert mesh_hash(single.clone()) != mesh_hash(double.clone())
+    assert mesh_hash(double.clone()) == mesh_hash(repeated)
+    single.validate()?
+    double.validate()?
+    assert double.aabb().max.x > single.aabb().max.x
+}
+
+test "new smoothing and decimation tolerate missing UV arrays" {
+    let base = cube(1.0)?
+    base.uvs = Vec.new<Vec3>()
+    let smooth = subdivision_surface(base.clone(), 1u32)?
+    let reduced = decimate(base, 0.5)?
+    assert smooth.uvs.len() == smooth.positions.len()
+    assert reduced.uvs.len() == reduced.positions.len()
+    smooth.validate()?
+    reduced.validate()?
+}
+
+test "new primitives and mesh operations work through RPC" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(modelling_test_rpc("1", "create_scene", r##"{"objects":[{"name":"curve","kind":"curve","points":"0,0,0;1,0,0;1,1,0","radius":0.1,"segments":8},{"name":"text","kind":"text","text":"A","size":1,"depth":0.1},{"name":"meta","kind":"metaball","balls":"0,0,0,1;0.75,0,0,1","segments":16,"rings":8,"resolution":20},{"name":"solid","kind":"cube"},{"name":"smooth","kind":"sphere","segments":12,"rings":6},{"name":"dec","kind":"sphere","segments":16,"rings":8},{"name":"cut","kind":"cube"},{"name":"loop","kind":"cube"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert s.nodes.len() == 8u64
+        assert s.nodes[0].mesh.triangles.len() == 48u64
+        assert s.nodes[1].mesh.triangles.len() == 216u64
+        assert s.nodes[2].mesh.triangles.len() == 224u64
+        let operations = [
+            ("2", "solid", "solidify", "{\"target\":\"solid\",\"op\":\"solidify\",\"thickness\":0.1}"),
+            ("3", "smooth", "subsurface", "{\"target\":\"smooth\",\"op\":\"subsurface\",\"levels\":1}"),
+            ("4", "dec", "decimate", "{\"target\":\"dec\",\"op\":\"decimate\",\"ratio\":0.5}"),
+            ("5", "cut", "knife", "{\"target\":\"cut\",\"op\":\"knife\",\"pos\":[0,0,0],\"normal\":[0,1,0]}"),
+            ("6", "loop", "loopcut", "{\"target\":\"loop\",\"op\":\"loopcut\",\"axis\":\"x\",\"offset\":0.5}"),
+        ]
+        for operation in operations {
+            let response = handle_line(modelling_test_rpc(operation.0, "op", operation.3), ".", DEFAULT_MAX_TRIS)
+            assert response.contains("\"ok\":true")
+        }
+        let updated = load_scene(".", DEFAULT_MAX_TRIS)?
+        for i in 3..updated.nodes.len() {
+            updated.nodes[i].mesh.validate()?
+        }
+        let before = std.sys.Fs.read_text("scene.json")?
+        let invalid = handle_line(modelling_test_rpc("7", "op", "{\"target\":\"dec\",\"op\":\"decimate\",\"ratio\":2}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert invalid.contains("ratio must be greater than 0")
+        assert std.sys.Fs.read_text("scene.json")? == before
+    }
+}

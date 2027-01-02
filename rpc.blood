@@ -283,9 +283,12 @@ fn rpc_options(params: std.json.Value) -> Options fails { AgentError } {
     let transform_keys = ["pos", "rot", "scale"]
     for key in transform_keys {
         if params.get_view(key) is .Some(value) {
-            let text = agent_string_value(value, key)?
+            let vector = agent_vec3(value, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, key)?
+            let x = format_f64(vector.x)
+            let y = format_f64(vector.y)
+            let z = format_f64(vector.z)
             let _ = keys.push(move key.clone())
-            let _ = values.push(move text)
+            let _ = values.push(move "$x,$y,$z")
         }
     }
     Options { keys, values }
@@ -559,7 +562,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
     }
     if method == "add" {
         let kind = rpc_param_str(params, "kind") ?? rpc_param_str(params, "primitive") ?? "cube"
-        let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe" || kind == "torus"
+        let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe" || kind == "torus" || kind == "curve" || kind == "text" || kind == "metaball"
         if !known {
             return envelope_err(EnvelopeError { kind: .Usage, message: "unknown primitive '$kind'" }, "null")
         }
@@ -570,6 +573,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         }
         let mesh = make_primitive(kind, o) catch {
             PrimitiveError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+            ModelError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
             _ => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not build '$kind'" }, "null")
         }
         let s = load_scene(dir, max_tris) catch {
@@ -607,7 +611,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         if target == "" || op == "" {
             return envelope_err(EnvelopeError { kind: .InvalidParams, message: "op needs target and op" }, "null")
         }
-        let known = op == "transform" || op == "extrude" || op == "subdivide" || op == "bevel" || op == "material" || op == "color" || op == "boolean"
+        let known = op == "transform" || op == "extrude" || op == "solidify" || op == "subdivide" || op == "subsurface" || op == "decimate" || op == "knife" || op == "loopcut" || op == "bevel" || op == "material" || op == "color" || op == "boolean"
         if !known {
             return envelope_err(EnvelopeError { kind: .InvalidParams, message: "unknown operation '$op'" }, "null")
         }
@@ -622,6 +626,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
             MeshError.BudgetExceeded { wanted, cap } => return envelope_err(EnvelopeError { kind: .BudgetExceeded, message: "triangle budget exceeded: wanted $wanted cap $cap" }, "null"),
             MaterialError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
             BooleanError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+            ModelError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
             _ => return envelope_err(EnvelopeError { kind: .InvalidMesh, message: "could not apply '$op'" }, "null"),
         }
         if !commit_scene_ok(dir, move before_text, updated) {
