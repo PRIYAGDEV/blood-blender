@@ -1,0 +1,454 @@
+namespace blender
+
+pub const GEOMETRY_MAX_NODES: u64 = 64
+pub const GEOMETRY_MAX_EDGES: u64 = 128
+
+pub struct GeometryNode {
+    pub id: str
+    pub op: str
+    pub inputs: std.json.Value
+}
+
+pub struct GeometryEdge {
+    pub from: str
+    pub to: str
+    pub input: u64
+}
+
+pub struct GeometryGraph {
+    pub nodes: Vec<GeometryNode>
+    pub edges: Vec<GeometryEdge>
+    pub output: str
+    pub material: str
+}
+
+fn geometry_invalid(message: str) -> WaveError {
+    wave_invalid(message)
+}
+
+fn geometry_string_value(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+fn geometry_node_index(nodes: Vec<GeometryNode>, id: str) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn geometry_edge_before(a: GeometryEdge, b: GeometryEdge) -> bool {
+    if a.to != b.to {
+        return a.to < b.to
+    }
+    if a.input != b.input {
+        return a.input < b.input
+    }
+    a.from < b.from
+}
+
+pub fn geometry_parse(data: std.json.Value) -> GeometryGraph fails { WaveError } {
+    if !data.is_object() {
+        fail geometry_invalid("geometry data must be an object")
+    }
+    let node_value = data.get_view("nodes") ?? {
+        fail geometry_invalid("geometry nodes must be an array")
+    }
+    if !node_value.is_array() || node_value.len() == 0 || node_value.len() > GEOMETRY_MAX_NODES {
+        fail geometry_invalid("geometry nodes must contain 1..$GEOMETRY_MAX_NODES entries")
+    }
+    let nodes = Vec.new<GeometryNode>()
+    for i in 0..node_value.len() {
+        let value = node_value.at_view(i) ?? {
+            fail geometry_invalid("geometry node $i is missing")
+        }
+        if !value.is_object() {
+            fail geometry_invalid("geometry node $i must be an object")
+        }
+        let id = wave_string(value, "id", "")?
+        let op = wave_string(value, "op", "")?
+        if id.is_empty() || op.is_empty() {
+            fail geometry_invalid("geometry node $i needs non-empty id and op")
+        }
+        if geometry_node_index(nodes, id).is_some() {
+            fail geometry_invalid("duplicate geometry node id '$id'")
+        }
+        let inputs = if value.get_view("inputs") is .Some(raw) {
+            wave_canonical(raw.clone())?
+        } else {
+            let empty = std.json.object()
+            empty.finish()
+        }
+        if !inputs.is_object() {
+            fail geometry_invalid("geometry node '$id' inputs must be an object")
+        }
+        let _ = nodes.push(GeometryNode { id, op, inputs })
+    }
+    let output = wave_string(data, "output", nodes[nodes.len() - 1u64].id)?
+    if geometry_node_index(nodes, output).is_none() {
+        fail geometry_invalid("geometry output '$output' was not found")
+    }
+    let material = wave_string(data, "material", "")?
+    let edges = Vec.new<GeometryEdge>()
+    if data.get_view("edges") is .Some(edge_value) {
+        if !edge_value.is_array() || edge_value.len() > GEOMETRY_MAX_EDGES {
+            fail geometry_invalid("geometry edges must be an array with at most $GEOMETRY_MAX_EDGES entries")
+        }
+        for i in 0..edge_value.len() {
+            let value = edge_value.at_view(i) ?? {
+                fail geometry_invalid("geometry edge $i is missing")
+            }
+            if !value.is_object() {
+                fail geometry_invalid("geometry edge $i must be an object")
+            }
+            let from = wave_string(value, "from", "")?
+            let to = wave_string(value, "to", "")?
+            let input = wave_u64(value, "input", 0)?
+            if geometry_node_index(nodes, from).is_none() || geometry_node_index(nodes, to).is_none() {
+                fail geometry_invalid("geometry edge $i references missing node '$from' -> '$to'")
+            }
+            for j in 0..edges.len() {
+                if edges[j].to == to && edges[j].input == input {
+                    fail geometry_invalid("geometry input '$to:$input' has more than one edge")
+                }
+            }
+            let _ = edges.push(GeometryEdge { from, to, input })
+        }
+    }
+    let i = 1u64
+    while i < edges.len() {
+        let current = edges[i].clone()
+        let j = i
+        while j > 0 && geometry_edge_before(current, edges[j - 1]) {
+            edges[j] = edges[j - 1].clone()
+            j -= 1
+        }
+        edges[j] = current
+        i += 1
+    }
+    GeometryGraph { nodes, edges, output, material }
+}
+
+pub fn geometry_canonical(graph: GeometryGraph) -> std.json.Value fails { WaveError } {
+    let node_items = std.buf.new<std.json.Value>()
+    for i in 0..graph.nodes.len() {
+        let node = graph.nodes[i].clone()
+        let builder = std.json.object()
+        builder.push("id", geometry_string_value(node.id))
+        builder.push("op", geometry_string_value(node.op))
+        builder.push("inputs", node.inputs)
+        node_items.push(builder.finish())
+    }
+    let edge_items = std.buf.new<std.json.Value>()
+    for i in 0..graph.edges.len() {
+        let edge = graph.edges[i].clone()
+        let builder = std.json.object()
+        builder.push("from", geometry_string_value(edge.from))
+        builder.push("to", geometry_string_value(edge.to))
+        builder.push("input", std.json.Value.from_u64(edge.input))
+        edge_items.push(builder.finish())
+    }
+    let root = std.json.object()
+    root.push("nodes", .List { items: node_items })
+    root.push("edges", .List { items: edge_items })
+    root.push("output", geometry_string_value(graph.output))
+    root.push("material", geometry_string_value(graph.material))
+    wave_canonical(root.finish())?
+}
+
+fn geometry_u32(data: std.json.Value, key: str, fallback: u64, minimum: u64, maximum: u64) -> u32 fails { WaveError } {
+    let value = wave_u64(data, key, fallback)?
+    if value < minimum || value > maximum {
+        fail geometry_invalid("$key must be between $minimum and $maximum")
+    }
+    value.to_u32()
+}
+
+fn geometry_append(move out: IndexedMesh, source: IndexedMesh, offset: Vec3) -> IndexedMesh {
+    if out.positions.is_empty() {
+        out.material_id = source.material_id
+    }
+    let base = out.positions.len().to_u32()
+    for i in 0..source.positions.len() {
+        let _ = out.positions.push(move source.positions[i].add(offset))
+        if i < source.normals.len() {
+            let _ = out.normals.push(move source.normals[i])
+        } else {
+            let _ = out.normals.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+        }
+        if i < source.uvs.len() {
+            let _ = out.uvs.push(move source.uvs[i])
+        } else {
+            let _ = out.uvs.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+        }
+    }
+    for i in 0..source.triangles.len() {
+        let triangle = source.triangles[i]
+        let _ = out.triangles.push(Triangle {
+            a: triangle.a + base
+            b: triangle.b + base
+            c: triangle.c + base
+        })
+    }
+    out
+}
+
+fn geometry_array(mesh: IndexedMesh, count: u64, offset: Vec3, cap: u64) -> IndexedMesh fails { WaveError } {
+    if count == 0 || count > 64u64 {
+        fail geometry_invalid("geometry array count must be between 1 and 64")
+    }
+    let wanted = mesh.triangle_count() * count
+    if wanted > cap {
+        fail WaveError.BudgetExceeded { wanted, cap }
+    }
+    let out = IndexedMesh.empty()
+    for i in 0..count {
+        out = geometry_append(move out, mesh.clone(), offset.scale(i.to_f64()))
+    }
+    out
+}
+
+fn geometry_input_edges(graph: GeometryGraph, current: u64) -> Vec<GeometryEdge> {
+    let id = graph.nodes[current].id.clone()
+    let edges = Vec.new<GeometryEdge>()
+    for i in 0..graph.edges.len() {
+        if graph.edges[i].to == id {
+            let _ = edges.push(move graph.edges[i].clone())
+        }
+    }
+    let i = 1u64
+    while i < edges.len() {
+        let current_edge = edges[i].clone()
+        let current_from = geometry_node_index(graph.nodes, current_edge.from) ?? 0u64
+        let j = i
+        while j > 0 {
+            let previous_from = geometry_node_index(graph.nodes, edges[j - 1].from) ?? 0u64
+            if edges[j - 1].input < current_edge.input || (edges[j - 1].input == current_edge.input && previous_from <= current_from) {
+                break
+            }
+            edges[j] = edges[j - 1].clone()
+            j -= 1
+        }
+        edges[j] = current_edge
+        i += 1
+    }
+    edges
+}
+
+fn geometry_eval_node(s: Scene, graph: GeometryGraph, current: u64, meshes: Vec<IndexedMesh>) -> IndexedMesh fails { WaveError } {
+    let node = graph.nodes[current].clone()
+    let inputs = geometry_input_edges(graph, current)
+    let data = node.inputs.clone()
+    let id = node.id.clone()
+    let op = node.op.clone()
+    if op == "cube" || op == "sphere" || op == "cylinder" || op == "plane" || op == "torus" || op == "cone" {
+        if !inputs.is_empty() {
+            fail geometry_invalid("geometry source '$id' cannot have input edges")
+        }
+        if op == "cube" {
+            return cube(wave_number(data, "size", 2.0)?) catch {
+                _ => fail geometry_invalid("geometry cube '$id' failed"),
+            }
+        }
+        if op == "sphere" {
+            return sphere(wave_number(data, "radius", 1.0)?, geometry_u32(data, "segments", 16, 3, 128)?, geometry_u32(data, "rings", 8, 2, 64)?) catch {
+                _ => fail geometry_invalid("geometry sphere '$id' failed"),
+            }
+        }
+        if op == "cylinder" {
+            return cylinder(wave_number(data, "radius", 1.0)?, wave_number(data, "height", 2.0)?, geometry_u32(data, "segments", 16, 3, 128)?, wave_bool(data, "capped", true)?) catch {
+                _ => fail geometry_invalid("geometry cylinder '$id' failed"),
+            }
+        }
+        if op == "plane" {
+            return plane(wave_number(data, "size", 2.0)?, geometry_u32(data, "divisions", 1, 1, 64)?) catch {
+                _ => fail geometry_invalid("geometry plane '$id' failed"),
+            }
+        }
+        if op == "torus" {
+            return torus(wave_number(data, "major_radius", 1.0)?, wave_number(data, "minor_radius", 0.25)?, geometry_u32(data, "segments", 24, 3, 128)?, geometry_u32(data, "rings", 8, 3, 64)?) catch {
+                _ => fail geometry_invalid("geometry torus '$id' failed"),
+            }
+        }
+        return cone(wave_number(data, "radius", 1.0)?, wave_number(data, "height", 2.0)?, geometry_u32(data, "segments", 16, 3, 128)?, wave_bool(data, "capped", true)?) catch {
+            _ => fail geometry_invalid("geometry cone '$id' failed"),
+        }
+    }
+    if op == "join" {
+        if inputs.is_empty() {
+            fail geometry_invalid("geometry join '$id' needs at least one input")
+        }
+        let wanted = 0u64
+        for i in 0..inputs.len() {
+            let from = geometry_node_index(graph.nodes, inputs[i].from) ?? {
+                fail geometry_invalid("geometry join '$id' has a missing input")
+            }
+            wanted += meshes[from].triangle_count()
+        }
+        if wanted > s.max_tris {
+            fail WaveError.BudgetExceeded { wanted, cap: s.max_tris }
+        }
+        let out = IndexedMesh.empty()
+        for i in 0..inputs.len() {
+            let from = geometry_node_index(graph.nodes, inputs[i].from) ?? 0u64
+            out = geometry_append(move out, meshes[from].clone(), Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+        }
+        return out
+    }
+    if inputs.len() != 1 {
+        fail geometry_invalid("geometry node '$id' op '$op' needs exactly one input edge")
+    }
+    let from = geometry_node_index(graph.nodes, inputs[0].from) ?? {
+        fail geometry_invalid("geometry node '$id' has a missing input")
+    }
+    let mesh = meshes[from].clone()
+    if op == "transform" {
+        return transform(mesh, wave_vec3(data, "pos", Vec3 { x: 0.0, y: 0.0, z: 0.0 })?, wave_vec3(data, "rot", Vec3 { x: 0.0, y: 0.0, z: 0.0 })?, wave_vec3(data, "scale", Vec3 { x: 1.0, y: 1.0, z: 1.0 })?)
+    }
+    if op == "array" {
+        return geometry_array(mesh, wave_u64(data, "count", 2)?, wave_vec3(data, "offset", Vec3 { x: 1.0, y: 0.0, z: 0.0 })?, s.max_tris)?
+    }
+    if op == "subdivide" {
+        return subdivide(mesh, geometry_u32(data, "levels", 1, 0, 4)?) catch {
+            _ => fail geometry_invalid("geometry subdivide '$id' failed"),
+        }
+    }
+    if op == "subsurface" {
+        return subdivision_surface(mesh, geometry_u32(data, "levels", 1, 0, 3)?) catch {
+            _ => fail geometry_invalid("geometry subsurface '$id' failed"),
+        }
+    }
+    if op == "solidify" {
+        return extrude(mesh, wave_number(data, "thickness", 0.1)?) catch {
+            _ => fail geometry_invalid("geometry solidify '$id' failed"),
+        }
+    }
+    if op == "bevel" {
+        return bevel(mesh, wave_number(data, "amount", 0.05)?) catch {
+            _ => fail geometry_invalid("geometry bevel '$id' failed"),
+        }
+    }
+    if op == "decimate" {
+        return decimate(mesh, wave_number(data, "ratio", 0.5)?) catch {
+            _ => fail geometry_invalid("geometry decimate '$id' failed"),
+        }
+    }
+    fail geometry_invalid("unknown geometry op '$op' at node '$id'; expected cube, sphere, cylinder, plane, torus, cone, transform, array, join, subdivide, subsurface, solidify, bevel or decimate")
+}
+
+pub fn geometry_evaluate(s: Scene, graph: GeometryGraph) -> IndexedMesh fails { WaveError } {
+    let count = graph.nodes.len()
+    let indegree = Vec.filled<u64>(count, 0u64)
+    for i in 0..graph.edges.len() {
+        let to = geometry_node_index(graph.nodes, graph.edges[i].to) ?? 0u64
+        indegree[to] += 1
+    }
+    let states = Vec.filled<u64>(count, 0u64)
+    let meshes = Vec.new<IndexedMesh>()
+    for _ in 0..count {
+        let _ = meshes.push(move IndexedMesh.empty())
+    }
+    for _ in 0..count {
+        let current = count
+        for i in 0..count {
+            if states[i] == 0 && indegree[i] == 0 {
+                current = i
+                break
+            }
+        }
+        if current == count {
+            fail geometry_invalid("geometry graph contains a cycle")
+        }
+        let mesh = geometry_eval_node(s, graph.clone(), current, meshes.clone())?
+        mesh.validate() catch {
+            _ => fail geometry_invalid("geometry node '${graph.nodes[current].id}' produced an invalid mesh"),
+        }
+        mesh.check_budget(s.max_tris) catch {
+            MeshError.BudgetExceeded { wanted, cap } => fail WaveError.BudgetExceeded { wanted, cap },
+            _ => fail geometry_invalid("geometry node '${graph.nodes[current].id}' failed validation"),
+        }
+        meshes[current] = mesh
+        states[current] = 1
+        let id = graph.nodes[current].id.clone()
+        for i in 0..graph.edges.len() {
+            if graph.edges[i].from == id {
+                let to = geometry_node_index(graph.nodes, graph.edges[i].to) ?? 0u64
+                indegree[to] -= 1
+            }
+        }
+    }
+    let output = geometry_node_index(graph.nodes, graph.output) ?? {
+        fail geometry_invalid("geometry output '${graph.output}' was not found")
+    }
+    meshes[output].clone()
+}
+
+fn geometry_install_node(move s: Scene, node: Node, replacing: bool) -> Scene fails { WaveError } {
+    if s.find(node.name.clone()) is .Some(index) {
+        if !replacing {
+            fail geometry_invalid("geometry node name '${node.name}' already exists")
+        }
+        let previous = s.nodes[index].mesh.triangle_count()
+        let wanted = s.total_tris() - previous + node.mesh.triangle_count()
+        if wanted > s.max_tris {
+            fail WaveError.BudgetExceeded { wanted, cap: s.max_tris }
+        }
+        s.nodes[index] = node.clone()
+        return s
+    }
+    let wanted = s.total_tris() + node.mesh.triangle_count()
+    if wanted > s.max_tris {
+        fail WaveError.BudgetExceeded { wanted, cap: s.max_tris }
+    }
+    let _ = s.nodes.push(move node.clone())
+    s
+}
+
+fn geometry_node(s: Scene, name: str, graph: GeometryGraph) -> Node fails { WaveError } {
+    if graph.material != "" && s.find_material(graph.material).is_none() {
+        fail WaveError.NotFound { message: "geometry material '${graph.material}' was not found" }
+    }
+    let mesh = geometry_evaluate(s, graph.clone())?
+    let material = if graph.material.is_empty() { Option<str>.None } else { Option<str>.Some(graph.material.clone()) }
+    Node {
+        name: name.clone()
+        parent: .None
+        transform: Transform {
+            pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        }
+        mesh
+        material
+        generated: true
+    }
+}
+
+pub fn geometry_regenerate(move s: Scene, name: str, data: std.json.Value) -> Scene fails { WaveError } {
+    let graph = geometry_parse(data)?
+    let node = geometry_node(s, name, graph)?
+    geometry_install_node(move s, node, true)?
+}
+
+pub fn geometry_set(move s: Scene, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
+    wave_validate_name(name)?
+    let graph = geometry_parse(data)?
+    let canonical = geometry_canonical(graph.clone())?
+    let node = geometry_node(s, name.clone(), graph)?
+    let replacing = wave_find(s, "geometry", name.clone()).is_some()
+    let updated = geometry_install_node(move s, node, replacing)?
+    let extension = WaveExtension { feature: "geometry", name: name.clone(), data: canonical }
+    let updated = wave_upsert(move updated, extension.clone())?
+    WaveOutcome { scene: updated, result: std.json.encode(extension), changed: true }
+}
+
+pub fn geometry_remove_node(move s: Scene, name: str) -> Scene fails { WaveError } {
+    if s.find(name) is .Some(index) {
+        let _ = s.nodes.remove(index) catch {
+            _ => fail WaveError.NotFound { message: "could not remove geometry node '$name'" }
+        }
+    }
+    s
+}

@@ -266,6 +266,22 @@ pub fn export_scene_gltf(s: Scene) -> str fails { SceneError, FileFormatError } 
         view_count += 1
         accessors = gltf_push_item(move accessors, gltf_accessor(normal_view, 5126, mesh.positions.len(), "VEC3", .None))
         accessor_count += 1
+        let uv_view = view_count
+        let uv_accessor = accessor_count
+        let uv_offset = buffer.len()
+        for vertex in 0..mesh.positions.len() {
+            let uv = if vertex < mesh.uvs.len() { mesh.uvs[vertex] } else { zero_vec() }
+            if !uv.is_finite() {
+                fail file_invalid("node '$name' has non-finite export UVs")
+            }
+            buffer.push_u32_le(uv.x.to_f32().to_bits())
+            buffer.push_u32_le(uv.y.to_f32().to_bits())
+        }
+        let uv_length = buffer.len() - uv_offset
+        buffer_views = gltf_push_item(move buffer_views, gltf_buffer_view(uv_offset, uv_length, 34962))
+        view_count += 1
+        accessors = gltf_push_item(move accessors, gltf_accessor(uv_view, 5126, mesh.positions.len(), "VEC2", .None))
+        accessor_count += 1
         let index_view = view_count
         let index_accessor = accessor_count
         let index_offset = buffer.len()
@@ -281,7 +297,7 @@ pub fn export_scene_gltf(s: Scene) -> str fails { SceneError, FileFormatError } 
         accessors = gltf_push_item(move accessors, gltf_accessor(index_view, 5125, mesh.triangles.len() * 3, "SCALAR", .None))
         accessor_count += 1
         let name_json = file_json_string(name)
-        let mesh_json = "{\"name\":$name_json,\"primitives\":[{\"attributes\":{\"POSITION\":$position_accessor,\"NORMAL\":$normal_accessor},\"indices\":$index_accessor,\"material\":$export_index}]}"
+        let mesh_json = "{\"name\":$name_json,\"primitives\":[{\"attributes\":{\"POSITION\":$position_accessor,\"NORMAL\":$normal_accessor,\"TEXCOORD_0\":$uv_accessor},\"indices\":$index_accessor,\"material\":$export_index}]}"
         meshes = gltf_push_item(move meshes, mesh_json)
         let node_json = "{\"name\":$name_json,\"mesh\":$export_index}"
         nodes = gltf_push_item(move nodes, node_json)
@@ -296,7 +312,10 @@ pub fn export_scene_gltf(s: Scene) -> str fails { SceneError, FileFormatError } 
         let red = file_float(material.base.x)
         let green = file_float(material.base.y)
         let blue = file_float(material.base.z)
-        let material_json = "{\"name\":$material_name_json,\"pbrMetallicRoughness\":{\"baseColorFactor\":[$red,$green,$blue,1]}}"
+        let alpha = file_float(material.alpha)
+        let metallic = file_float(material.metallic)
+        let roughness = file_float(material.roughness)
+        let material_json = "{\"name\":$material_name_json,\"pbrMetallicRoughness\":{\"baseColorFactor\":[$red,$green,$blue,$alpha],\"metallicFactor\":$metallic,\"roughnessFactor\":$roughness}}"
         materials = gltf_push_item(move materials, material_json)
         export_index += 1
     }

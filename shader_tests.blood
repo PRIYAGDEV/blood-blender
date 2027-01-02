@@ -1,0 +1,274 @@
+namespace blender
+
+fn shader_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn shader_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add_material(Material {
+        name: "old"
+        base_color: "#224466"
+        metallic: 0.0
+        roughness: 0.8
+        emission: 0.0
+        alpha: 1.0
+    })?
+    s.add(Node {
+        name: "cube"
+        parent: .None
+        transform: default_transform()
+        mesh: cube(2.0)?
+        material: .Some("old")
+    })?
+    s
+}
+
+fn shader_test_graph(seed: u64) -> str {
+    "{\"nodes\":[{\"id\":\"warm\",\"op\":\"rgb\",\"inputs\":{\"color\":\"#ff6038\"}},{\"id\":\"cool\",\"op\":\"rgb\",\"inputs\":{\"color\":\"#44aaff\"}},{\"id\":\"noise\",\"op\":\"noise\",\"inputs\":{\"scale\":4,\"seed\":${seed}}},{\"id\":\"mix\",\"op\":\"mix\",\"inputs\":{}},{\"id\":\"out\",\"op\":\"principled\",\"inputs\":{\"metallic\":0.35,\"roughness\":0.25,\"emission\":0.15,\"alpha\":1,\"transmission\":0}}],\"edges\":[{\"from\":\"warm\",\"to\":\"mix\",\"input\":\"a\"},{\"from\":\"cool\",\"to\":\"mix\",\"input\":\"b\"},{\"from\":\"noise\",\"to\":\"mix\",\"input\":\"factor\"},{\"from\":\"mix\",\"to\":\"out\",\"input\":\"base_color\"}],\"output\":\"out\",\"target\":\"cube\",\"resolution\":4}"
+}
+
+fn shader_texture_test_graph(kind: str, seed: u64) -> str {
+    "{\"nodes\":[{\"id\":\"uv\",\"op\":\"texcoord\",\"inputs\":{}},{\"id\":\"tex\",\"op\":\"texture\",\"inputs\":{\"kind\":\"${kind}\",\"scale\":1,\"seed\":${seed},\"color_a\":\"#000000\",\"color_b\":\"#ffffff\",\"repeat\":[1,1,1],\"offset\":[0,0,0]}},{\"id\":\"out\",\"op\":\"principled\",\"inputs\":{}}],\"edges\":[{\"from\":\"uv\",\"to\":\"tex\",\"input\":\"vector\"},{\"from\":\"tex\",\"to\":\"out\",\"input\":\"base_color\"}],\"output\":\"out\",\"target\":\"cube\",\"resolution\":4}"
+}
+
+fn shader_pbr_test_graph() -> str {
+    "{\"nodes\":[{\"id\":\"uv\",\"op\":\"texcoord\",\"inputs\":{}},{\"id\":\"tex\",\"op\":\"texture\",\"inputs\":{\"kind\":\"gradient\",\"scale\":1,\"color_a\":\"#000000\",\"color_b\":\"#ffffff\"}},{\"id\":\"emission\",\"op\":\"value\",\"inputs\":{\"value\":2}},{\"id\":\"alpha\",\"op\":\"value\",\"inputs\":{\"value\":0.5}},{\"id\":\"transmission\",\"op\":\"value\",\"inputs\":{\"value\":0.25}},{\"id\":\"base\",\"op\":\"rgb\",\"inputs\":{\"color\":\"#808080\"}},{\"id\":\"out\",\"op\":\"principled\",\"inputs\":{\"ior\":1.6,\"thickness\":0.8}}],\"edges\":[{\"from\":\"uv\",\"to\":\"tex\",\"input\":\"vector\"},{\"from\":\"tex\",\"to\":\"out\",\"input\":\"metallic\"},{\"from\":\"tex\",\"to\":\"out\",\"input\":\"roughness\"},{\"from\":\"emission\",\"to\":\"out\",\"input\":\"emission\"},{\"from\":\"alpha\",\"to\":\"out\",\"input\":\"alpha\"},{\"from\":\"transmission\",\"to\":\"out\",\"input\":\"transmission\"},{\"from\":\"base\",\"to\":\"out\",\"input\":\"base_color\"}],\"output\":\"out\",\"target\":\"cube\",\"resolution\":4}"
+}
+
+fn shader_fresnel_test_graph() -> str {
+    "{\"nodes\":[{\"id\":\"fresnel\",\"op\":\"fresnel\",\"inputs\":{\"base_color\":\"#204060\",\"color\":\"#ffffff\",\"ior\":1.5,\"strength\":1}},{\"id\":\"out\",\"op\":\"principled\",\"inputs\":{\"roughness\":0.4}}],\"edges\":[{\"from\":\"fresnel\",\"to\":\"out\",\"input\":\"base_color\"}],\"output\":\"out\",\"target\":\"cube\",\"resolution\":4}"
+}
+
+test "shader noise and bake are seeded deterministic with exact buffer size" {
+    let graph = shader_parse("shader", shader_test_data(shader_test_graph(42))?)?
+    let first = shader_bake(graph.clone())?
+    let second = shader_bake(graph.clone())?
+    assert first.width == 4u32
+    assert first.height == 4u32
+    assert first.pixels.len() == 64u64
+    assert first.pixels == second.pixels
+    let other = shader_parse("shader", shader_test_data(shader_test_graph(43))?)?
+    let changed = shader_bake(other)?
+    assert first.pixels != changed.pixels
+    let a = shader_noise(Vec3 { x: 0.25, y: 0.75, z: 0.0 }, 4.0, 42)
+    let b = shader_noise(Vec3 { x: 0.25, y: 0.75, z: 0.0 }, 4.0, 42)
+    assert a == b
+    assert a >= 0.0 && a <= 1.0
+}
+
+test "shader set assigns PBR material and persists only compact texture reference" {
+    let outcome = wave_apply(shader_test_scene()?, "shader", "set", "shader", shader_test_data(shader_test_graph(42))?)?
+    assert outcome.changed
+    let target = outcome.scene.nodes[0].clone()
+    assert target.material == .Some("shader__material")
+    let material = outcome.scene.materials[1].clone()
+    assert material.metallic == 0.35
+    assert material.roughness == 0.25
+    assert material.emission == 0.15
+    let mapping = material.texture ?? default_texture_mapping()
+    assert mapping.image == .Some("shader://shader__material")
+    assert mapping.base_asset.width == 4u32
+    let encoded = scene_to_json(outcome.scene)
+    let restored = scene_from_json(encoded.clone())?
+    assert restored.materials[1].texture.is_some()
+    let restored_mapping = restored.materials[1].texture ?? default_texture_mapping()
+    assert restored_mapping.base_asset.width == 0u32
+    assert scene_to_json(restored) == encoded
+    let prepared = wave_prepare_scene(restored, 0)?
+    let prepared_mapping = prepared.materials[1].texture ?? default_texture_mapping()
+    assert prepared_mapping.base_asset.width == 4u32
+    assert prepared_mapping.base_asset.pixels == mapping.base_asset.pixels
+}
+
+test "shader canonical graph ignores object key and edge declaration order" {
+    let graph = shader_test_graph(42)
+    let first = shader_parse("shader", shader_test_data(graph)?)?
+    let reordered = "{\"target\":\"cube\",\"resolution\":4,\"output\":\"out\",\"edges\":[{\"input\":\"base_color\",\"to\":\"out\",\"from\":\"mix\"},{\"input\":\"factor\",\"to\":\"mix\",\"from\":\"noise\"},{\"input\":\"b\",\"to\":\"mix\",\"from\":\"cool\"},{\"input\":\"a\",\"to\":\"mix\",\"from\":\"warm\"}],\"nodes\":[{\"inputs\":{\"color\":\"#ff6038\"},\"op\":\"rgb\",\"id\":\"warm\"},{\"inputs\":{\"color\":\"#44aaff\"},\"op\":\"rgb\",\"id\":\"cool\"},{\"inputs\":{\"seed\":42,\"scale\":4},\"op\":\"noise\",\"id\":\"noise\"},{\"inputs\":{},\"op\":\"mix\",\"id\":\"mix\"},{\"inputs\":{\"transmission\":0,\"alpha\":1,\"emission\":0.15,\"roughness\":0.25,\"metallic\":0.35},\"op\":\"principled\",\"id\":\"out\"}]}"
+    let second = shader_parse("shader", shader_test_data(reordered)?)?
+    assert std.json.encode(shader_canonical(first)?) == std.json.encode(shader_canonical(second)?)
+}
+
+test "shader delete restores previous material and removes extension" {
+    let configured = wave_apply(shader_test_scene()?, "shader", "set", "shader", shader_test_data(shader_test_graph(42))?)?
+    let deleted = wave_apply(configured.scene, "shader", "delete", "shader", std.json.Value.Null)?
+    assert deleted.scene.nodes[0].material == .Some("old")
+    assert deleted.scene.extensions.is_empty()
+    assert deleted.scene.materials.len() == 2
+}
+
+test "shader cycles missing targets unsupported links and divide by zero fail atomically" {
+    let s = shader_test_scene()?
+    let missing = "{\"nodes\":[{\"id\":\"out\",\"op\":\"principled\",\"inputs\":{}}],\"edges\":[],\"output\":\"out\",\"target\":\"ghost\"}"
+    let absent: Option<WaveOutcome> = try { wave_apply(s.clone(), "shader", "set", "shader", shader_test_data(missing)?)? }
+    assert absent.is_none()
+    let cycle = "{\"nodes\":[{\"id\":\"a\",\"op\":\"math\",\"inputs\":{\"operation\":\"add\"}},{\"id\":\"b\",\"op\":\"math\",\"inputs\":{\"operation\":\"add\"}},{\"id\":\"out\",\"op\":\"principled\",\"inputs\":{}}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"input\":\"a\"},{\"from\":\"b\",\"to\":\"a\",\"input\":\"a\"}],\"output\":\"out\",\"target\":\"cube\"}"
+    let cyclic: Option<WaveOutcome> = try { wave_apply(s.clone(), "shader", "set", "shader", shader_test_data(cycle)?)? }
+    assert cyclic.is_none()
+    let divide = "{\"nodes\":[{\"id\":\"a\",\"op\":\"value\",\"inputs\":{\"value\":1}},{\"id\":\"b\",\"op\":\"value\",\"inputs\":{\"value\":0}},{\"id\":\"math\",\"op\":\"math\",\"inputs\":{\"operation\":\"divide\"}},{\"id\":\"out\",\"op\":\"principled\",\"inputs\":{}}],\"edges\":[{\"from\":\"a\",\"to\":\"math\",\"input\":\"a\"},{\"from\":\"b\",\"to\":\"math\",\"input\":\"b\"},{\"from\":\"math\",\"to\":\"out\",\"input\":\"base_color\"}],\"output\":\"out\",\"target\":\"cube\"}"
+    let divided: Option<WaveOutcome> = try { wave_apply(s.clone(), "shader", "set", "shader", shader_test_data(divide)?)? }
+    assert divided.is_none()
+    let linked = "{\"nodes\":[{\"id\":\"v\",\"op\":\"value\",\"inputs\":{\"value\":0.5}},{\"id\":\"out\",\"op\":\"principled\",\"inputs\":{}}],\"edges\":[{\"from\":\"v\",\"to\":\"out\",\"input\":\"bogus\"}],\"output\":\"out\",\"target\":\"cube\"}"
+    let linked_pbr: Option<WaveOutcome> = try { wave_apply(s.clone(), "shader", "set", "shader", shader_test_data(linked)?)? }
+    assert linked_pbr.is_none()
+    assert s.materials.len() == 1
+    assert s.extensions.is_empty()
+}
+
+test "shader render is deterministic and differs from previous material" {
+    let s = shader_test_scene()?
+    let configured = wave_apply(s.clone(), "shader", "set", "shader", shader_test_data(shader_test_graph(42))?)?
+    let camera = perspective_camera_for_scene(s, 64u32, 64u32)?
+    let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+    let options = legacy_options(false, 1u32)
+    let plain = render_camera_png(s, request, 64u32, 64u32, options)?
+    let first = render_camera_png(configured.scene.clone(), request, 64u32, 64u32, options)?
+    let second = render_camera_png(configured.scene, request, 64u32, 64u32, options)?
+    assert first == second
+    assert first != plain
+}
+
+test "shader JSON-RPC regenerates texture and rejects atomically" {
+    provide { std.sys.MemFs } {
+        let add_material = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"create_scene\",\"params\":{\"materials\":[{\"name\":\"old\",\"base_color\":\"#224466\"}],\"objects\":[{\"name\":\"cube\",\"kind\":\"cube\",\"material\":\"old\"}]}}", ".", DEFAULT_MAX_TRIS)
+        assert add_material.contains("\"ok\":true")
+        let graph = shader_test_graph(42)
+        let prefix = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wave\",\"params\":{\"feature\":\"shader\",\"action\":\"set\",\"name\":\"shader\",\"data\":"
+        let suffix = "}}"
+        let set = handle_line("${prefix}${graph}${suffix}", ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        let stored = std.sys.Fs.read_text(scene_path("."))?
+        assert stored.contains("shader://shader__material")
+        let listed = handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"wave\",\"params\":{\"feature\":\"shader\",\"action\":\"list\"}}", ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("shader")
+        let before = std.sys.Fs.read_text(scene_path("."))?
+        let missing = "{\"nodes\":[{\"id\":\"out\",\"op\":\"principled\",\"inputs\":{}}],\"edges\":[],\"output\":\"out\",\"target\":\"ghost\"}"
+        let bad_prefix = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"wave\",\"params\":{\"feature\":\"shader\",\"action\":\"set\",\"name\":\"shader\",\"data\":"
+        let rejected = handle_line("${bad_prefix}${missing}${suffix}", ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false")
+        assert std.sys.Fs.read_text(scene_path("."))? == before
+        let deleted = handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"wave\",\"params\":{\"feature\":\"shader\",\"action\":\"delete\",\"name\":\"shader\"}}", ".", DEFAULT_MAX_TRIS)
+        assert deleted.contains("\"ok\":true")
+    }
+}
+
+test "shader procedural texture nodes evaluate deterministic checker gradient and noise" {
+    let gradient = shader_parse("shader", shader_test_data(shader_texture_test_graph("gradient", 42))?)?
+    let quarter = shader_eval_color(gradient.clone(), Vec3 { x: 0.25, y: 0.5, z: 0.0 })?
+    assert approx(quarter.x, 0.25, 0.000000001)
+    assert approx(quarter.y, 0.25, 0.000000001)
+    assert approx(quarter.z, 0.25, 0.000000001)
+    let checker = shader_parse("shader", shader_test_data(shader_texture_test_graph("checker", 42))?)?
+    let white = shader_eval_color(checker, Vec3 { x: 1.25, y: 0.5, z: 0.0 })?
+    assert approx(white.x, 1.0, 0.0)
+    let noise = shader_parse("shader", shader_test_data(shader_texture_test_graph("noise", 42))?)?
+    let first = shader_eval_color(noise.clone(), Vec3 { x: 0.25, y: 0.5, z: 0.0 })?
+    let second = shader_eval_color(noise, Vec3 { x: 0.25, y: 0.5, z: 0.0 })?
+    assert first.x == second.x && first.y == second.y && first.z == second.z
+    let other = shader_parse("shader", shader_test_data(shader_texture_test_graph("noise", 43))?)?
+    let changed = shader_eval_color(other, Vec3 { x: 0.25, y: 0.5, z: 0.0 })?
+    assert first.x != changed.x || first.y != changed.y || first.z != changed.z
+    let baked = shader_bake(gradient)?
+    assert baked.width == 4u32 && baked.pixels.len() == 64u64
+}
+
+test "shader linked principled channels bake regenerate and sample exact values" {
+    let graph = shader_parse("shader", shader_test_data(shader_pbr_test_graph())?)?
+    let uv = Vec3 { x: 0.25, y: 0.5, z: 0.0 }
+    assert approx(shader_eval_channel(graph.clone(), uv, "metallic")?.x, 0.25, 0.000000001)
+    assert approx(shader_eval_channel(graph.clone(), uv, "roughness")?.x, 0.25, 0.000000001)
+    assert approx(shader_eval_channel(graph.clone(), uv, "emission")?.x, 2.0, 0.0)
+    assert approx(shader_eval_channel(graph.clone(), uv, "alpha")?.x, 0.5, 0.0)
+    assert approx(shader_eval_channel(graph.clone(), uv, "transmission")?.x, 0.25, 0.0)
+    let configured = wave_apply(shader_test_scene()?, "shader", "set", "shader", shader_test_data(shader_pbr_test_graph())?)?
+    let material = configured.scene.materials[1].clone()
+    assert material.ior == 1.6 && material.thickness == 0.8
+    assert approx(material.alpha, 128.0 / 255.0, 0.000000001)
+    assert approx(material.transmission, 64.0 / 255.0, 0.000000001)
+    let mapping = material.texture ?? default_texture_mapping()
+    assert mapping.metallic_asset.width == 4u32
+    assert mapping.roughness_asset.width == 4u32
+    assert mapping.emission_asset.width == 4u32
+    assert mapping.alpha_asset.width == 4u32
+    assert mapping.transmission_asset.width == 4u32
+    let normal = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let fragment = shader_fragment_material(resolved_material(configured.scene, 0), resolved_texture(configured.scene, 0), uv, normal, normal)
+    assert approx(fragment.metallic, 85.0 / 255.0, 0.000000001)
+    assert approx(fragment.roughness, 85.0 / 255.0, 0.000000001)
+    assert approx(fragment.emission, 128.0 / 255.0 * 4.0, 0.000000001)
+    assert approx(fragment.alpha, 128.0 / 255.0, 0.000000001)
+    assert approx(fragment.transmission, 64.0 / 255.0, 0.000000001)
+    let encoded = scene_to_json(configured.scene)
+    let restored = scene_from_json(encoded.clone())?
+    let restored_mapping = restored.materials[1].texture ?? default_texture_mapping()
+    assert restored_mapping.metallic_asset.width == 0u32
+    let prepared = wave_prepare_scene(restored, 0)?
+    let prepared_mapping = prepared.materials[1].texture ?? default_texture_mapping()
+    assert prepared_mapping.metallic_asset.width == 4u32
+    let regenerated = shader_fragment_material(resolved_material(prepared, 0), resolved_texture(prepared, 0), uv, normal, normal)
+    assert regenerated.metallic == fragment.metallic && regenerated.roughness == fragment.roughness
+    assert regenerated.emission == fragment.emission && regenerated.alpha == fragment.alpha && regenerated.transmission == fragment.transmission
+    assert scene_to_json(prepared) == encoded
+}
+
+test "shader fresnel is view dependent serializable and render deterministic" {
+    let graph = shader_parse("shader", shader_test_data(shader_fresnel_test_graph())?)?
+    let base = color_to_vec3("#204060")?
+    let white = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let facing = shader_eval_color(graph.clone(), Vec3 { x: 0.0, y: 0.0, z: 1.0 })?
+    let expected = base.scale(0.96).add(white.scale(0.04))
+    assert approx(facing.x, expected.x, 0.000000001)
+    assert approx(facing.y, expected.y, 0.000000001)
+    assert approx(facing.z, expected.z, 0.000000001)
+    let grazing = shader_eval_color(graph, Vec3 { x: 0.0, y: 0.0, z: 0.0 })?
+    assert approx(grazing.x, 1.0, 0.0) && approx(grazing.y, 1.0, 0.0) && approx(grazing.z, 1.0, 0.0)
+    let configured = wave_apply(shader_test_scene()?, "shader", "set", "shader", shader_test_data(shader_fresnel_test_graph())?)?
+    let material = configured.scene.materials[1].clone()
+    assert material.fresnel_ior == 1.5 && material.fresnel_strength == 1.0
+    let normal = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let uv = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let front = shader_fragment_material(resolved_material(configured.scene, 0), resolved_texture(configured.scene, 0), uv, normal, normal)
+    assert approx(front.base.x, expected.x, 0.000000001)
+    let side = shader_fragment_material(resolved_material(configured.scene, 0), resolved_texture(configured.scene, 0), uv, normal, Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    assert approx(side.base.x, 1.0, 0.0) && approx(side.base.y, 1.0, 0.0) && approx(side.base.z, 1.0, 0.0)
+    let encoded = scene_to_json(configured.scene.clone())
+    assert encoded.contains("fresnel_ior") && encoded.contains("fresnel_strength")
+    let restored = scene_from_json(encoded)?
+    let prepared = wave_prepare_scene(restored, 0)?
+    let regenerated = shader_fragment_material(resolved_material(prepared, 0), resolved_texture(prepared, 0), uv, normal, normal)
+    assert regenerated.base.x == front.base.x && regenerated.base.y == front.base.y && regenerated.base.z == front.base.z
+    let camera = perspective_camera_for_scene(configured.scene, 64u32, 64u32)?
+    let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+    let options = legacy_options(false, 1u32)
+    let first = render_camera_png(configured.scene.clone(), request, 64u32, 64u32, options)?
+    let second = render_camera_png(configured.scene, request, 64u32, 64u32, options)?
+    assert first == second
+}
+
+test "shader invalid fresnel placement and channel ranges fail atomically" {
+    let s = shader_test_scene()?
+    let indirect = "{\"nodes\":[{\"id\":\"f\",\"op\":\"fresnel\",\"inputs\":{}},{\"id\":\"a\",\"op\":\"rgb\",\"inputs\":{}},{\"id\":\"b\",\"op\":\"rgb\",\"inputs\":{}},{\"id\":\"mix\",\"op\":\"mix\",\"inputs\":{}},{\"id\":\"out\",\"op\":\"principled\",\"inputs\":{}}],\"edges\":[{\"from\":\"f\",\"to\":\"mix\",\"input\":\"factor\"},{\"from\":\"a\",\"to\":\"mix\",\"input\":\"a\"},{\"from\":\"b\",\"to\":\"mix\",\"input\":\"b\"},{\"from\":\"mix\",\"to\":\"out\",\"input\":\"base_color\"}],\"output\":\"out\",\"target\":\"cube\"}"
+    let rejected: Option<WaveOutcome> = try { wave_apply(s.clone(), "shader", "set", "shader", shader_test_data(indirect)?)? }
+    assert rejected.is_none()
+    let excessive = "{\"nodes\":[{\"id\":\"v\",\"op\":\"value\",\"inputs\":{\"value\":2}},{\"id\":\"out\",\"op\":\"principled\",\"inputs\":{}}],\"edges\":[{\"from\":\"v\",\"to\":\"out\",\"input\":\"metallic\"}],\"output\":\"out\",\"target\":\"cube\",\"resolution\":4}"
+    let invalid: Option<WaveOutcome> = try { wave_apply(s.clone(), "shader", "set", "shader", shader_test_data(excessive)?)? }
+    assert invalid.is_none()
+    assert scene_to_json(s) == scene_to_json(shader_test_scene()?)
+}
+
+test "shader RPC accepts linked channels and rejects invalid graphs without writes" {
+    provide { std.sys.MemFs } {
+        let created = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"create_scene\",\"params\":{\"objects\":[{\"name\":\"cube\",\"kind\":\"cube\"}]}}", ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let graph = shader_pbr_test_graph()
+        let set = handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wave\",\"params\":{\"feature\":\"shader\",\"action\":\"set\",\"name\":\"shader\",\"data\":${graph}}}", ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        let before = std.sys.Fs.read_text(scene_path("."))?
+        let history = std.sys.Fs.read_text(".history.json")?
+        let bad = "{\"nodes\":[{\"id\":\"v\",\"op\":\"value\",\"inputs\":{\"value\":2}},{\"id\":\"out\",\"op\":\"principled\",\"inputs\":{}}],\"edges\":[{\"from\":\"v\",\"to\":\"out\",\"input\":\"metallic\"}],\"output\":\"out\",\"target\":\"cube\",\"resolution\":4}"
+        let rejected = handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"wave\",\"params\":{\"feature\":\"shader\",\"action\":\"set\",\"name\":\"shader\",\"data\":${bad}}}", ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false") && rejected.contains("invalid_params")
+        assert std.sys.Fs.read_text(scene_path("."))? == before
+        assert std.sys.Fs.read_text(".history.json")? == history
+    }
+}

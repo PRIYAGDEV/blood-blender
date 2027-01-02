@@ -1,0 +1,117 @@
+namespace blender
+
+fn geometry_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn geometry_test_graph() -> str {
+    "{\"nodes\":[{\"id\":\"source\",\"op\":\"cube\",\"inputs\":{\"size\":1}},{\"id\":\"move\",\"op\":\"transform\",\"inputs\":{\"pos\":[2,0,0]}},{\"id\":\"array\",\"op\":\"array\",\"inputs\":{\"count\":3,\"offset\":[2,0,0]}},{\"id\":\"sub\",\"op\":\"subdivide\",\"inputs\":{\"levels\":1}}],\"edges\":[{\"from\":\"source\",\"to\":\"move\",\"input\":0},{\"from\":\"move\",\"to\":\"array\",\"input\":0},{\"from\":\"array\",\"to\":\"sub\",\"input\":0}],\"output\":\"sub\",\"material\":\"\"}"
+}
+
+fn geometry_test_join(edges: str) -> str {
+    let prefix = "{\"nodes\":[{\"id\":\"a\",\"op\":\"cube\",\"inputs\":{\"size\":1}},{\"id\":\"b\",\"op\":\"cube\",\"inputs\":{\"size\":1}},{\"id\":\"move\",\"op\":\"transform\",\"inputs\":{\"pos\":[3,0,0]}},{\"id\":\"join\",\"op\":\"join\",\"inputs\":{}}],\"edges\":"
+    let suffix = ",\"output\":\"join\",\"material\":\"\"}"
+    "${prefix}${edges}${suffix}"
+}
+
+test "geometry graph evaluates exact array and subdivision counts with compact persistence" {
+    let outcome = wave_apply(Scene.new(DEFAULT_MAX_TRIS), "geometry", "set", "graph", geometry_test_data(geometry_test_graph())?)?
+    assert outcome.changed
+    assert outcome.scene.nodes.len() == 1
+    let generated = outcome.scene.nodes[0].clone()
+    assert generated.generated
+    assert generated.mesh.triangles.len() == 144u64
+    generated.mesh.validate_topology()?
+    let encoded = scene_to_json(outcome.scene)
+    let restored = scene_from_json(encoded.clone())?
+    assert restored.nodes.is_empty()
+    assert restored.extensions.len() == 1
+    assert scene_to_json(restored) == encoded
+}
+
+test "geometry canonical JSON sorts object keys edges and normalizes numbers" {
+    let first = wave_canonical(geometry_test_data("{\"b\":1.0,\"a\":0.5,\"nested\":{\"z\":2,\"y\":3}}")?)?
+    let second = wave_canonical(geometry_test_data("{\"nested\":{\"y\":3.0,\"z\":2},\"a\":0.50,\"b\":1}")?)?
+    assert std.json.encode(first) == std.json.encode(second)
+    let duplicate: Option<std.json.Value> = try { wave_canonical(geometry_test_data("{\"a\":1,\"a\":2}")?)? }
+    assert duplicate.is_none()
+    let edges_a = "[{\"from\":\"move\",\"to\":\"join\",\"input\":1},{\"from\":\"a\",\"to\":\"join\",\"input\":0},{\"from\":\"b\",\"to\":\"move\",\"input\":0}]"
+    let edges_b = "[{\"from\":\"a\",\"to\":\"join\",\"input\":0},{\"from\":\"b\",\"to\":\"move\",\"input\":0},{\"from\":\"move\",\"to\":\"join\",\"input\":1}]"
+    let graph_a = geometry_parse(geometry_test_data(geometry_test_join(edges_a))?)?
+    let graph_b = geometry_parse(geometry_test_data(geometry_test_join(edges_b))?)?
+    assert std.json.encode(geometry_canonical(graph_a)?) == std.json.encode(geometry_canonical(graph_b)?)
+}
+
+test "geometry join uses explicit input order and deterministic edge ordering" {
+    let edges_a = "[{\"from\":\"move\",\"to\":\"join\",\"input\":1},{\"from\":\"a\",\"to\":\"join\",\"input\":0},{\"from\":\"b\",\"to\":\"move\",\"input\":0}]"
+    let edges_b = "[{\"from\":\"a\",\"to\":\"join\",\"input\":0},{\"from\":\"b\",\"to\":\"move\",\"input\":0},{\"from\":\"move\",\"to\":\"join\",\"input\":1}]"
+    let first = wave_apply(Scene.new(DEFAULT_MAX_TRIS), "geometry", "set", "joined", geometry_test_data(geometry_test_join(edges_a))?)?
+    let second = wave_apply(Scene.new(DEFAULT_MAX_TRIS), "geometry", "set", "joined", geometry_test_data(geometry_test_join(edges_b))?)?
+    assert first.scene.nodes[0].mesh.triangles.len() == 24u64
+    assert scene_to_json(first.scene) == scene_to_json(second.scene)
+}
+
+test "geometry cycles missing references and unknown ops fail atomically" {
+    let cycle = "{\"nodes\":[{\"id\":\"a\",\"op\":\"transform\",\"inputs\":{}},{\"id\":\"b\",\"op\":\"transform\",\"inputs\":{}}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"input\":0},{\"from\":\"b\",\"to\":\"a\",\"input\":0}],\"output\":\"a\"}"
+    let cyclic: Option<WaveOutcome> = try { wave_apply(Scene.new(DEFAULT_MAX_TRIS), "geometry", "set", "graph", geometry_test_data(cycle)?)? }
+    assert cyclic.is_none()
+    let missing = "{\"nodes\":[{\"id\":\"a\",\"op\":\"cube\",\"inputs\":{}}],\"edges\":[{\"from\":\"ghost\",\"to\":\"a\",\"input\":0}],\"output\":\"a\"}"
+    let absent: Option<WaveOutcome> = try { wave_apply(Scene.new(DEFAULT_MAX_TRIS), "geometry", "set", "graph", geometry_test_data(missing)?)? }
+    assert absent.is_none()
+    let unknown = "{\"nodes\":[{\"id\":\"a\",\"op\":\"unknown\",\"inputs\":{}}],\"edges\":[],\"output\":\"a\"}"
+    let unsupported: Option<WaveOutcome> = try { wave_apply(Scene.new(DEFAULT_MAX_TRIS), "geometry", "set", "graph", geometry_test_data(unknown)?)? }
+    assert unsupported.is_none()
+}
+
+test "geometry edits preserve runtime-only flag and delete removes generated node" {
+    let configured = wave_apply(Scene.new(DEFAULT_MAX_TRIS), "geometry", "set", "graph", geometry_test_data(geometry_test_graph())?)?
+    let updated = apply_op(configured.scene.clone(), "graph", "transform", Options.new())?
+    assert updated.nodes[0].generated
+    let compact = scene_from_json(scene_to_json(updated))?
+    assert compact.nodes.is_empty()
+    let restored = wave_apply(configured.scene, "geometry", "delete", "graph", std.json.Value.Null)?
+    assert restored.scene.nodes.is_empty()
+    assert restored.scene.extensions.is_empty()
+}
+
+test "geometry graph renders are deterministic and array count changes pixels" {
+    let configured = wave_apply(Scene.new(DEFAULT_MAX_TRIS), "geometry", "set", "graph", geometry_test_data(geometry_test_graph())?)?
+    let camera = perspective_camera_for_scene(configured.scene, 64u32, 64u32)?
+    let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+    let options = legacy_options(false, 1u32)
+    let first = render_camera_png(configured.scene.clone(), request, 64u32, 64u32, options)?
+    let second = render_camera_png(configured.scene, request, 64u32, 64u32, options)?
+    assert first == second
+    let simple = "{\"nodes\":[{\"id\":\"a\",\"op\":\"cube\",\"inputs\":{\"size\":1}}],\"edges\":[],\"output\":\"a\"}"
+    let other = wave_apply(Scene.new(DEFAULT_MAX_TRIS), "geometry", "set", "graph", geometry_test_data(simple)?)?
+    let third = render_camera_png(other.scene, request, 64u32, 64u32, options)?
+    assert first != third
+}
+
+test "geometry JSON-RPC evaluates on load and rejects cycles atomically" {
+    provide { std.sys.MemFs } {
+        let graph = "{\"nodes\":[{\"id\":\"a\",\"op\":\"cube\",\"inputs\":{\"size\":1}}],\"edges\":[],\"output\":\"a\",\"material\":\"\"}"
+        let prefix = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"wave\",\"params\":{\"feature\":\"geometry\",\"action\":\"set\",\"name\":\"graph\",\"data\":"
+        let suffix = "}}"
+        let request = "${prefix}${graph}${suffix}"
+        let set = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        let compact = scene_from_json(std.sys.Fs.read_text(scene_path("."))?)?
+        assert compact.nodes.is_empty()
+        let inspect = handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"inspect\",\"params\":{}}", ".", DEFAULT_MAX_TRIS)
+        assert inspect.contains("graph")
+        assert inspect.contains("\"triangles\":12")
+        let listed = handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"wave\",\"params\":{\"feature\":\"geometry\",\"action\":\"list\"}}", ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("graph")
+        let before = std.sys.Fs.read_text(scene_path("."))?
+        let cycle = "{\"nodes\":[{\"id\":\"a\",\"op\":\"transform\",\"inputs\":{}},{\"id\":\"b\",\"op\":\"transform\",\"inputs\":{}}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"input\":0},{\"from\":\"b\",\"to\":\"a\",\"input\":0}],\"output\":\"a\"}"
+        let bad_prefix = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"wave\",\"params\":{\"feature\":\"geometry\",\"action\":\"set\",\"name\":\"graph\",\"data\":"
+        let bad_request = "${bad_prefix}${cycle}${suffix}"
+        let rejected = handle_line(bad_request, ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false")
+        assert rejected.contains("cycle")
+        assert std.sys.Fs.read_text(scene_path("."))? == before
+        let deleted = handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"wave\",\"params\":{\"feature\":\"geometry\",\"action\":\"delete\",\"name\":\"graph\"}}", ".", DEFAULT_MAX_TRIS)
+        assert deleted.contains("\"ok\":true")
+    }
+}

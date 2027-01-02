@@ -87,23 +87,26 @@ test "glTF export is valid deterministic JSON with embedded geometry and materia
     assert first == second
     let _ = std.json.decode<std.json.Value>(first)?
     assert first.contains("\"version\":\"2.0\"")
-    assert first.contains("\"byteLength\":336")
+    assert first.contains("\"byteLength\":400")
     assert first.contains("\"componentType\":5126")
     assert first.contains("\"componentType\":5125")
     assert first.contains("\"count\":36")
     assert first.contains("\"min\":[-1,-1,-1],\"max\":[1,1,1]")
     assert first.contains("\"baseColorFactor\":[1,0,0,1]")
+    assert first.contains("\"metallicFactor\":0")
+    assert first.contains("\"roughnessFactor\":0.5")
+    assert first.contains("\"TEXCOORD_0\":2")
     let prefix = "base64,"
     let start = (first.find(prefix) ?? 0) + prefix.len()
     let tail = first[start..first.len()].clone()
     let end = (tail.find("\"") ?? tail.len()) + start
     let encoded = first[start..end].clone()
     let decoded = std.enc.base64_decode_vec(encoded, .Standard)?
-    assert decoded.len() == 336
+    assert decoded.len() == 400
     assert decoded[0] == 0u8 && decoded[1] == 0u8 && decoded[2] == 128u8 && decoded[3] == 191u8
-    assert formats_read_u32(decoded, 192) == 0u32
-    assert formats_read_u32(decoded, 196) == 4u32
-    assert formats_read_u32(decoded, 200) == 7u32
+    assert formats_read_u32(decoded, 256) == 0u32
+    assert formats_read_u32(decoded, 260) == 4u32
+    assert formats_read_u32(decoded, 264) == 7u32
 }
 
 test "glTF export orders multiple nodes and skips empty geometry" {
@@ -111,8 +114,8 @@ test "glTF export orders multiple nodes and skips empty geometry" {
     s.add(formats_node("empty", 20.0, IndexedMesh.empty()))?
     let text = export_scene_gltf(s)?
     let _ = std.json.decode<std.json.Value>(text)?
-    assert text.contains("\"byteLength\":672")
-    assert text.contains("\"byteOffset\":336,\"byteLength\":96")
+    assert text.contains("\"byteLength\":800")
+    assert text.contains("\"byteOffset\":400,\"byteLength\":96")
     assert !text.contains("\"count\":0")
     assert !text.contains("\"name\":\"empty\"")
     assert text == export_scene_gltf(s)?

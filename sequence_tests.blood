@@ -1,0 +1,177 @@
+namespace blender
+
+fn sequence_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn sequence_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "cube", parent: .None, transform: default_transform(), mesh: cube(1.5)?, material: .None })?
+    s.settings.legacy_lighting = false
+    s.settings.tone_map = .Aces
+    s
+}
+
+fn sequence_test_u32(bytes: Vec<u8>, offset: u64) -> u64 {
+    bytes[offset].to_u64() | (bytes[offset + 1u64].to_u64() << 8u64) | (bytes[offset + 2u64].to_u64() << 16u64) | (bytes[offset + 3u64].to_u64() << 24u64)
+}
+
+fn sequence_test_find(bytes: Vec<u8>, needle: str, start: u64) -> Option<u64> {
+    let wanted = std.bytes.of_str(needle)
+    if wanted.len() == 0u64 || start + wanted.len() > bytes.len() {
+        return .None
+    }
+    for i in start..bytes.len() - wanted.len() + 1u64 {
+        let matches = true
+        for j in 0..wanted.len() {
+            if bytes[i + j] != wanted[j] {
+                matches = false
+            }
+        }
+        if matches {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn sequence_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "sequence timeline validation rejects invalid ranges clips and paths" {
+    let config = sequence_parse(sequence_test_data("{\"fps\":24,\"start\":0,\"end\":2,\"width\":2,\"height\":2,\"clips\":[{\"name\":\"base\",\"kind\":\"color\",\"start\":0,\"end\":2,\"color\":\"#102030\"}]}")?)?
+    assert config.fps == 24u64 && config.clips.len() == 1u64
+    let fps: Option<SequenceConfig> = try { sequence_parse(sequence_test_data("{\"fps\":0,\"clips\":[{\"name\":\"a\",\"kind\":\"color\"}]}")?)? }
+    assert fps.is_none()
+    let range: Option<SequenceConfig> = try { sequence_parse(sequence_test_data("{\"start\":0,\"end\":240,\"clips\":[{\"name\":\"a\",\"kind\":\"color\"}]}")?)? }
+    assert range.is_none()
+    let outside: Option<SequenceConfig> = try { sequence_parse(sequence_test_data("{\"start\":2,\"end\":3,\"clips\":[{\"name\":\"a\",\"kind\":\"color\",\"start\":0,\"end\":3}]}")?)? }
+    assert outside.is_none()
+    let path: Option<SequenceConfig> = try { sequence_parse(sequence_test_data("{\"clips\":[{\"name\":\"a\",\"kind\":\"image\",\"image\":\"../escape.png\"}]}")?)? }
+    assert path.is_none()
+    let kind: Option<SequenceConfig> = try { sequence_parse(sequence_test_data("{\"clips\":[{\"name\":\"a\",\"kind\":\"unknown\"}]}")?)? }
+    assert kind.is_none()
+}
+
+test "sequence color fades are exact deterministic and AVI structure is valid" {
+    provide { std.sys.MemFs } {
+        let s = sequence_test_scene()?
+        let config = sequence_parse(sequence_test_data("{\"fps\":24,\"start\":0,\"end\":2,\"width\":2,\"height\":2,\"background\":\"#000000\",\"clips\":[{\"name\":\"base\",\"kind\":\"color\",\"start\":0,\"end\":2,\"color\":\"#102030\"},{\"name\":\"flash\",\"kind\":\"color\",\"start\":0,\"end\":2,\"color\":\"#ff0000\",\"opacity\":0.5,\"fade_in\":1,\"fade_out\":1}]}")?)?
+        let camera = perspective_camera_for_scene(s, 2u32, 2u32)?
+        let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+        let options = legacy_options(false, 1u32)
+        let result = sequence_render(s, config, request, options, ".", "test")?
+        let repeated = sequence_render(s, config, request, options, ".", "test")?
+        assert result.frames.len() == 3u64
+        assert result.frames[0].pixels[0] == 16u8 && result.frames[0].pixels[1] == 32u8 && result.frames[0].pixels[2] == 48u8
+        assert result.frames[1].pixels[0] == 136u8 && result.frames[1].pixels[1] == 16u8 && result.frames[1].pixels[2] == 24u8
+        assert result.frames[2].pixels[0] == 16u8 && result.frames[2].pixels[1] == 32u8 && result.frames[2].pixels[2] == 48u8
+        for i in 0..result.frames.len() {
+            assert result.frames[i].png == repeated.frames[i].png
+            assert result.frames[i].pixels == repeated.frames[i].pixels
+        }
+        assert result.avi == repeated.avi
+        assert result.manifest == repeated.manifest
+        assert result.frames[0].path == "test-000000.png"
+        assert result.avi_path == "test.avi"
+        let avi = result.avi
+        assert std.text.from_utf8_lossy(avi[0..4].clone()) == "RIFF"
+        assert std.text.from_utf8_lossy(avi[8..12].clone()) == "AVI "
+        assert sequence_test_u32(avi, 4u64) == avi.len() - 8u64
+        let movi = sequence_test_find(avi, "movi", 12u64) ?? { assert false; return }
+        let idx = sequence_test_find(avi, "idx1", movi) ?? { assert false; return }
+        assert idx > movi
+        let first = sequence_test_find(avi, "00db", movi) ?? { assert false; return }
+        assert sequence_test_u32(avi, first + 4u64) == 16u64
+        let index_entry = idx + 8u64
+        assert sequence_test_u32(avi, index_entry + 8u64) == 4u64
+        assert sequence_test_u32(avi, index_entry + 12u64) == 16u64
+    }
+}
+
+test "sequence AVI writes bottom-up BGR frames and index offsets" {
+    let pixels = Vec.new<u8>()
+    let values: [u8; 8] = [255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8]
+    for value in values {
+        let _ = pixels.push(value)
+    }
+    let frames = Vec.new<SequenceFrame>()
+    let _ = frames.push(SequenceFrame { frame: 0u64, path: "frame.png", png: Vec.new<u8>(), pixels })
+    let avi = sequence_avi(frames, 24u64, 1u32, 2u32)?
+    let chunk = sequence_test_find(avi, "00db", 12u64) ?? { assert false; return }
+    let data = chunk + 8u64
+    assert sequence_test_u32(avi, chunk + 4u64) == 8u64
+    assert avi[data] == 255u8 && avi[data + 1u64] == 0u8 && avi[data + 2u64] == 0u8
+    assert avi[data + 4u64] == 0u8 && avi[data + 5u64] == 0u8 && avi[data + 6u64] == 255u8
+    let idx = sequence_test_find(avi, "idx1", data) ?? { assert false; return }
+    assert sequence_test_u32(avi, idx + 16u64) == 4u64
+    assert sequence_test_u32(avi, idx + 20u64) == 8u64
+}
+
+test "sequence PNG clips preload scale and repeat deterministically" {
+    provide { std.sys.MemFs } {
+        let pixels = Vec.new<u8>()
+        let values: [u8; 8] = [255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8]
+        for value in values {
+            let _ = pixels.push(value)
+        }
+        let encoded = image.png.encode(image.Image { w: 1u32, h: 2u32, pixels })?
+        std.sys.Fs.write("strip.png", encoded)?
+        let s = sequence_test_scene()?
+        let config = sequence_parse(sequence_test_data("{\"start\":0,\"end\":0,\"width\":2,\"height\":2,\"clips\":[{\"name\":\"strip\",\"kind\":\"image\",\"image\":\"strip.png\",\"start\":0,\"end\":0}]}")?)?
+        let camera = perspective_camera_for_scene(s, 2u32, 2u32)?
+        let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+        let result = sequence_render(s, config, request, legacy_options(false, 1u32), ".", "image")?
+        let repeated = sequence_render(s, config, request, legacy_options(false, 1u32), ".", "image")?
+        assert result.frames[0].png == repeated.frames[0].png
+        let frame = result.frames[0].pixels
+        assert frame[0] == 255u8 && frame[1] == 0u8 && frame[2] == 0u8
+        assert frame[4] == 255u8 && frame[5] == 0u8 && frame[6] == 0u8
+        let bottom = 2u64 * 4u64
+        assert frame[bottom] == 0u8 && frame[bottom + 1u64] == 0u8 && frame[bottom + 2u64] == 255u8
+        std.sys.Fs.remove("strip.png")?
+        let missing: Option<SequenceResult> = try { sequence_render(s, config, request, legacy_options(false, 1u32), ".", "missing")? }
+        assert missing.is_none()
+    }
+}
+
+test "sequence scene clips evaluate animation and JSON-RPC writes repeatable outputs" {
+    provide { std.sys.MemFs } {
+        let s = sequence_test_scene()?
+        let first = Keyframe { frame: 0u64, transform: default_transform() }
+        let moved = default_transform()
+        moved.pos = Vec3 { x: 2.0, y: 0.0, z: 0.0 }
+        let last = Keyframe { frame: 2u64, transform: moved }
+        let _ = s.nodes[0].keyframes.push(first)
+        let _ = s.nodes[0].keyframes.push(last)
+        let config = sequence_parse(sequence_test_data("{\"start\":0,\"end\":2,\"width\":16,\"height\":16,\"clips\":[{\"name\":\"scene\",\"kind\":\"scene\",\"start\":0,\"end\":2}]}")?)?
+        let camera = perspective_camera_for_scene(s, 16u32, 16u32)?
+        let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+        let options = legacy_options(false, 1u32)
+        let result = sequence_render(s, config, request, options, ".", "animated")?
+        let repeated = sequence_render(s, config, request, options, ".", "animated")?
+        assert result.frames[0].png != result.frames[2].png
+        for i in 0..result.frames.len() {
+            assert result.frames[i].png == repeated.frames[i].png
+        }
+        let created = handle_line(sequence_test_rpc("1", "create_scene", r##"{"objects":[{"name":"cube","kind":"cube"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let before = std.sys.Fs.read_text("scene.json")?
+        let rpc = sequence_test_rpc("2", "sequence_render", r##"{"out":"rpc","data":{"start":0,"end":1,"width":2,"height":2,"clips":[{"name":"base","kind":"color","start":0,"end":1,"color":"#102030"}]}}"##)
+        assert handle_line(rpc, ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        let png = std.sys.Fs.read("rpc-000000.png")?
+        let avi = std.sys.Fs.read("rpc.avi")?
+        let manifest = std.sys.Fs.read_text("rpc.json")?
+        assert manifest.contains("frame_count\":2")
+        assert handle_line(rpc, ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert std.sys.Fs.read("rpc-000000.png")? == png
+        assert std.sys.Fs.read("rpc.avi")? == avi
+        assert std.sys.Fs.read_text("rpc.json")? == manifest
+        assert std.sys.Fs.read_text("scene.json")? == before
+        let bad = handle_line(sequence_test_rpc("3", "sequence_render", r##"{"out":"bad","data":{"clips":[{"name":"missing","kind":"image","image":"missing.png","start":0,"end":47}]}}"##), ".", DEFAULT_MAX_TRIS)
+        assert bad.contains("\"ok\":false")
+        assert !std.sys.Fs.exists("bad.avi")?
+        assert std.sys.Fs.read_text("scene.json")? == before
+    }
+}

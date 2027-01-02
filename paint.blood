@@ -1,0 +1,236 @@
+namespace blender
+
+pub struct PaintStroke {
+    pub target: str
+    pub material: str
+    pub uv: Vec3
+    pub radius: f64
+    pub strength: f64
+    pub color: str
+    pub brush: str
+    pub seed: u64
+    pub image: str
+    pub resolution: u64
+}
+
+fn paint_invalid(message: str) -> WaveError {
+    wave_invalid(message)
+}
+
+@overflow(wrap)
+fn paint_hash(x: u64, y: u64, seed: u64) -> u64 {
+    let value = seed ^ (x * 0x9e3779b97f4a7c15u64) ^ (y * 0xc2b2ae3d27d4eb4fu64)
+    value ^= value >> 12
+    value ^= value << 25
+    value ^= value >> 27
+    value * 2685821657736338717u64
+}
+
+fn paint_unit(x: u64, y: u64, seed: u64) -> f64 {
+    (paint_hash(x, y, seed) >> 11).to_f64() / 9007199254740992.0
+}
+
+fn paint_falloff(distance: f64, radius: f64) -> f64 {
+    let t = std.f64.clamp(1.0 - distance / radius, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn paint_parse(data: std.json.Value) -> PaintStroke fails { WaveError } {
+    if !data.is_object() {
+        fail paint_invalid("paint data must be an object")
+    }
+    let target = wave_string(data, "target", "")?
+    let material = wave_string(data, "material", "")?
+    let uv = wave_vec3(data, "uv", Vec3 { x: 0.5, y: 0.5, z: 0.0 })?
+    let radius = wave_number(data, "radius", 0.15)?
+    let strength = wave_number(data, "strength", 0.8)?
+    let color = wave_string(data, "color", "#ff6038")?
+    let brush = wave_string(data, "brush", "circle")?
+    let seed = wave_u64(data, "seed", 1)?
+    let image = wave_string(data, "image", "")?
+    let resolution = wave_u64(data, "resolution", 64)?
+    if target.is_empty() {
+        fail paint_invalid("paint target is required")
+    }
+    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
+        fail paint_invalid("paint uv x/y must be between 0 and 1")
+    }
+    if radius <= 0.0 || radius > 2.0 {
+        fail paint_invalid("paint radius must be greater than 0 and at most 2")
+    }
+    if strength < 0.0 || strength > 1.0 {
+        fail paint_invalid("paint strength must be between 0 and 1")
+    }
+    if brush != "circle" && brush != "box" && brush != "noise" {
+        fail paint_invalid("paint brush must be circle, box or noise")
+    }
+    if resolution < 4 || resolution > 256 {
+        fail paint_invalid("paint resolution must be between 4 and 256")
+    }
+    if image.starts_with("/") || image.starts_with("\\") || image.contains("..") || (image.len() > 1 && image.byte(1) == 58u8) {
+        fail paint_invalid("paint image must be a relative path without '..'")
+    }
+    let _ = color_to_id(color) catch {
+        _ => fail paint_invalid("paint color must use #rrggbb or rrggbb"),
+    }
+    PaintStroke { target, material, uv, radius, strength, color, brush, seed, image, resolution }
+}
+
+fn paint_new_asset(material: Material, resolution: u64) -> TextureAsset {
+    let side = resolution.to_u32()
+    let base = color_to_vec3(material.base_color) catch {
+        _ => Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    }
+    let pixels = Vec.filled<u8>(resolution * resolution * 4u64, 255u8)
+    for i in 0..resolution * resolution {
+        pixels[i * 4] = (std.f64.clamp(base.x, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        pixels[i * 4 + 1] = (std.f64.clamp(base.y, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        pixels[i * 4 + 2] = (std.f64.clamp(base.z, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        pixels[i * 4 + 3] = 255u8
+    }
+    TextureAsset { width: side, height: side, pixels }
+}
+
+pub fn paint_apply(asset: TextureAsset, stroke: PaintStroke) -> (TextureAsset, u64) fails { WaveError } {
+    if asset.width == 0 || asset.height == 0 || asset.pixels.len() != asset.width.to_u64() * asset.height.to_u64() * 4u64 {
+        fail paint_invalid("paint texture asset is empty or invalid")
+    }
+    let color = color_to_vec3(stroke.color) catch {
+        _ => fail paint_invalid("paint color must use #rrggbb"),
+    }
+    let pixels = asset.pixels.clone()
+    let affected = 0u64
+    let width = asset.width.to_u64()
+    let height = asset.height.to_u64()
+    for y in 0..height {
+        let v = 1.0 - (y.to_f64() + 0.5) / height.to_f64()
+        for x in 0..width {
+            let u = (x.to_f64() + 0.5) / width.to_f64()
+            let dx = u - stroke.uv.x
+            let dy = v - stroke.uv.y
+            let distance = if stroke.brush == "box" {
+                std.f64.max(std.f64.abs(dx), std.f64.abs(dy))
+            } else {
+                std.f64.sqrt(dx * dx + dy * dy)
+            }
+            if distance > stroke.radius {
+                continue
+            }
+            let falloff = paint_falloff(distance, stroke.radius)
+            let noise = if stroke.brush == "noise" { paint_unit(x, y, stroke.seed) } else { 1.0 }
+            let amount = stroke.strength * falloff * noise
+            if amount <= 0.0 {
+                continue
+            }
+            affected += 1u64
+            let index = (y * width + x) * 4u64
+            pixels[index] = std.f64.clamp((pixels[index].to_f64() / 255.0 * (1.0 - amount) + color.x * amount) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            pixels[index + 1] = std.f64.clamp((pixels[index + 1].to_f64() / 255.0 * (1.0 - amount) + color.y * amount) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            pixels[index + 2] = std.f64.clamp((pixels[index + 2].to_f64() / 255.0 * (1.0 - amount) + color.z * amount) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+        }
+    }
+    if affected == 0 {
+        fail paint_invalid("paint brush did not affect any texels")
+    }
+    (TextureAsset { width: asset.width, height: asset.height, pixels }, affected)
+}
+
+fn paint_canonical(stroke: PaintStroke, affected: u64) -> std.json.Value fails { WaveError } {
+    let target = json_escape(stroke.target)
+    let material = json_escape(stroke.material)
+    let brush = json_escape(stroke.brush)
+    let image = json_escape(stroke.image)
+    let color = id_to_color(color_to_id(stroke.color) catch { _ => fail paint_invalid("paint color must use #rrggbb") })
+    let uv = ""
+    push_json_vec3(mut uv, stroke.uv)
+    let radius = format_f64(stroke.radius)
+    let strength = format_f64(stroke.strength)
+    let seed = stroke.seed
+    let resolution = stroke.resolution
+    wave_json_value("{\"target\":\"$target\",\"material\":\"$material\",\"uv\":$uv,\"radius\":$radius,\"strength\":$strength,\"color\":\"$color\",\"brush\":\"$brush\",\"seed\":$seed,\"image\":\"$image\",\"resolution\":$resolution,\"affected\":$affected}")?
+}
+
+pub fn paint_set(move s: Scene, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
+    wave_validate_name(name)?
+    if wave_find(s, "paint", name).is_some() {
+        fail paint_invalid("paint stroke '$name' already exists; use a new stroke name")
+    }
+    let stroke = paint_parse(data)?
+    let target = s.find(stroke.target) ?? {
+        fail WaveError.NotFound { message: "paint target '${stroke.target}' was not found" }
+    }
+    let material_name = if stroke.material.is_empty() {
+        s.nodes[target].material.clone() ?? ""
+    } else {
+        stroke.material.clone()
+    }
+    if material_name.is_empty() {
+        fail paint_invalid("paint target needs a named material or explicit material")
+    }
+    if s.nodes[target].material is .Some(existing) && existing != material_name {
+        fail paint_invalid("paint target uses material '$existing', not '$material_name'")
+    }
+    let material_index = s.find_material(material_name) ?? {
+        fail WaveError.NotFound { message: "paint material '$material_name' was not found" }
+    }
+    if s.nodes[target].material.is_none() {
+        s.nodes[target].material = .Some(material_name.clone())
+        s.nodes[target].mesh.material_id = color_to_id(s.materials[material_index].base_color) catch {
+            _ => fail paint_invalid("paint material '$material_name' has an invalid base color")
+        }
+    }
+    stroke.material = material_name
+    if stroke.image.is_empty() {
+        stroke.image = "${stroke.material}.paint.png"
+    }
+    let material = s.materials[material_index].clone()
+    let mapping = material.texture.clone() ?? default_texture_mapping()
+    let created = mapping.base_asset.width == 0 || mapping.base_asset.height == 0
+    let asset = if created { paint_new_asset(material, stroke.resolution) } else { mapping.base_asset.clone() }
+    let applied = paint_apply(asset, stroke.clone())?
+    let updated_mapping = mapping
+    updated_mapping.image = .Some(stroke.image.clone())
+    updated_mapping.base_asset = applied.0
+    s.materials[material_index].texture = .Some(updated_mapping)
+    if created {
+        s.materials[material_index].base_color = "#ffffff"
+        s.nodes[target].mesh.material_id = WHITE_COLOR_ID
+    }
+    let canonical = paint_canonical(stroke, applied.1)?
+    let extension = WaveExtension { feature: "paint", name: name.clone(), data: canonical }
+    let updated = wave_upsert(move s, extension.clone())?
+    WaveOutcome { scene: updated, result: std.json.encode(extension), changed: true }
+}
+
+pub fn paint_write(dir: str, s: Scene, name: str) -> () needs { std.sys.Fs } fails { WaveError } {
+    let extension_index = wave_find(s, "paint", name) ?? {
+        fail WaveError.NotFound { message: "no paint stroke named '$name'" }
+    }
+    let data = s.extensions[extension_index].data.clone()
+    let material_name = wave_string(data, "material", "")?
+    let image_path = wave_string(data, "image", "")?
+    let material_index = s.find_material(material_name) ?? {
+        fail WaveError.NotFound { message: "paint material '$material_name' was not found" }
+    }
+    let mapping = s.materials[material_index].texture.clone() ?? {
+        fail paint_invalid("paint material '$material_name' has no texture")
+    }
+    let asset = mapping.base_asset
+    if asset.width == 0 || asset.height == 0 {
+        fail paint_invalid("paint texture has no pixels to write")
+    }
+    let encoded = image.png.encode(image.Image { w: asset.width, h: asset.height, pixels: asset.pixels }) catch {
+        _ => fail paint_invalid("could not encode painted PNG '$image_path'"),
+    }
+    let path = std.path.join(dir, image_path)
+    make_parent_dirs(path) catch {
+        _ => fail paint_invalid("could not create parent directory for painted PNG '$image_path'"),
+    }
+    let temporary = "$path.tmp"
+    std.sys.Fs.write(temporary, encoded) catch {
+        _ => fail paint_invalid("could not write painted PNG '$image_path'"),
+    }
+    std.sys.Fs.rename(temporary, path) catch {
+        _ => fail paint_invalid("could not finalize painted PNG '$image_path'"),
+    }
+}

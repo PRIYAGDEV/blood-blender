@@ -1,0 +1,133 @@
+namespace blender
+
+fn hair_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn hair_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add_material(Material {
+        name: "fur-material"
+        base_color: "#b86b3d"
+        metallic: 0.0
+        roughness: 0.7
+        emission: 0.0
+        alpha: 1.0
+    })?
+    s.add(Node {
+        name: "sphere"
+        parent: .None
+        transform: default_transform()
+        mesh: sphere(1.0, 12u32, 6u32)?
+        material: .Some("fur-material")
+    })?
+    s
+}
+
+fn hair_test_config() -> str {
+    "{\"target\":\"sphere\",\"count\":4,\"length\":0.8,\"radius\":0.03,\"bend\":0.35,\"segments\":2,\"sides\":3,\"seed\":42,\"material\":\"fur-material\"}"
+}
+
+test "hair generates exact solid strand topology and persists canonical config" {
+    let s = hair_test_scene()?
+    let outcome = wave_apply(s, "hair", "set", "fur", hair_test_data(hair_test_config())?)?
+    assert outcome.changed
+    assert outcome.scene.nodes.len() == 2
+    assert outcome.scene.extensions.len() == 1
+    let generated = outcome.scene.nodes[1].clone()
+    assert generated.name == "fur"
+    assert generated.generated
+    assert generated.mesh.positions.len() == 44u64
+    assert generated.mesh.triangles.len() == 72u64
+    generated.mesh.validate_topology()?
+    assert watertight(generated.mesh)
+    assert watertight_oriented(generated.mesh)
+    let encoded = scene_to_json(outcome.scene)
+    let restored = scene_from_json(encoded.clone())?
+    assert restored.nodes.len() == 1
+    assert scene_to_json(restored) == encoded
+    assert wave_find(restored, "hair", "fur") == .Some(0u64)
+}
+
+test "hair seed is deterministic and changing seed changes roots" {
+    let first = wave_apply(hair_test_scene()?, "hair", "set", "fur", hair_test_data(hair_test_config())?)?
+    let second = wave_apply(hair_test_scene()?, "hair", "set", "fur", hair_test_data(hair_test_config())?)?
+    assert scene_to_json(first.scene) == scene_to_json(second.scene)
+    let different_data = "{\"target\":\"sphere\",\"count\":4,\"length\":0.8,\"radius\":0.03,\"bend\":0.35,\"segments\":2,\"sides\":3,\"seed\":43,\"material\":\"fur-material\"}"
+    let different = wave_apply(hair_test_scene()?, "hair", "set", "fur", hair_test_data(different_data)?)?
+    assert first.scene.nodes[1].mesh.positions[0].x.to_bits() != different.scene.nodes[1].mesh.positions[0].x.to_bits()
+        || first.scene.nodes[1].mesh.positions[0].y.to_bits() != different.scene.nodes[1].mesh.positions[0].y.to_bits()
+}
+
+test "hair regeneration follows target transforms without duplicating nodes" {
+    let configured = wave_apply(hair_test_scene()?, "hair", "set", "fur", hair_test_data(hair_test_config())?)?
+    let moved = configured.scene.clone()
+    moved.nodes[0].transform.pos = Vec3 { x: 3.0, y: 0.0, z: 0.0 }
+    let regenerated = wave_prepare_scene(moved, 0)?
+    assert regenerated.nodes.len() == 2
+    let original_root = configured.scene.nodes[1].mesh.positions[0]
+    let moved_root = regenerated.nodes[1].mesh.positions[0]
+    assert approx(moved_root.x - original_root.x, 3.0, 1e-9)
+    let repeated = wave_prepare_scene(regenerated.clone(), 0)?
+    let again = wave_prepare_scene(regenerated, 0)?
+    assert scene_to_json(again) == scene_to_json(repeated)
+}
+
+test "hair validation is atomic and reports missing targets materials and conflicts" {
+    let s = hair_test_scene()?
+    let missing: Option<WaveOutcome> = try { wave_apply(s.clone(), "hair", "set", "fur", hair_test_data("{\"target\":\"ghost\"}")?)? }
+    assert missing.is_none()
+    let count: Option<WaveOutcome> = try { wave_apply(s.clone(), "hair", "set", "fur", hair_test_data("{\"target\":\"sphere\",\"count\":0}")?)? }
+    assert count.is_none()
+    let material: Option<WaveOutcome> = try { wave_apply(s.clone(), "hair", "set", "fur", hair_test_data("{\"target\":\"sphere\",\"material\":\"ghost\"}")?)? }
+    assert material.is_none()
+    let conflict: Option<WaveOutcome> = try { wave_apply(s.clone(), "hair", "set", "sphere", hair_test_data("{\"target\":\"sphere\"}")?)? }
+    assert conflict.is_none()
+    assert s.nodes.len() == 1
+    assert s.extensions.is_empty()
+}
+
+test "hair delete removes generated node and extension but preserves target" {
+    let configured = wave_apply(hair_test_scene()?, "hair", "set", "fur", hair_test_data(hair_test_config())?)?
+    let deleted = wave_apply(configured.scene, "hair", "delete", "fur", std.json.Value.Null)?
+    assert deleted.changed
+    assert deleted.scene.nodes.len() == 1
+    assert deleted.scene.nodes[0].name == "sphere"
+    assert deleted.scene.extensions.is_empty()
+}
+
+test "hair render is deterministic and differs from the ungaired target" {
+    let s = hair_test_scene()?
+    let configured = wave_apply(s.clone(), "hair", "set", "fur", hair_test_data(hair_test_config())?)?
+    let camera = perspective_camera_for_scene(s, 64u32, 64u32)?
+    let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+    let options = legacy_options(false, 1u32)
+    let plain = render_camera_png(s, request, 64u32, 64u32, options)?
+    let first = render_camera_png(configured.scene.clone(), request, 64u32, 64u32, options)?
+    let second = render_camera_png(configured.scene, request, 64u32, 64u32, options)?
+    assert first == second
+    assert first != plain
+}
+
+test "hair JSON-RPC set list delete and atomic rejection" {
+    provide { std.sys.MemFs } {
+        let add = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"add\",\"params\":{\"kind\":\"sphere\",\"name\":\"sphere\"}}", ".", DEFAULT_MAX_TRIS)
+        assert add.contains("\"ok\":true")
+        let set = handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wave\",\"params\":{\"feature\":\"hair\",\"action\":\"set\",\"name\":\"fur\",\"data\":{\"target\":\"sphere\",\"count\":4,\"segments\":2,\"sides\":3,\"seed\":42}}}", ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        let compact = scene_from_json(std.sys.Fs.read_text(scene_path("."))?)?
+        assert compact.nodes.len() == 1
+        let inspect = handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"inspect\",\"params\":{}}", ".", DEFAULT_MAX_TRIS)
+        assert inspect.contains("fur")
+        let listed = handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"wave\",\"params\":{\"feature\":\"hair\",\"action\":\"list\"}}", ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("fur")
+        let before = std.sys.Fs.read_text(scene_path("."))?
+        let rejected = handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"wave\",\"params\":{\"feature\":\"hair\",\"action\":\"set\",\"name\":\"fur\",\"data\":{\"target\":\"ghost\"}}}", ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false")
+        assert std.sys.Fs.read_text(scene_path("."))? == before
+        let deleted = handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"wave\",\"params\":{\"feature\":\"hair\",\"action\":\"delete\",\"name\":\"fur\"}}", ".", DEFAULT_MAX_TRIS)
+        assert deleted.contains("\"ok\":true")
+        let stored = std.sys.Fs.read_text(scene_path("."))?
+        assert !stored.contains("fur")
+    }
+}

@@ -1,0 +1,351 @@
+namespace blender
+
+pub struct CollabError {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+pub struct CollabConfig {
+    pub action: str
+    pub shared: str
+    pub author: str
+    pub operation: str
+    pub base_revision: u64
+}
+
+pub struct CollabState {
+    pub revision: u64
+    pub author: str
+    pub operation: str
+    pub scene_json: str
+    pub scene_sha256: str
+}
+
+pub struct CollabMeta {
+    pub shared: str
+    pub revision: u64
+    pub scene_sha256: str
+}
+
+pub struct CollabLocal {
+    pub scene_json: str
+    pub scene_sha256: str
+    pub exists: bool
+    pub empty: bool
+}
+
+fn collab_error(kind: ErrorKind, message: str) -> CollabError {
+    CollabError { kind, message: message.clone() }
+}
+
+fn collab_invalid(message: str) -> CollabError {
+    collab_error(.InvalidParams, message)
+}
+
+fn collab_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        let alpha = byte >= 65u8 && byte <= 90u8 || byte >= 97u8 && byte <= 122u8
+        let digit = byte >= 48u8 && byte <= 57u8
+        if !alpha && !digit && byte != 45u8 && byte != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn collab_string(data: std.json.Value, key: str, fallback: str) -> str fails { CollabError } {
+    if data.get_view(key) is .Some(value) {
+        return value.as_str() ?? { fail collab_invalid("collab $key must be a string") }.clone()
+    }
+    fallback.clone()
+}
+
+fn collab_u64(data: std.json.Value, key: str, fallback: u64) -> u64 fails { CollabError } {
+    if data.get_view(key) is .Some(value) {
+        return value.as_u64() ?? { fail collab_invalid("collab $key must be a non-negative integer") }
+    }
+    fallback
+}
+
+fn collab_json(text: str, label: str) -> std.json.Value fails { CollabError } {
+    std.json.decode<std.json.Value>(text) catch {
+        _ => fail collab_invalid("could not parse $label as JSON")
+    }
+}
+
+pub fn collab_parse(data: std.json.Value) -> CollabConfig fails { CollabError } {
+    if !data.is_object() {
+        fail collab_invalid("collab data must be an object")
+    }
+    let action = collab_string(data, "action", "")?
+    if action != "publish" && action != "sync" && action != "status" {
+        fail collab_invalid("collab action must be publish, sync or status")
+    }
+    let shared = collab_string(data, "shared", "shared")?
+    if shared.is_empty() || shared.starts_with("/") || shared.starts_with("\\") || (shared.len() > 1u64 && shared.byte(1) == 58u8) {
+        fail collab_invalid("collab shared must be a local relative path")
+    }
+    let author = collab_string(data, "author", "")?
+    let operation = collab_string(data, "operation", "")?
+    if action == "publish" && (!collab_name(author) || !collab_name(operation)) {
+        fail collab_invalid("collab publish requires author and operation names using 1..64 letters, digits, '_' or '-'")
+    }
+    if action == "sync" && !collab_name(author) {
+        fail collab_invalid("collab sync requires an author name using 1..64 letters, digits, '_' or '-'")
+    }
+    let base_revision = collab_u64(data, "base_revision", 0u64)?
+    CollabConfig { action, shared: std.path.normalize(shared), author, operation, base_revision }
+}
+
+fn collab_sha256(text: str) -> str {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(std.bytes.of_str(text))
+    std.enc.hex_32(hasher.finish())
+}
+
+fn collab_shared_root(dir: str, config: CollabConfig) -> str {
+    std.path.join(dir, config.shared)
+}
+
+fn collab_state_path(dir: str, config: CollabConfig) -> str {
+    std.path.join(collab_shared_root(dir, config), "state.json")
+}
+
+fn collab_meta_path(dir: str) -> str {
+    std.path.join(dir, ".collab.json")
+}
+
+fn collab_write_atomic(path: str, text: str) -> () needs { std.sys.Fs } fails { CollabError } {
+    make_parent_dirs(path) catch {
+        _ => fail collab_error(.Io, "could not create collaboration directory for '$path'")
+    }
+    let temporary = "${path}.tmp"
+    std.sys.write_text(temporary, text) catch {
+        _ => fail collab_error(.Io, "could not write '$temporary'")
+    }
+    std.sys.Fs.rename(temporary, path) catch {
+        _ => fail collab_error(.Io, "could not replace '$path'")
+    }
+}
+
+fn collab_local(dir: str, max_tris: u64) -> CollabLocal needs { std.sys.Fs } fails { CollabError } {
+    let path = scene_path(dir)
+    let exists = std.sys.Fs.exists(path) catch {
+        _ => fail collab_error(.Io, "could not inspect local scene '$path'")
+    }
+    let s = load_scene(dir, max_tris) catch {
+        _ => fail collab_error(.InvalidScene, "could not load local scene; fix scene.json before collaborating")
+    }
+    let scene_json = scene_to_json(s)
+    let empty = scene_json == scene_to_json(Scene.new(max_tris))
+    CollabLocal { scene_json, scene_sha256: collab_sha256(scene_json), exists, empty }
+}
+
+fn collab_read_state(dir: str, config: CollabConfig) -> Option<CollabState> needs { std.sys.Fs } fails { CollabError } {
+    let path = collab_state_path(dir, config)
+    let exists = std.sys.Fs.exists(path) catch {
+        _ => fail collab_error(.Io, "could not inspect shared state '$path'")
+    }
+    if !exists {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail collab_error(.Io, "could not read shared state '$path'")
+    }
+    let data = collab_json(text, "shared state")?
+    if !data.is_object() || collab_u64(data, "schema_version", 0u64)? != 1u64 {
+        fail collab_invalid("shared state has an unsupported schema")
+    }
+    let revision = collab_u64(data, "revision", 0u64)?
+    let author = collab_string(data, "author", "")?
+    let operation = collab_string(data, "operation", "")?
+    let declared_hash = collab_string(data, "scene_sha256", "")?
+    let scene_value = data.get_view("scene") ?? {
+        fail collab_invalid("shared state is missing scene")
+    }
+    let scene_text = std.json.encode(scene_value)
+    let loaded = scene_from_json(scene_text) catch {
+        _ => fail collab_error(.InvalidScene, "shared state contains an invalid scene")
+    }
+    let prepared = wave_prepare_scene_unconstrained(loaded, 0u64) catch {
+        _ => fail collab_error(.InvalidScene, "shared state contains an invalid feature extension")
+    }
+    let scene_json = scene_to_json(prepared)
+    let scene_sha256 = collab_sha256(scene_json)
+    if declared_hash != scene_sha256 {
+        fail collab_error(.Conflict, "shared state hash does not match its scene; restore or regenerate state.json")
+    }
+    .Some(CollabState { revision, author, operation, scene_json, scene_sha256 })
+}
+
+fn collab_read_meta(dir: str, config: CollabConfig) -> Option<CollabMeta> needs { std.sys.Fs } fails { CollabError } {
+    let path = collab_meta_path(dir)
+    let exists = std.sys.Fs.exists(path) catch {
+        _ => fail collab_error(.Io, "could not inspect collaboration metadata")
+    }
+    if !exists {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail collab_error(.Io, "could not read collaboration metadata")
+    }
+    let data = collab_json(text, "collaboration metadata")?
+    if !data.is_object() || collab_u64(data, "schema_version", 0u64)? != 1u64 {
+        fail collab_invalid("collaboration metadata has an unsupported schema")
+    }
+    let shared = collab_string(data, "shared", "")?
+    if std.path.normalize(shared) != config.shared {
+        fail collab_invalid("scene is already linked to shared path '$shared'; use that path or a fresh scene directory")
+    }
+    let revision = collab_u64(data, "revision", 0u64)?
+    let scene_sha256 = collab_string(data, "scene_sha256", "")?
+    .Some(CollabMeta { shared, revision, scene_sha256 })
+}
+
+fn collab_write_meta(dir: str, config: CollabConfig, revision: u64, scene_sha256: str) -> () needs { std.sys.Fs } fails { CollabError } {
+    let shared = json_escape(config.shared)
+    let hash = json_escape(scene_sha256)
+    let text = "{\"schema_version\":1,\"shared\":\"$shared\",\"revision\":$revision,\"scene_sha256\":\"$hash\"}"
+    collab_write_atomic(collab_meta_path(dir), text)?
+}
+
+fn collab_state_json(state: CollabState) -> str {
+    let author = json_escape(state.author)
+    let operation = json_escape(state.operation)
+    let hash = json_escape(state.scene_sha256)
+    "{\"schema_version\":1,\"revision\":${state.revision},\"author\":\"$author\",\"operation\":\"$operation\",\"scene_sha256\":\"$hash\",\"scene\":${state.scene_json}}"
+}
+
+fn collab_conflict(dir: str, config: CollabConfig, local: CollabLocal, local_revision: u64, shared: CollabState) -> CollabError needs { std.sys.Fs } {
+    let name = "${shared.revision}-${shared.scene_sha256}.json"
+    let relative = std.path.join(".collab/conflicts", name)
+    let path = std.path.join(dir, relative)
+    let shared_path = json_escape(config.shared)
+    let local_hash = json_escape(local.scene_sha256)
+    let shared_hash = json_escape(shared.scene_sha256)
+    let text = "{\"schema_version\":1,\"shared\":\"$shared_path\",\"local_revision\":$local_revision,\"shared_revision\":${shared.revision},\"local_sha256\":\"$local_hash\",\"shared_sha256\":\"$shared_hash\",\"local_scene\":${local.scene_json},\"shared_scene\":${shared.scene_json}}"
+    collab_write_atomic(path, text) catch {
+        error => return error
+    }
+    collab_error(.Conflict, "local changes conflict with shared revision ${shared.revision}; preserved both scenes at '$relative'; review them and publish with base_revision ${shared.revision}")
+}
+
+fn collab_publish(config: CollabConfig, dir: str, max_tris: u64) -> str needs { std.sys.Fs } fails { CollabError } {
+    let root = collab_shared_root(dir, config)
+    std.sys.Fs.make_dir_all(root) catch {
+        _ => fail collab_error(.Io, "could not create shared directory '$root'")
+    }
+    let lock = std.path.join(root, ".lock")
+    std.sys.Fs.create_dir(lock) catch {
+        _ => fail collab_error(.Conflict, "shared revision is locked by another publisher; retry after the active publish finishes")
+    }
+    defer { let _ = try std.sys.Fs.remove(lock) }
+    let current = collab_read_state(dir, config)?
+    let current_revision = if current is .Some(state) { state.revision } else { 0u64 }
+    if config.base_revision != current_revision {
+        fail collab_error(.Conflict, "revision conflict: base_revision ${config.base_revision} does not match shared revision $current_revision; sync or status first")
+    }
+    if current_revision == 18446744073709551615u64 {
+        fail collab_error(.Conflict, "shared revision exhausted; start a new collaboration log")
+    }
+    let local = collab_local(dir, max_tris)?
+    let revision = current_revision + 1u64
+    let state = CollabState { revision, author: config.author.clone(), operation: config.operation.clone(), scene_json: local.scene_json.clone(), scene_sha256: local.scene_sha256.clone() }
+    collab_write_atomic(collab_state_path(dir, config), collab_state_json(state))?
+    collab_write_meta(dir, config, revision, local.scene_sha256)?
+    let shared = json_escape(config.shared)
+    let author = json_escape(config.author)
+    let operation = json_escape(config.operation)
+    let hash = json_escape(local.scene_sha256)
+    "{\"action\":\"publish\",\"shared\":\"$shared\",\"published\":true,\"previous_revision\":$current_revision,\"revision\":$revision,\"author\":\"$author\",\"operation\":\"$operation\",\"scene_sha256\":\"$hash\"}"
+}
+
+fn collab_sync(config: CollabConfig, dir: str, max_tris: u64) -> str needs { std.sys.Fs } fails { CollabError } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        _ => fail collab_error(.Io, "could not create local collaboration directory '$dir'")
+    }
+    let shared = CollabState { revision: 0u64, author: "", operation: "", scene_json: "", scene_sha256: "" }
+    if collab_read_state(dir, config)? is .Some(value) {
+        shared = value.clone()
+    } else {
+        fail collab_error(.NotFound, "no shared state exists at '${collab_state_path(dir, config)}'; publish first")
+    }
+    let meta = collab_read_meta(dir, config)?
+    let local = collab_local(dir, max_tris)?
+    let local_revision = 0u64
+    let clean = !local.exists || local.empty || local.scene_sha256 == shared.scene_sha256
+    if meta is .Some(value) {
+        local_revision = value.revision
+        clean = local.scene_sha256 == value.scene_sha256
+    }
+    if shared.revision < local_revision {
+        fail collab_error(.Conflict, "local revision $local_revision is ahead of shared revision ${shared.revision}; publish with base_revision ${shared.revision}")
+    }
+    if shared.revision == local_revision && local.scene_sha256 == shared.scene_sha256 {
+        if meta is .None {
+            collab_write_meta(dir, config, shared.revision, shared.scene_sha256)?
+        }
+        let path = json_escape(config.shared)
+        let hash = json_escape(shared.scene_sha256)
+        return "{\"action\":\"sync\",\"shared\":\"$path\",\"synced\":false,\"reason\":\"already_current\",\"previous_revision\":$local_revision,\"revision\":${shared.revision},\"scene_sha256\":\"$hash\"}"
+    }
+    if !clean || shared.revision == local_revision {
+        fail collab_conflict(dir, config, local, local_revision, shared)
+    }
+    let backup = ""
+    if local.exists && local.scene_sha256 != shared.scene_sha256 {
+        let name = "${local_revision}-${local.scene_sha256}.json"
+        let relative = std.path.join(".collab/backups", name)
+        collab_write_atomic(std.path.join(dir, relative), local.scene_json)?
+        backup = relative
+    }
+    collab_write_atomic(scene_path(dir), shared.scene_json)?
+    collab_write_meta(dir, config, shared.revision, shared.scene_sha256)?
+    let path = json_escape(config.shared)
+    let hash = json_escape(shared.scene_sha256)
+    let backup_json = json_escape(backup)
+    let author = json_escape(shared.author)
+    let operation = json_escape(shared.operation)
+    "{\"action\":\"sync\",\"shared\":\"$path\",\"synced\":true,\"previous_revision\":$local_revision,\"revision\":${shared.revision},\"author\":\"$author\",\"operation\":\"$operation\",\"scene_sha256\":\"$hash\",\"backup\":\"$backup_json\"}"
+}
+
+fn collab_status(config: CollabConfig, dir: str, max_tris: u64) -> str needs { std.sys.Fs } fails { CollabError } {
+    let shared = collab_read_state(dir, config)?
+    let meta = collab_read_meta(dir, config)?
+    let local = collab_local(dir, max_tris)?
+    let local_revision = 0u64
+    let dirty = local.exists && !local.empty
+    if meta is .Some(value) {
+        local_revision = value.revision
+        dirty = local.exists && local.scene_sha256 != value.scene_sha256
+    }
+    let shared_revision = 0u64
+    let shared_hash = ""
+    let same_revision_diverged = false
+    if shared is .Some(value) {
+        shared_revision = value.revision
+        shared_hash = value.scene_sha256.clone()
+        same_revision_diverged = local.scene_sha256 != value.scene_sha256 && shared_revision == local_revision
+    }
+    let conflict = dirty && shared_revision != local_revision || same_revision_diverged
+    let path = json_escape(config.shared)
+    let local_hash = json_escape(local.scene_sha256)
+    let remote_hash = json_escape(shared_hash)
+    let dirty_json = inspect_bool(dirty)
+    let conflict_json = inspect_bool(conflict)
+    "{\"action\":\"status\",\"shared\":\"$path\",\"local_revision\":$local_revision,\"shared_revision\":$shared_revision,\"local_sha256\":\"$local_hash\",\"shared_sha256\":\"$remote_hash\",\"dirty\":$dirty_json,\"conflict\":$conflict_json}"
+}
+
+pub fn collab_execute(config: CollabConfig, dir: str, max_tris: u64) -> str needs { std.sys.Fs } fails { CollabError } {
+    if config.action == "publish" {
+        return collab_publish(config, dir, max_tris)?
+    }
+    if config.action == "sync" {
+        return collab_sync(config, dir, max_tris)?
+    }
+    collab_status(config, dir, max_tris)?
+}

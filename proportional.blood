@@ -1,0 +1,212 @@
+namespace blender
+
+pub struct ProportionalRequest {
+    pub delta: Transform
+    pub center: Vec3
+    pub radius: f64
+    pub falloff: str
+}
+
+fn proportional_invalid(message: str) -> ModelError {
+    model_invalid(message)
+}
+
+fn proportional_weight(distance: f64, radius: f64, kind: str) -> f64 {
+    let t = std.f64.clamp(1.0 - distance / radius, 0.0, 1.0)
+    if kind == "linear" {
+        return t
+    }
+    if kind == "constant" {
+        return 1.0
+    }
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn proportional_matrix(delta: Transform, center: Vec3) -> Mat4 {
+    let to_center = Mat4.from_trs(Transform {
+        pos: center
+        rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    })
+    let from_center = Mat4.from_trs(Transform {
+        pos: center.scale(-1.0)
+        rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    })
+    to_center.mul(Mat4.from_trs(delta)).mul(from_center)
+}
+
+pub fn proportional_apply(mesh: IndexedMesh, request: ProportionalRequest) -> (IndexedMesh, u64) fails { ModelError } {
+    mesh.validate() catch {
+        _ => fail proportional_invalid("proportional target mesh is invalid"),
+    }
+    if !request.delta.pos.is_finite() || !request.delta.rot_deg.is_finite() || !request.delta.scale.is_finite() || !request.center.is_finite() {
+        fail proportional_invalid("proportional transform and center must be finite")
+    }
+    if !std.f64.is_finite(request.radius) || request.radius <= 0.0 || request.radius > 1_000_000.0 {
+        fail proportional_invalid("proportional radius must be finite, greater than 0 and at most 1000000")
+    }
+    if request.falloff != "smoothstep" && request.falloff != "linear" && request.falloff != "constant" {
+        fail proportional_invalid("proportional falloff must be smoothstep, linear or constant")
+    }
+    let matrix = proportional_matrix(request.delta, request.center)
+    let positions = Vec.new<Vec3>()
+    let affected = 0u64
+    for i in 0..mesh.positions.len() {
+        let position = mesh.positions[i]
+        let distance = position.sub(request.center).length()
+        if distance >= request.radius {
+            let _ = positions.push(move position)
+            continue
+        }
+        affected += 1u64
+        let weight = proportional_weight(distance, request.radius, request.falloff)
+        let full = matrix.transform_point(position)
+        let next = position.add(full.sub(position).scale(weight))
+        if !next.is_finite() {
+            fail proportional_invalid("proportional transform produced a non-finite vertex")
+        }
+        let _ = positions.push(move next)
+    }
+    if affected == 0u64 {
+        fail proportional_invalid("proportional radius does not contain any target vertices")
+    }
+    let result = IndexedMesh.empty()
+    result.material_id = mesh.material_id
+    result.positions = positions
+    for i in 0..mesh.normals.len() {
+        let _ = result.normals.push(move mesh.normals[i])
+    }
+    for i in 0..mesh.uvs.len() {
+        let _ = result.uvs.push(move mesh.uvs[i])
+    }
+    for i in 0..mesh.triangles.len() {
+        let _ = result.triangles.push(move mesh.triangles[i])
+    }
+    result.recompute_normals()
+    result.validate() catch {
+        _ => fail proportional_invalid("proportional transform produced an invalid mesh"),
+    }
+    (result, affected)
+}
+
+fn proportional_segment(point: Vec3, a: Vec3, b: Vec3) -> (Vec3, f64) {
+    let delta = b.sub(a)
+    let length_squared = delta.dot(delta)
+    let t = if length_squared > 0.0 {
+        std.f64.clamp(point.sub(a).dot(delta) / length_squared, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let closest = a.add(delta.scale(t))
+    let offset = point.sub(closest)
+    (closest, offset.dot(offset))
+}
+
+fn proportional_face(point: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f64) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let normal = ab.cross(ac)
+    let normal_length = normal.length()
+    if normal_length <= 1e-12 {
+        return proportional_segment(point, a, b)
+    }
+    let unit = normal.scale(1.0 / normal_length)
+    let projected = point.sub(unit.scale(point.sub(a).dot(unit)))
+    let relative = projected.sub(a)
+    let d00 = ab.dot(ab)
+    let d01 = ab.dot(ac)
+    let d11 = ac.dot(ac)
+    let d20 = relative.dot(ab)
+    let d21 = relative.dot(ac)
+    let denominator = d00 * d11 - d01 * d01
+    if std.f64.abs(denominator) > 1e-20 {
+        let v = (d11 * d20 - d01 * d21) / denominator
+        let w = (d00 * d21 - d01 * d20) / denominator
+        let u = 1.0 - v - w
+        if u >= 0.0 && v >= 0.0 && w >= 0.0 {
+            let offset = point.sub(projected)
+            return (projected, offset.dot(offset))
+        }
+    }
+    let first = proportional_segment(point, a, b)
+    let second = proportional_segment(point, b, c)
+    let third = proportional_segment(point, c, a)
+    let best = first
+    if second.1 < best.1 {
+        best = second
+    }
+    if third.1 < best.1 {
+        best = third
+    }
+    best
+}
+
+pub fn proportional_snap_point(target: IndexedMesh, point: Vec3, mode: str, grid: f64) -> Vec3 fails { ModelError } {
+    if !point.is_finite() {
+        fail proportional_invalid("snap point must be finite")
+    }
+    if mode != "vertex" && mode != "edge" && mode != "face" && mode != "grid" {
+        fail proportional_invalid("snap mode must be vertex, edge, face or grid")
+    }
+    if mode == "grid" {
+        if !std.f64.is_finite(grid) || grid <= 0.0 || grid > 1_000_000.0 {
+            fail proportional_invalid("snap grid must be finite, greater than 0 and at most 1000000")
+        }
+        return Vec3 {
+            x: std.f64.round(point.x / grid) * grid
+            y: std.f64.round(point.y / grid) * grid
+            z: std.f64.round(point.z / grid) * grid
+        }
+    }
+    target.validate() catch {
+        _ => fail proportional_invalid("snap target mesh is invalid"),
+    }
+    if target.positions.is_empty() || ((mode == "edge" || mode == "face") && target.triangles.is_empty()) {
+        fail proportional_invalid("snap target has no geometry for '$mode' snapping")
+    }
+    let best = point
+    let best_distance = std.f64.INFINITY
+    if mode == "vertex" {
+        let i = 0u64
+        while i < target.positions.len() {
+            let candidate = target.positions[i]
+            let offset = point.sub(candidate)
+            let distance = offset.dot(offset)
+            if distance < best_distance {
+                best = candidate
+                best_distance = distance
+            }
+            i += 1u64
+        }
+    } else {
+        let i = 0u64
+        while i < target.triangles.len() {
+            let triangle = target.triangles[i]
+            let a = target.positions[triangle.a.to_u64()]
+            let b = target.positions[triangle.b.to_u64()]
+            let c = target.positions[triangle.c.to_u64()]
+            if mode == "face" {
+                let candidate = proportional_face(point, a, b, c)
+                if candidate.1 < best_distance {
+                    best = candidate.0
+                    best_distance = candidate.1
+                }
+            } else {
+                let edges = [(a, b), (b, c), (c, a)]
+                for edge in edges {
+                    let candidate = proportional_segment(point, edge.0, edge.1)
+                    if candidate.1 < best_distance {
+                        best = candidate.0
+                        best_distance = candidate.1
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    if !best.is_finite() || !std.f64.is_finite(best_distance) {
+        fail proportional_invalid("snap target did not produce a finite snap point")
+    }
+    best
+}

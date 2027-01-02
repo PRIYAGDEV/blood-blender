@@ -1,0 +1,158 @@
+namespace blender
+
+fn collection_test_transform(x: f64) -> Transform {
+    Transform {
+        pos: Vec3 { x, y: 0.0, z: 0.0 },
+        rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+    }
+}
+
+fn collection_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "a", parent: .None, transform: collection_test_transform(-3.0), mesh: cube(1.0)?, material: .None })?
+    s.add(Node { name: "b", parent: .None, transform: collection_test_transform(0.0), mesh: cube(1.0)?, material: .None })?
+    s.add(Node { name: "c", parent: .None, transform: collection_test_transform(3.0), mesh: cube(1.0)?, material: .None })?
+    s
+}
+
+fn collection_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn collection_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+fn collection_test_args(items: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..items.len() {
+        let _ = out.push(items[i].clone())
+    }
+    out
+}
+
+test "nested collections canonicalize membership and inherit hide show idempotently" {
+    let root = collection_set(collection_test_scene()?, "root", collection_test_data("{\"objects\":[\"b\",\"a\"]}")?)?
+    assert std.json.encode(root.scene.extensions[0].data) == "{\"parent\":null,\"objects\":[\"a\",\"b\"],\"hidden\":false}"
+    let child = collection_set(root.scene, "child", collection_test_data("{\"parent\":\"root\",\"objects\":[\"c\"]}")?)?
+    let hidden = collection_set(child.scene.clone(), "root", collection_test_data("{\"hidden\":true}")?)?
+    assert hidden.scene.nodes[0].layer_hidden == false
+    let prepared = wave_prepare_scene(hidden.scene.clone(), 0)?
+    for i in 0..prepared.nodes.len() {
+        assert prepared.nodes[i].layer_hidden
+    }
+    let repeated = wave_prepare_scene(prepared.clone(), 0)?
+    for i in 0..repeated.nodes.len() {
+        assert repeated.nodes[i].layer_hidden
+    }
+    assert scene_to_json(prepared) == scene_to_json(repeated)
+    let unconstrained = wave_prepare_scene_unconstrained(hidden.scene, 0)?
+    for i in 0..unconstrained.nodes.len() {
+        assert !unconstrained.nodes[i].layer_hidden
+    }
+    let shown = collection_set(child.scene, "root", collection_test_data("{\"hidden\":false}")?)?
+    let visible = wave_prepare_scene(shown.scene, 0)?
+    for i in 0..visible.nodes.len() {
+        assert !visible.nodes[i].layer_hidden
+    }
+}
+
+test "collection set moves objects and parents and delete protects children" {
+    let root = collection_set(collection_test_scene()?, "root", collection_test_data("{\"objects\":[\"a\",\"b\"]}")?)?
+    let other = collection_set(root.scene, "other", collection_test_data("{\"objects\":[\"c\"]}")?)?
+    let child = collection_set(other.scene.clone(), "child", collection_test_data("{\"parent\":\"root\"}")?)?
+    let before_delete = scene_to_json(child.scene)
+    let rejected: Option<WaveOutcome> = try { wave_apply(child.scene.clone(), "collection", "delete", "root", std.json.Value.Null)? }
+    assert rejected.is_none()
+    assert scene_to_json(child.scene) == before_delete
+    let moved = collection_set(child.scene, "other", collection_test_data("{\"objects\":[\"c\",\"b\"]}")?)?
+    assert std.json.encode(moved.scene.extensions[0].data) == "{\"parent\":null,\"objects\":[\"a\"],\"hidden\":false}"
+    assert std.json.encode(moved.scene.extensions[1].data) == "{\"parent\":null,\"objects\":[\"b\",\"c\"],\"hidden\":false}"
+    let detached = collection_set(moved.scene, "child", collection_test_data("{\"parent\":null}")?)?
+    assert std.json.encode(detached.scene.extensions[2].data) == "{\"parent\":null,\"objects\":[],\"hidden\":false}"
+    let deleted = wave_apply(detached.scene, "collection", "delete", "root", std.json.Value.Null)?
+    assert wave_find(deleted.scene, "collection", "root").is_none()
+    assert deleted.scene.nodes.len() == 3u64
+}
+
+test "collection cycles duplicates and missing references fail atomically" {
+    let root = collection_set(collection_test_scene()?, "root", collection_test_data("{\"objects\":[\"a\"]}")?)?
+    let child = collection_set(root.scene, "child", collection_test_data("{\"parent\":\"root\",\"objects\":[\"b\"]}")?)?
+    let before = scene_to_json(child.scene)
+    let cycle: Option<WaveOutcome> = try { collection_set(child.scene.clone(), "root", collection_test_data("{\"parent\":\"child\"}")?)? }
+    assert cycle.is_none()
+    assert scene_to_json(child.scene) == before
+    let missing: Option<WaveOutcome> = try { collection_set(child.scene.clone(), "bad", collection_test_data("{\"objects\":[\"ghost\"]}")?)? }
+    assert missing.is_none()
+    assert scene_to_json(child.scene) == before
+    let missing_parent: Option<WaveOutcome> = try { collection_set(child.scene.clone(), "bad", collection_test_data("{\"parent\":\"ghost\"}")?)? }
+    assert missing_parent.is_none()
+    assert scene_to_json(child.scene) == before
+    let duplicate: Option<WaveOutcome> = try { collection_set(child.scene.clone(), "bad", collection_test_data("{\"objects\":[\"a\",\"a\"]}")?)? }
+    assert duplicate.is_none()
+    assert scene_to_json(child.scene) == before
+}
+
+test "collection visibility changes raster and path renders without mutating storage" {
+    let configured = collection_set(collection_test_scene()?, "hidden", collection_test_data("{\"objects\":[\"a\"],\"hidden\":true}")?)?
+    let stored = scene_to_json(configured.scene)
+    let hidden = wave_prepare_scene(configured.scene.clone(), 0)?
+    let shown = collection_set(collection_test_scene()?, "hidden", collection_test_data("{\"objects\":[\"a\"],\"hidden\":false}")?)?
+    let shown_prepared = wave_prepare_scene(shown.scene, 0)?
+    let options = default_render_options()
+    let first = render_png_with_options(hidden.clone(), .Iso, 64u32, 64u32, options)?
+    let repeated = render_png_with_options(hidden.clone(), .Iso, 64u32, 64u32, options)?
+    let visible_png = render_png_with_options(shown_prepared.clone(), .Iso, 64u32, 64u32, options)?
+    assert first == repeated
+    assert first != visible_png
+    let hidden_triangles = path_triangles(hidden)?
+    let visible_triangles = path_triangles(shown_prepared)?
+    assert hidden_triangles.len() + 12u64 == visible_triangles.len()
+    assert scene_to_json(configured.scene) == stored
+}
+
+test "collection RPC persists nested outliner state and clean atomic errors" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(collection_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"a\",\"kind\":\"cube\",\"pos\":[-2,0,0]},{\"name\":\"b\",\"kind\":\"cube\",\"pos\":[2,0,0]}]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let root = handle_line(collection_test_rpc("2", "wave", "{\"feature\":\"collection\",\"action\":\"set\",\"name\":\"root\",\"data\":{\"objects\":[\"a\"],\"hidden\":true}}"), ".", DEFAULT_MAX_TRIS)
+        assert root.contains("\"ok\":true")
+        let child = handle_line(collection_test_rpc("3", "wave", "{\"feature\":\"collection\",\"action\":\"set\",\"name\":\"child\",\"data\":{\"parent\":\"root\",\"objects\":[\"b\"]}}"), ".", DEFAULT_MAX_TRIS)
+        assert child.contains("\"ok\":true")
+        let listed = handle_line(collection_test_rpc("4", "wave", "{\"feature\":\"collection\",\"action\":\"list\"}"), ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("\"parent\":\"root\"") && listed.contains("\"hidden\":true")
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let rendered = handle_line(collection_test_rpc("5", "render", "{\"out\":\"collection.png\",\"width\":64,\"height\":64,\"ssaa\":1,\"path_tracing\":true,\"path_samples\":2,\"path_seed\":7,\"path_bounces\":2}"), ".", DEFAULT_MAX_TRIS)
+        assert rendered.contains("\"ok\":true")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+        let rejected = handle_line(collection_test_rpc("6", "wave", "{\"feature\":\"collection\",\"action\":\"set\",\"name\":\"bad\",\"data\":{\"objects\":[\"ghost\"]}}"), ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false") && rejected.contains("not_found")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+    }
+}
+
+test "collection CLI creates lists and rejects invalid deletes with JSON" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let created = handle_line(collection_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"a\",\"kind\":\"cube\"},{\"name\":\"b\",\"kind\":\"cube\"}]}"), "cli", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        std.sys.Stdio.Capture.clear_stdout()
+        let root = dispatch(parse_args(collection_test_args(["wave", "collection", "set", "--name", "root", "--data", "{\"objects\":[\"a\"],\"hidden\":true}", "--dir", "cli", "--json"])))
+        assert root == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"ok\":true")
+        std.sys.Stdio.Capture.clear_stdout()
+        let child = dispatch(parse_args(collection_test_args(["wave", "collection", "set", "--name", "child", "--data", "{\"parent\":\"root\",\"objects\":[\"b\"]}", "--dir", "cli", "--json"])))
+        assert child == 0u8
+        let scene_before = std.sys.Fs.read_text("cli/scene.json")?
+        let history_before = std.sys.Fs.read_text("cli/.history.json")?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rejected = dispatch(parse_args(collection_test_args(["wave", "collection", "delete", "--name", "root", "--dir", "cli", "--json"])))
+        assert rejected == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("invalid_params")
+        assert std.sys.Fs.read_text("cli/scene.json")? == scene_before
+        assert std.sys.Fs.read_text("cli/.history.json")? == history_before
+    }
+}

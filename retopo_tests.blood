@@ -1,0 +1,128 @@
+namespace blender
+
+fn retopo_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn retopo_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add_material(Material {
+        name: "old"
+        base_color: "#ff6038"
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha: 1.0
+    })?
+    let transform = default_transform()
+    transform.pos = Vec3 { x: 2.0, y: 0.0, z: 0.0 }
+    s.add(Node {
+        name: "source"
+        parent: .None
+        transform
+        mesh: cube(2.0)?
+        material: .Some("old")
+    })?
+    s
+}
+
+test "retopology preserves source transform material and compact config" {
+    let first = wave_apply(retopo_test_scene()?, "retopo", "set", "low", retopo_test_data("{\"target\":\"source\",\"resolution\":4}")?)?
+    let second = wave_apply(retopo_test_scene()?, "retopo", "set", "low", retopo_test_data("{\"target\":\"source\",\"resolution\":4}")?)?
+    assert scene_to_json(first.scene) == scene_to_json(second.scene)
+    assert first.scene.nodes.len() == 2
+    assert first.scene.nodes[0].mesh.triangle_count() == 12u64
+    let generated = first.scene.nodes[1].clone()
+    assert generated.generated
+    assert generated.transform.pos.x == 2.0
+    assert generated.material == .Some("old")
+    let extension = first.scene.extensions[0].clone()
+    let output_value = extension.data.get_view("output_triangles") ?? std.json.Value.Null
+    let output = output_value.as_u64() ?? 0u64
+    assert output == generated.mesh.triangle_count()
+    let encoded = scene_to_json(first.scene)
+    let restored = scene_from_json(encoded.clone())?
+    assert restored.nodes.len() == 1
+    let prepared = wave_prepare_scene(restored, 0)?
+    assert prepared.nodes.len() == 2
+    assert prepared.nodes[1].mesh.triangle_count() == generated.mesh.triangle_count()
+    assert scene_to_json(prepared) == encoded
+}
+
+test "retopology decimation reduces triangles and smoothing is deterministic" {
+    let full = wave_apply(retopo_test_scene()?, "retopo", "set", "low", retopo_test_data("{\"target\":\"source\",\"resolution\":6,\"ratio\":1}")?)?
+    let reduced = wave_apply(retopo_test_scene()?, "retopo", "set", "low", retopo_test_data("{\"target\":\"source\",\"resolution\":6,\"ratio\":0.25}")?)?
+    assert reduced.scene.nodes[1].mesh.triangle_count() < full.scene.nodes[1].mesh.triangle_count()
+    let smooth_a = wave_apply(retopo_test_scene()?, "retopo", "set", "low", retopo_test_data("{\"target\":\"source\",\"resolution\":6,\"smooth\":0.5}")?)?
+    let smooth_b = wave_apply(retopo_test_scene()?, "retopo", "set", "low", retopo_test_data("{\"target\":\"source\",\"resolution\":6,\"smooth\":0.5}")?)?
+    assert smooth_a.scene.nodes[1].mesh.triangle_count() == smooth_b.scene.nodes[1].mesh.triangle_count()
+    let different = false
+    for i in 0..smooth_a.scene.nodes[1].mesh.positions.len() {
+        if smooth_a.scene.nodes[1].mesh.positions[i].x.to_bits() != full.scene.nodes[1].mesh.positions[i].x.to_bits() {
+            different = true
+        }
+        assert smooth_a.scene.nodes[1].mesh.positions[i].x.to_bits() == smooth_b.scene.nodes[1].mesh.positions[i].x.to_bits()
+    }
+    assert different
+}
+
+test "retopology validation is atomic and delete preserves source" {
+    let s = retopo_test_scene()?
+    let missing: Option<WaveOutcome> = try { wave_apply(s.clone(), "retopo", "set", "low", retopo_test_data("{\"target\":\"ghost\"}")?)? }
+    assert missing.is_none()
+    let resolution: Option<WaveOutcome> = try { wave_apply(s.clone(), "retopo", "set", "low", retopo_test_data("{\"target\":\"source\",\"resolution\":2}")?)? }
+    assert resolution.is_none()
+    let conflict: Option<WaveOutcome> = try { wave_apply(s.clone(), "retopo", "set", "source", retopo_test_data("{\"target\":\"source\"}")?)? }
+    assert conflict.is_none()
+    assert s.nodes.len() == 1
+    assert s.extensions.is_empty()
+    let configured = wave_apply(s, "retopo", "set", "low", retopo_test_data("{\"target\":\"source\",\"resolution\":4}")?)?
+    let deleted = wave_apply(configured.scene, "retopo", "delete", "low", std.json.Value.Null)?
+    assert deleted.scene.nodes.len() == 1
+    assert deleted.scene.nodes[0].name == "source"
+    assert deleted.scene.extensions.is_empty()
+}
+
+test "retopology offset persists across regeneration" {
+    let configured = wave_apply(retopo_test_scene()?, "retopo", "set", "low", retopo_test_data("{\"target\":\"source\",\"resolution\":4,\"offset\":[-2,0,0]}")?)?
+    assert configured.scene.nodes[1].transform.pos.x == 0.0
+    let restored = scene_from_json(scene_to_json(configured.scene))?
+    let prepared = wave_prepare_scene(restored, 0)?
+    assert prepared.nodes[1].transform.pos.x == 0.0
+}
+
+test "retopology render is deterministic and differs from dense source" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "source", parent: .None, transform: default_transform(), mesh: sphere(1.0, 24u32, 12u32)?, material: .None })?
+    let configured = wave_apply(s.clone(), "retopo", "set", "low", retopo_test_data("{\"target\":\"source\",\"resolution\":4,\"ratio\":0.5}")?)?
+    let camera = perspective_camera_for_scene(s, 64u32, 64u32)?
+    let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+    let options = legacy_options(false, 1u32)
+    let plain = render_camera_png(s, request, 64u32, 64u32, options)?
+    let first = render_camera_png(configured.scene.clone(), request, 64u32, 64u32, options)?
+    let second = render_camera_png(configured.scene, request, 64u32, 64u32, options)?
+    assert first == second
+    assert first != plain
+}
+
+test "retopology JSON-RPC regenerates on load and rejects atomically" {
+    provide { std.sys.MemFs } {
+        let add = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"add\",\"params\":{\"kind\":\"cube\",\"name\":\"source\"}}", ".", DEFAULT_MAX_TRIS)
+        assert add.contains("\"ok\":true")
+        let set = handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wave\",\"params\":{\"feature\":\"retopo\",\"action\":\"set\",\"name\":\"low\",\"data\":{\"target\":\"source\",\"resolution\":4}}}", ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        let compact = scene_from_json(std.sys.Fs.read_text(scene_path("."))?)?
+        assert compact.nodes.len() == 1
+        let inspect = handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"inspect\",\"params\":{}}", ".", DEFAULT_MAX_TRIS)
+        assert inspect.contains("low")
+        let listed = handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"wave\",\"params\":{\"feature\":\"retopo\",\"action\":\"list\"}}", ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("source_triangles")
+        assert listed.contains("output_triangles")
+        let before = std.sys.Fs.read_text(scene_path("."))?
+        let rejected = handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"wave\",\"params\":{\"feature\":\"retopo\",\"action\":\"set\",\"name\":\"bad\",\"data\":{\"target\":\"ghost\"}}}", ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false")
+        assert std.sys.Fs.read_text(scene_path("."))? == before
+        let deleted = handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"wave\",\"params\":{\"feature\":\"retopo\",\"action\":\"delete\",\"name\":\"low\"}}", ".", DEFAULT_MAX_TRIS)
+        assert deleted.contains("\"ok\":true")
+    }
+}

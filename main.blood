@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op import light particle rig physics inspect snapshot rollback keyframe render render-frame export serve proof-scene"
+const VERBS: str = "new add op import light particle rig physics wave inspect snapshot rollback keyframe render render-layers sequence-render grease-render asset-index collab plugin perf-render render-frame export serve proof-scene"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -167,7 +167,7 @@ fn cli_tone_map_option(o: Options, fallback: ToneMap) -> Option<ToneMap> {
 /// dozen flags, and an old v1/v2 document that has no block falls back to the
 /// legacy defaults exactly as before. An explicit CLI key still wins over the
 /// scene, so a caller can always override one knob for one render.
-fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Option<RenderOptions> {
+fn cli_render_options_default(o: Options, scene_settings: Option<SceneSettings>, path_default: Option<bool>) -> Option<RenderOptions> {
     let defaults = default_render_options()
     let scene_defaults = if scene_settings is .Some(s) {
         settings_to_render_options(s, defaults.shadows, defaults.ssaa)
@@ -181,6 +181,9 @@ fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Opti
         cli_bool_option(o, "night", false)
     } ?? { return .None }
     let base = if preset { quality_render_options() } else { scene_defaults }
+    if path_default is .Some(value) {
+        base.path_tracing = value
+    }
     let shadows = cli_bool_option(o, "shadows", base.shadows) ?? { return .None }
     let ssaa = cli_ssaa_option(o, base.ssaa) ?? { return .None }
     let legacy = cli_bool_option(o, "legacy_lighting", base.legacy_lighting) ?? { return .None }
@@ -218,6 +221,10 @@ fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Opti
         ShadingError.Invalid { .. } => return .None,
     }
     .Some(options)
+}
+
+fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Option<RenderOptions> {
+    cli_render_options_default(o, scene_settings, .None)
 }
 
 /// Render options with only `shadows` and `ssaa` set, every quality knob at its
@@ -325,7 +332,10 @@ fn load_scene(dir: str, max_tris: u64) -> Scene needs { std.sys.Fs } fails { Sce
         return Scene.new(max_tris)
     }
     let text = std.sys.Fs.read_text(path)?
-    scene_from_json(text)?
+    let loaded = scene_from_json(text)?
+    wave_prepare_scene_unconstrained(loaded, 0) catch {
+        _ => fail .NotFound { name: "invalid wave extension" },
+    }
 }
 
 fn load_scene_ok(dir: str, max_tris: u64) -> Option<Scene> needs { std.sys.Fs } {
@@ -605,11 +615,11 @@ fn run_import(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         cli.opts.get("file") ?? ""
     }
     if path.is_empty() {
-        return fail_with(.Usage, "import needs a path: import <file> [--name N] [--format obj|fbx|usd|usda|blend]", cli.json, "null")
+        return fail_with(.Usage, "import needs a path: import <file> [--name N] [--format obj|ply|stl|gltf|fbx|usd|usda|blend]", cli.json, "null")
     }
     let name = cli.opts.get("name") ?? obj_default_name(path)
     let format = parse_import_format(path, cli.opts.get("format")) ?? {
-        return fail_with(.Usage, "import format must be obj, fbx, usd, usda or blend", cli.json, "null")
+        return fail_with(.Usage, "import format must be obj, ply, stl, gltf, fbx, usd, usda or blend", cli.json, "null")
     }
     if format != ImportFormat.Obj {
         return run_import_interop(cli, path, name, format)
@@ -796,7 +806,10 @@ pub fn cli_camera_request(cli: Cli, s: Scene, width: u32, height: u32) -> Option
 /// mapping behave identically. A mesh fault is folded into `CameraError` with an
 /// explicit message so callers have exactly one error type to handle.
 pub fn render_camera_png_frame(move s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions, frame: u64) -> Vec<u8> fails { CameraError } {
-    let expanded = particle_render_scene(move s, frame) catch {
+    let prepared = wave_prepare_scene(move s, frame) catch {
+        error => fail camera_invalid(wave_error_message(error)),
+    }
+    let expanded = particle_render_scene(move prepared, frame) catch {
         error => fail camera_invalid(particle_error_message(error)),
     }
     let png: Option<Vec<u8>> = try {
@@ -882,6 +895,232 @@ fn run_proof_scene(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with("{\"written\":\"$escaped_out\",\"objects\":$objects}", cli.json, summary_json(s))
 }
 
+fn run_sequence(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = cli.opts.get("data") ?? {
+        return fail_with(.Usage, "sequence-render requires --data with fps, frame range and clips", cli.json, "null")
+    }
+    let data = wave_json_value(text) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let config = sequence_parse(data) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let out = cli.opts.get("out") ?? "sequence"
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let options = cli_render_options(cli.opts, Option<SceneSettings>.Some(s.settings.clone())) ?? {
+        return fail_with(.Usage, "invalid sequence-render options", cli.json, "null")
+    }
+    let request = cli_camera_request(cli, s, config.width, config.height) catch {
+        CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
+    } ?? {
+        return fail_with(.Usage, CAMERA_ERROR, cli.json, "null")
+    }
+    let textured = texture_load_scene(s.clone(), cli.dir) catch {
+        error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+    }
+    let options = hdri_render_options(textured, cli.dir, options) catch {
+        error => return fail_with(.InvalidScene, wave_error_message(error), cli.json, "null"),
+    }
+    let result = sequence_render(textured, config, request, options, cli.dir, out) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    sequence_write(result) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    ok_with(result.manifest, cli.json, summary_json(s))
+}
+
+fn run_grease(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = cli.opts.get("data") ?? {
+        return fail_with(.Usage, "grease-render requires --data with frame range and strokes", cli.json, "null")
+    }
+    let data = wave_json_value(text) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let config = grease_parse(data) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let out = cli.opts.get("out") ?? "grease"
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let options = cli_render_options(cli.opts, Option<SceneSettings>.Some(s.settings.clone())) ?? {
+        return fail_with(.Usage, "invalid grease-render options", cli.json, "null")
+    }
+    let request = cli_camera_request(cli, s, config.width, config.height) catch {
+        CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
+    } ?? {
+        return fail_with(.Usage, CAMERA_ERROR, cli.json, "null")
+    }
+    let textured = if config.scene {
+        texture_load_scene(s.clone(), cli.dir) catch {
+            error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+        }
+    } else {
+        s.clone()
+    }
+    let options = if config.scene {
+        hdri_render_options(textured, cli.dir, options) catch {
+            error => return fail_with(.InvalidScene, wave_error_message(error), cli.json, "null"),
+        }
+    } else {
+        options
+    }
+    let result = grease_render(textured, config, request, options, cli.dir, out) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    grease_write(result) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    ok_with(result.manifest, cli.json, summary_json(s))
+}
+
+fn run_asset_index(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = cli.opts.get("data") ?? {
+        return fail_with(.Usage, "asset-index requires --data with optional root, out, recursive, width and height", cli.json, "null")
+    }
+    let data = wave_json_value(text) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let config = asset_parse(data) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let result = asset_index(config, cli.dir) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    asset_write(result, cli.dir) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    ok_with(result.index, cli.json, "null")
+}
+
+fn run_collab(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = cli.opts.get("data") ?? {
+        return fail_with(.Usage, "collab requires --data with action publish, sync or status", cli.json, "null")
+    }
+    let data = wave_json_value(text) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let config = collab_parse(data) catch {
+        error => return fail_with(error.kind, error.message, cli.json, "null"),
+    }
+    let result = collab_execute(config, cli.dir, cli.max_tris) catch {
+        error => return fail_with(error.kind, error.message, cli.json, "null"),
+    }
+    ok_with(result, cli.json, "null")
+}
+
+fn run_plugin(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = cli.opts.get("data") ?? {
+        return fail_with(.Usage, "plugin requires --data with action install, list, enable, disable, remove or invoke", cli.json, "null")
+    }
+    let data = wave_json_value(text) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let config = plugin_parse(data) catch {
+        error => return fail_with(error.kind, error.message, cli.json, "null"),
+    }
+    let outcome = plugin_execute(config, cli.dir, cli.max_tris) catch {
+        error => return fail_with(error.kind, error.message, cli.json, "null"),
+    }
+    if outcome.raw_envelope {
+        let delivered = false
+        let _reported = try {
+            emit(outcome.data)?
+            delivered = true
+        } catch {
+            std.sys.IoError { .. } => {},
+        }
+        if !delivered {
+            return ErrorKind.exit_code(.Io)
+        }
+        return if outcome.ok { 0u8 } else { 1u8 }
+    }
+    ok_with(outcome.data, cli.json, "null")
+}
+
+fn run_render_layers(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = cli.opts.get("data") ?? {
+        return fail_with(.Usage, "render-layers requires --data with layers and optional composite", cli.json, "null")
+    }
+    let data = wave_json_value(text) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let config = layers_parse(data) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let out = cli.opts.get("out") ?? "layers"
+    let width = cli.opts.uint("width", 512).to_u32()
+    let height = cli.opts.uint("height", 512).to_u32()
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let options = cli_render_options(cli.opts, Option<SceneSettings>.Some(s.settings.clone())) ?? {
+        return fail_with(.Usage, "invalid render-layers options", cli.json, "null")
+    }
+    let request = cli_camera_request(cli, s, width, height) catch {
+        CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
+    } ?? {
+        return fail_with(.Usage, CAMERA_ERROR, cli.json, "null")
+    }
+    let textured = texture_load_scene(s.clone(), cli.dir) catch {
+        error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+    }
+    let options = hdri_render_options(textured, cli.dir, options) catch {
+        error => return fail_with(.InvalidScene, wave_error_message(error), cli.json, "null"),
+    }
+    let outputs = layers_render(textured, config, request, width, height, options, out) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    layers_write(outputs) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    ok_with(layers_result_json(config, outputs, width, height), cli.json, summary_json(s))
+}
+
+fn run_perf(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = cli.opts.get("data") ?? "{}"
+    let data = wave_json_value(text) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let config = perf_parse(data) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let out = cli.opts.get("out") ?? "perf.png"
+    let width = cli.opts.uint("width", 256).to_u32()
+    let height = cli.opts.uint("height", 256).to_u32()
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let options = cli_render_options_default(cli.opts, Option<SceneSettings>.Some(s.settings.clone()), Option<bool>.Some(true)) ?? {
+        return fail_with(.Usage, "invalid perf-render options", cli.json, "null")
+    }
+    let request = cli_camera_request(cli, s, width, height) catch {
+        CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
+    } ?? {
+        return fail_with(.Usage, CAMERA_ERROR, cli.json, "null")
+    }
+    let textured = texture_load_scene(s.clone(), cli.dir) catch {
+        error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+    }
+    let options = hdri_render_options(textured, cli.dir, options) catch {
+        error => return fail_with(.InvalidScene, wave_error_message(error), cli.json, "null"),
+    }
+    let result = perf_render(textured, request, width, height, options, config) catch {
+        CameraError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+    }
+    make_parent_dirs(out) catch {
+        _ => return fail_with(.Io, "could not create parent directory for '$out'", cli.json, "null")
+    }
+    std.sys.Fs.write(out, result.png) catch {
+        _ => return fail_with(.Io, "could not write '$out'", cli.json, "null")
+    }
+    let escaped_out = json_escape(out)
+    ok_with("{\"rendered\":\"$escaped_out\",\"stats\":${result.stats_json}}", cli.json, summary_json(s))
+}
+
 fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let out = cli.opts.get("out") ?? "render.png"
     let width = cli.opts.uint("width", 512).to_u32()
@@ -902,6 +1141,9 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let textured = texture_load_scene(s.clone(), cli.dir) catch {
         error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+    }
+    let options = hdri_render_options(textured, cli.dir, options) catch {
+        error => return fail_with(.InvalidScene, wave_error_message(error), cli.json, "null"),
     }
     let png = render_camera_png(textured, request, width, height, options) catch {
         CameraError.Invalid { message } => return fail_with(.InvalidScene, message, cli.json, "null"),
@@ -1083,6 +1325,9 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let textured = texture_load_scene(s.clone(), cli.dir) catch {
         error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
     }
+    let options = hdri_render_options(textured, cli.dir, options) catch {
+        error => return fail_with(.InvalidScene, wave_error_message(error), cli.json, "null"),
+    }
     let png = motion_render_camera_png(textured, frame, request, width, height, options) catch {
         MotionError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         MotionError.NotFound { message } => return fail_with(.NotFound, message, cli.json, "null"),
@@ -1257,6 +1502,15 @@ fn boolean_resolution(o: Options) -> Option<u32> {
     .Some(value.to_u32())
 }
 
+fn weld_epsilon(o: Options) -> Option<f64> {
+    let text = o.get("epsilon") ?? "0.000001"
+    let value = std.num.parse_f64(text.trim()) ?? { return .None }
+    if !std.f64.is_finite(value) || value < 0.0 || value > 1_000_000.0 {
+        return .None
+    }
+    .Some(value)
+}
+
 @derive(Show) pub enum TransformError {
     Invalid { message: str },
 }
@@ -1271,6 +1525,69 @@ fn transform_vec3_option(o: Options, key: str, fallback: Vec3) -> Vec3 fails { T
     fallback
 }
 
+fn proportional_request(o: Options, mesh: IndexedMesh) -> ProportionalRequest fails { ModelError, TransformError } {
+    let bounds = mesh.aabb()
+    let default_center = bounds.min.add(bounds.max).scale(0.5)
+    let radius = cli_number_option(o, "radius", 1.0) ?? {
+        fail model_invalid("proportional radius must be a finite number")
+    }
+    ProportionalRequest {
+        delta: Transform {
+            pos: transform_vec3_option(o, "pos", zero3())?
+            rot_deg: transform_vec3_option(o, "rot", zero3())?
+            scale: transform_vec3_option(o, "scale", one3())?
+        }
+        center: transform_vec3_option(o, "center", default_center)?
+        radius
+        falloff: o.get("falloff") ?? "smoothstep"
+    }
+}
+
+fn snap_target_mesh(s: Scene, name: str, mode: str) -> IndexedMesh fails { SceneError, ModelError } {
+    if mode == "grid" {
+        return IndexedMesh.empty()
+    }
+    if name.is_empty() {
+        fail model_invalid("snap vertex, edge and face modes require snap_target")
+    }
+    let index = s.find(name.clone()) ?? {
+        fail .NotFound { name: name.clone() }
+    }
+    s.nodes[index].mesh.clone()
+}
+
+fn snap_grid(o: Options) -> f64 fails { ModelError } {
+    cli_number_option(o, "grid", 1.0) ?? {
+        fail model_invalid("snap grid must be a finite number")
+    }
+}
+
+fn snap_absolute_transform(s: Scene, requested: Transform, center: Vec3, o: Options) -> Transform fails { SceneError, ModelError } {
+    let mode = o.get("snap") ?? ""
+    if mode.is_empty() {
+        return requested
+    }
+    let target_mesh = snap_target_mesh(s, o.get("snap_target") ?? "", mode)?
+    let anchor = Mat4.from_trs(requested).transform_point(center)
+    let snapped = proportional_snap_point(target_mesh, anchor, mode, snap_grid(o)?)?
+    let adjusted = requested
+    adjusted.pos = requested.pos.add(snapped.sub(anchor))
+    adjusted
+}
+
+fn snap_proportional_request(s: Scene, request: ProportionalRequest, o: Options) -> ProportionalRequest fails { SceneError, ModelError } {
+    let mode = o.get("snap") ?? ""
+    if mode.is_empty() {
+        return request.clone()
+    }
+    let target_mesh = snap_target_mesh(s, o.get("snap_target") ?? "", mode)?
+    let anchor = request.center.add(request.delta.pos)
+    let snapped = proportional_snap_point(target_mesh, anchor, mode, snap_grid(o)?)?
+    let adjusted = request.clone()
+    adjusted.delta.pos = request.delta.pos.add(snapped.sub(anchor))
+    adjusted
+}
+
 // Apply one operation to the named object, replacing its mesh in place.
 fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError, MaterialError, BooleanError, ModelError, TransformError } {
     let index = s.find(target) ?? {
@@ -1281,13 +1598,20 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         apply_material_patch(mut s, index, patch)?
         return s
     }
-    if op == "transform" {
+    let proportional_flag = cli_bool_option(o, "proportional", false) ?? {
+        fail model_invalid("proportional expects a boolean")
+    }
+    let proportional_edit = op == "proportional" || proportional_flag
+    if op == "transform" && !proportional_edit {
         let current = s.nodes[index].transform
-        s.nodes[index].transform = Transform {
+        let requested = Transform {
             pos: transform_vec3_option(o, "pos", current.pos)?
             rot_deg: transform_vec3_option(o, "rot", current.rot_deg)?
             scale: transform_vec3_option(o, "scale", current.scale)?
         }
+        let center = transform_vec3_option(o, "center", zero3())?
+        let snapped = snap_absolute_transform(s, requested, center, o)?
+        s.nodes[index].transform = snapped
         return s
     }
     if op == "boolean" {
@@ -1304,9 +1628,26 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         }
         return apply_to_scene(s, target, other, operation, resolution)?
     }
+    let snap_mode = o.get("snap") ?? ""
+    if !snap_mode.is_empty() && op != "transform" && op != "proportional" && !proportional_flag {
+        fail model_invalid("snap requires transform, proportional, or proportional-enabled modelling op")
+    }
     let node = s.nodes[index]
     let local = node.mesh
-    let updated = if op == "extrude" {
+    let updated = if op == "proportional" || (op == "transform" && proportional_edit) {
+        let request = proportional_request(o, local.clone())?
+        let request = snap_proportional_request(s, request, o)?
+        proportional_apply(local, request)?.0
+    } else if op == "weld" {
+        let epsilon = weld_epsilon(o) ?? {
+            fail model_invalid("weld epsilon must be a finite number between 0 and 1000000")
+        }
+        weld_mesh(local, epsilon)?
+    } else if op == "fill_holes" {
+        fill_holes(local)?
+    } else if op == "uv" {
+        project_uvs(local, o.get("mode") ?? "box", o.get("axis") ?? "z")?
+    } else if op == "extrude" {
         extrude(local, o.num("distance", 0.1))?
     } else if op == "solidify" {
         extrude(local, o.num("thickness", 0.1))?
@@ -1325,6 +1666,13 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
     } else {
         fail model_invalid("unknown mesh operation '$op'")
     }
+    let updated = if proportional_flag && op != "transform" && op != "proportional" {
+        let request = proportional_request(o, updated.clone())?
+        let request = snap_proportional_request(s, request, o)?
+        proportional_apply(updated, request)?.0
+    } else {
+        updated
+    }
     let replaced = Node {
         name: node.name.clone()
         parent: node.parent.clone()
@@ -1334,9 +1682,15 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         keyframes: node.keyframes.clone()
         easing: node.easing.clone()
         loop_mode: node.loop_mode.clone()
+        emission_scale: node.emission_scale
+        metallic_override: node.metallic_override
+        roughness_override: node.roughness_override
+        alpha_override: node.alpha_override
         bones: node.bones.clone()
         skin: node.skin.clone()
         pose_keyframes: node.pose_keyframes.clone()
+        generated: node.generated
+        layer_hidden: node.layer_hidden
     }
     s.nodes[index] = replaced
     s
@@ -1565,9 +1919,9 @@ fn run_op(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let target = cli.positional[1].clone()
     let op = cli.positional[2].clone()
-    let known = op == "transform" || op == "extrude" || op == "solidify" || op == "subdivide" || op == "subsurface" || op == "decimate" || op == "knife" || op == "loopcut" || op == "bevel" || op == "material" || op == "color" || op == "boolean"
+    let known = op == "transform" || op == "proportional" || op == "extrude" || op == "solidify" || op == "subdivide" || op == "subsurface" || op == "decimate" || op == "knife" || op == "loopcut" || op == "bevel" || op == "material" || op == "color" || op == "boolean" || op == "weld" || op == "fill_holes" || op == "uv"
     if !known {
-        return fail_with(.Usage, "unknown operation '$op'. expected transform, extrude, solidify, subdivide, subsurface, decimate, knife, loopcut, bevel, material, color or boolean", cli.json, "null")
+        return fail_with(.Usage, "unknown operation '$op'. expected transform, proportional, extrude, solidify, subdivide, subsurface, decimate, knife, loopcut, bevel, material, color, boolean, weld, fill_holes or uv", cli.json, "null")
     }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
@@ -1634,6 +1988,47 @@ fn run_rollback(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with("{\"restored\":\"$name\"}", cli.json, summary_json(restored))
 }
 
+fn run_wave(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 2 || cli.positional.len() > 3 {
+        return fail_with(.Usage, "wave expects <feature> [set|list|delete] and optional --name/--data or feature options", cli.json, "null")
+    }
+    let feature = cli.positional[1].clone()
+    let action = if cli.positional.len() == 3 { cli.positional[2].clone() } else { "list" }
+    let default_name = if action == "list" { "" } else { feature.clone() }
+    let name = cli.opts.get("name") ?? default_name
+    let data = wave_options_data(cli.opts) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let before = scene_to_json(s)
+    let prepared = if feature == "paint" && action == "set" {
+        texture_load_scene(s, cli.dir) catch {
+            error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+        }
+    } else {
+        s
+    }
+    let outcome = wave_apply(move prepared, feature, action, name, data) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    if outcome.changed && feature == "paint" && action == "set" {
+        paint_write(cli.dir, outcome.scene.clone(), name) catch {
+            error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+        }
+    }
+    if outcome.changed && feature == "hdri" && action == "set" {
+        let _ = hdri_render_options(outcome.scene, cli.dir, default_render_options()) catch {
+            error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+        }
+    }
+    if outcome.changed && !commit_scene_ok(cli.dir, move before, outcome.scene.clone()) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    ok_with(outcome.result, cli.json, summary_json(outcome.scene))
+}
+
 fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if cli.positional.len() == 0 {
         return fail_with(.Usage, "no verb given. verbs: $VERBS", cli.json, "null")
@@ -1651,6 +2046,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_physics(cli)
     } else if verb == "particle" {
         run_particle(cli)
+    } else if verb == "wave" {
+        run_wave(cli)
     } else if verb == "inspect" {
         run_inspect(cli)
     } else if verb == "export" {
@@ -1665,6 +2062,20 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_rollback(cli)
     } else if verb == "render" {
         run_render(cli)
+    } else if verb == "perf-render" {
+        run_perf(cli)
+    } else if verb == "render-layers" {
+        run_render_layers(cli)
+    } else if verb == "sequence-render" {
+        run_sequence(cli)
+    } else if verb == "grease-render" {
+        run_grease(cli)
+    } else if verb == "asset-index" {
+        run_asset_index(cli)
+    } else if verb == "collab" {
+        run_collab(cli)
+    } else if verb == "plugin" {
+        run_plugin(cli)
     } else if verb == "keyframe" {
         run_keyframe(cli)
     } else if verb == "render-frame" {

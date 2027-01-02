@@ -1,0 +1,150 @@
+namespace blender
+
+fn fog_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn fog_test_pixels() -> Vec<u8> {
+    let pixels = Vec.filled<u8>(4u64 * 3u64 * 4u64, 255u8)
+    for i in 0..12u64 {
+        pixels[i * 4] = 10u8
+        pixels[i * 4 + 1] = 20u8
+        pixels[i * 4 + 2] = 30u8
+        pixels[i * 4 + 3] = 173u8
+    }
+    pixels
+}
+
+fn fog_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node {
+        name: "cube"
+        parent: .None
+        transform: default_transform()
+        mesh: cube(2.0)?
+        material: .None
+    })?
+    s
+}
+
+test "fog extensions are absent by default and legacy scene bytes round trip" {
+    let s = fog_test_scene()?
+    let encoded = scene_to_json(s)
+    assert !encoded.contains("\"extensions\"")
+    let restored = scene_from_json(encoded.clone())?
+    assert restored.extensions.is_empty()
+    assert scene_to_json(restored) == encoded
+}
+
+test "fog set canonicalizes data and survives scene JSON round trip" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let outcome = wave_apply(s, "fog", "set", "main", fog_test_data("{\"color\":\"#AEC9DF\",\"end\":1.25,\"density\":0.5,\"start\":0.15,\"anisotropy\":0.0}")?)?
+    assert outcome.changed
+    assert outcome.scene.extensions.len() == 1
+    let encoded = scene_to_json(outcome.scene)
+    assert encoded.contains("\"feature\":\"fog\"")
+    assert encoded.contains("\"density\":0.5")
+    let restored = scene_from_json(encoded.clone())?
+    assert wave_find(restored, "fog", "main") == .Some(0u64)
+    assert scene_to_json(restored) == encoded
+}
+
+test "fog validation is atomic and names invalid ranges" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let density: Option<WaveOutcome> = try { wave_apply(s.clone(), "fog", "set", "main", fog_test_data("{\"density\":4.1}")?)? }
+    assert density.is_none()
+    let range: Option<WaveOutcome> = try { wave_apply(s.clone(), "fog", "set", "main", fog_test_data("{\"start\":1.0,\"end\":1.0}")?)? }
+    assert range.is_none()
+    let color: Option<WaveOutcome> = try { wave_apply(s.clone(), "fog", "set", "main", fog_test_data("{\"color\":\"blue\"}")?)? }
+    assert color.is_none()
+    let name: Option<WaveOutcome> = try { wave_apply(s.clone(), "fog", "set", "bad name", fog_test_data("{}")?)? }
+    assert name.is_none()
+    assert s.extensions.is_empty()
+}
+
+test "fog list and delete address only the requested extension" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let first = wave_apply(s, "fog", "set", "near", fog_test_data("{\"density\":0.2}")?)?
+    let second = wave_apply(first.scene, "fog", "set", "far", fog_test_data("{\"density\":0.8}")?)?
+    let listed = wave_apply(second.scene.clone(), "fog", "list", "", std.json.Value.Null)?
+    assert !listed.changed
+    assert listed.result.contains("near")
+    assert listed.result.contains("far")
+    let deleted = wave_apply(second.scene, "fog", "delete", "near", std.json.Value.Null)?
+    assert deleted.changed
+    assert wave_find(deleted.scene, "fog", "near").is_none()
+    assert wave_find(deleted.scene, "fog", "far") == .Some(0u64)
+}
+
+test "fog CLI data is canonical regardless of option order" {
+    let first = Options.new()
+    let _ = first.keys.push("density")
+    let _ = first.values.push("0.5")
+    let _ = first.keys.push("color")
+    let _ = first.values.push("#aec9df")
+    let second = Options.new()
+    let _ = second.keys.push("color")
+    let _ = second.values.push("#aec9df")
+    let _ = second.keys.push("density")
+    let _ = second.values.push("0.5")
+    assert std.json.encode(wave_options_data(first)?) == std.json.encode(wave_options_data(second)?)
+    let zero = Options.new()
+    let _ = zero.keys.push("density")
+    let _ = zero.values.push("0")
+    let _ = zero.keys.push("start")
+    let _ = zero.values.push("0")
+    let zero_data = wave_options_data(zero)?
+    assert wave_number(zero_data, "density", -1.0)? == 0.0
+    assert wave_number(zero_data, "start", -1.0)? == 0.0
+    let invalid = Options.new()
+    let _ = invalid.keys.push("data")
+    let _ = invalid.values.push("{bad json")
+    let rejected: Option<std.json.Value> = try { wave_options_data(invalid)? }
+    assert rejected.is_none()
+}
+
+test "fog postprocess is deterministic preserves alpha and zero density bypasses" {
+    let pixels = fog_test_pixels()
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    assert wave_postprocess(s.extensions.clone(), pixels.clone(), 4u32, 3u32)? == pixels
+    let configured = wave_apply(s, "fog", "set", "main", fog_test_data("{\"density\":0.8,\"start\":0.0,\"end\":1.0}")? )?
+    let first = wave_postprocess(configured.scene.extensions.clone(), pixels.clone(), 4u32, 3u32)?
+    let second = wave_postprocess(configured.scene.extensions.clone(), pixels.clone(), 4u32, 3u32)?
+    assert first == second
+    assert first != pixels
+    for i in 0..12u64 {
+        assert first[i * 4 + 3] == 173u8
+    }
+    let disabled = wave_apply(configured.scene, "fog", "set", "main", fog_test_data("{\"density\":0}")?)?
+    assert wave_postprocess(disabled.scene.extensions.clone(), pixels.clone(), 4u32, 3u32)? == pixels
+}
+
+test "fog render is byte-identical on repeat and differs from unfogged render" {
+    let s = fog_test_scene()?
+    let configured = wave_apply(s.clone(), "fog", "set", "main", fog_test_data("{\"density\":1.2,\"start\":0.1,\"end\":1.1}")? )?
+    let camera = perspective_camera_for_scene(s, 32u32, 32u32)?
+    let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+    let options = legacy_options(false, 1u32)
+    let plain = render_camera_png(s.clone(), request, 32u32, 32u32, options)?
+    let first = render_camera_png(configured.scene.clone(), request, 32u32, 32u32, options)?
+    let second = render_camera_png(configured.scene, request, 32u32, 32u32, options)?
+    assert first == second
+    assert first != plain
+}
+
+test "wave JSON-RPC sets lists rejects atomically and deletes fog" {
+    provide { std.sys.MemFs } {
+        let set = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"wave\",\"params\":{\"feature\":\"fog\",\"action\":\"set\",\"name\":\"main\",\"data\":{\"density\":0.5}}}", ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        let listed = handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wave\",\"params\":{\"feature\":\"fog\",\"action\":\"list\"}}", ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("main")
+        let before = std.sys.Fs.read_text(scene_path("."))?
+        let rejected = handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"wave\",\"params\":{\"feature\":\"fog\",\"action\":\"set\",\"name\":\"main\",\"data\":{\"density\":9}}}", ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false")
+        assert rejected.contains("between 0 and 4")
+        let after = std.sys.Fs.read_text(scene_path("."))?
+        assert after == before
+        let deleted = handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"wave\",\"params\":{\"feature\":\"fog\",\"action\":\"delete\",\"name\":\"main\"}}", ".", DEFAULT_MAX_TRIS)
+        assert deleted.contains("\"ok\":true")
+    }
+}

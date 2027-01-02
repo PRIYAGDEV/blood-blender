@@ -1,0 +1,532 @@
+namespace blender
+
+pub struct PluginError {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+pub struct PluginAction {
+    pub name: str
+    pub method: str
+    pub permission: str
+    pub params: std.json.Value
+    pub allow: Vec<str>
+}
+
+pub struct PluginManifest {
+    pub name: str
+    pub version: str
+    pub description: str
+    pub permissions: Vec<str>
+    pub actions: Vec<PluginAction>
+}
+
+pub struct PluginRecord {
+    pub manifest: PluginManifest
+    pub enabled: bool
+}
+
+pub struct PluginRegistry {
+    pub plugins: Vec<PluginRecord>
+}
+
+pub struct PluginConfig {
+    pub action: str
+    pub name: str
+    pub manifest: str
+    pub action_name: str
+    pub input: std.json.Value
+}
+
+pub struct PluginOutcome {
+    pub data: str
+    pub raw_envelope: bool
+    pub ok: bool
+}
+
+fn plugin_error(kind: ErrorKind, message: str) -> PluginError {
+    PluginError { kind, message: message.clone() }
+}
+
+fn plugin_invalid(message: str) -> PluginError {
+    plugin_error(.InvalidParams, message)
+}
+
+fn plugin_string(data: std.json.Value, key: str, fallback: str) -> str fails { PluginError } {
+    if data.get_view(key) is .Some(value) {
+        let text = value.as_str() ?? {
+            fail plugin_invalid("plugin $key must be a string")
+        }
+        return text.clone()
+    }
+    fallback.clone()
+}
+
+fn plugin_bool(data: std.json.Value, key: str, fallback: bool) -> bool fails { PluginError } {
+    if data.get_view(key) is .Some(value) {
+        return value.as_bool() ?? { fail plugin_invalid("plugin $key must be a boolean") }
+    }
+    fallback
+}
+
+fn plugin_u64(data: std.json.Value, key: str, fallback: u64) -> u64 fails { PluginError } {
+    if data.get_view(key) is .Some(value) {
+        return value.as_u64() ?? { fail plugin_invalid("plugin $key must be a non-negative integer") }
+    }
+    fallback
+}
+
+fn plugin_json(text: str, label: str) -> std.json.Value fails { PluginError } {
+    std.json.decode<std.json.Value>(text) catch {
+        _ => fail plugin_invalid("could not parse $label as JSON")
+    }
+}
+
+fn plugin_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        let alpha = byte >= 65u8 && byte <= 90u8 || byte >= 97u8 && byte <= 122u8
+        let digit = byte >= 48u8 && byte <= 57u8
+        if !alpha && !digit && byte != 45u8 && byte != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn plugin_version(version: str) -> bool {
+    if version.is_empty() || version.len() > 32u64 {
+        return false
+    }
+    for i in 0..version.len() {
+        let byte = version.byte(i)
+        let digit = byte >= 48u8 && byte <= 57u8
+        if !digit && byte != 46u8 && byte != 45u8 && byte != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn plugin_permission(permission: str) -> bool {
+    permission == "scene.read" || permission == "scene.write" || permission == "render.write" || permission == "collab.write"
+}
+
+fn plugin_method_allowed(permission: str, method: str) -> bool {
+    if permission == "scene.read" {
+        return method == "inspect" || method == "scene_diff" || method == "history" || method == "keyframe_list" || method == "particle_list"
+    }
+    if permission == "scene.write" {
+        return method == "new" || method == "create_scene" || method == "scene_patch" || method == "auto_layout" || method == "undo" || method == "redo" || method == "add" || method == "op" || method == "import" || method == "keyframe" || method == "wave" || method == "particle" || method == "rig" || method == "physics" || method == "snapshot" || method == "rollback"
+    }
+    if permission == "render.write" {
+        return method == "render" || method == "render_frame" || method == "render-layers" || method == "render_layers" || method == "sequence_render" || method == "grease_render" || method == "asset_index" || method == "export" || method == "perf_render" || method == "perf-render"
+    }
+    permission == "collab.write" && method == "collab"
+}
+
+fn plugin_strings(value: std.json.Value, label: str, cap: u64) -> Vec<str> fails { PluginError } {
+    if !value.is_array() || value.len() == 0u64 || value.len() > cap {
+        fail plugin_invalid("plugin $label must contain between 1 and $cap entries")
+    }
+    let out = Vec.new<str>()
+    for i in 0..value.len() {
+        let item = value.at_view(i) ?? {
+            fail plugin_invalid("plugin $label entry is missing")
+        }
+        let text = item.as_str() ?? {
+            fail plugin_invalid("plugin $label entries must be strings")
+        }
+        for existing in out {
+            if existing == text {
+                fail plugin_invalid("plugin $label contains duplicate '$text'")
+            }
+        }
+        let _ = out.push(text.clone())
+    }
+    out
+}
+
+fn plugin_allow_list(value: std.json.Value) -> Vec<str> fails { PluginError } {
+    if value.is_array() && value.len() == 0u64 {
+        return Vec.new<str>()
+    }
+    plugin_strings(value, "allow", 16u64)?
+}
+
+pub fn plugin_parse_manifest(data: std.json.Value) -> PluginManifest fails { PluginError } {
+    if !data.is_object() || plugin_u64(data, "schema_version", 0u64)? != 1u64 {
+        fail plugin_invalid("plugin manifest requires schema_version 1")
+    }
+    let name = plugin_string(data, "name", "")?
+    let version = plugin_string(data, "version", "")?
+    let description = plugin_string(data, "description", "")?
+    if !plugin_name(name) || !plugin_version(version) || description.len() > 256u64 {
+        fail plugin_invalid("plugin manifest has an invalid name, version or description")
+    }
+    let permissions = plugin_strings(data.get_view("permissions") ?? std.json.Value.Null, "permissions", 4u64)?
+    for permission in permissions {
+        if !plugin_permission(permission) {
+            fail plugin_invalid("unknown plugin permission '$permission'")
+        }
+    }
+    let raw_actions = data.get_view("actions") ?? std.json.Value.Null
+    if !raw_actions.is_array() || raw_actions.len() == 0u64 || raw_actions.len() > 16u64 {
+        fail plugin_invalid("plugin manifest needs between 1 and 16 actions")
+    }
+    let actions = Vec.new<PluginAction>()
+    for i in 0..raw_actions.len() {
+        let raw = raw_actions.at_view(i) ?? {
+            fail plugin_invalid("plugin action is missing")
+        }
+        if !raw.is_object() {
+            fail plugin_invalid("each plugin action must be an object")
+        }
+        let action_name = plugin_string(raw, "name", "")?
+        let method = plugin_string(raw, "method", "")?
+        let permission = plugin_string(raw, "permission", "")?
+        if !plugin_name(action_name) {
+            fail plugin_invalid("plugin action names must be 1..64 letters, digits, '_' or '-'")
+        }
+        for existing in actions {
+            if existing.name == action_name {
+                fail plugin_invalid("duplicate plugin action '$action_name'")
+            }
+        }
+        if !plugin_permission(permission) {
+            fail plugin_invalid("plugin action '$action_name' has unknown permission '$permission'")
+        }
+        let declared = false
+        for allowed in permissions {
+            if allowed == permission {
+                declared = true
+            }
+        }
+        if !declared {
+            fail plugin_error(.PermissionDenied, "plugin action '$action_name' requires undeclared permission '$permission'")
+        }
+        if !plugin_method_allowed(permission, method) {
+            fail plugin_error(.PermissionDenied, "plugin action '$action_name' method '$method' is not allowed for '$permission'")
+        }
+        let params = if raw.get_view("params") is .Some(value) { plugin_json(std.json.encode(value), "plugin action params")? } else { std.json.object().finish() }
+        if !params.is_object() {
+            fail plugin_invalid("plugin action '$action_name' params must be an object")
+        }
+        let allow = if raw.get_view("allow") is .Some(value) { plugin_allow_list(value)? } else { Vec.new<str>() }
+        let _ = actions.push(PluginAction { name: action_name, method, permission, params, allow })
+    }
+    PluginManifest { name, version, description, permissions, actions }
+}
+
+pub fn plugin_parse(data: std.json.Value) -> PluginConfig fails { PluginError } {
+    if !data.is_object() {
+        fail plugin_invalid("plugin data must be an object")
+    }
+    let action = plugin_string(data, "action", "")?
+    if action != "install" && action != "list" && action != "enable" && action != "disable" && action != "remove" && action != "invoke" {
+        fail plugin_invalid("plugin action must be install, list, enable, disable, remove or invoke")
+    }
+    let name = plugin_string(data, "name", "")?
+    let manifest = plugin_string(data, "manifest", "")?
+    let action_name = plugin_string(data, "action_name", "")?
+    if action != "install" && action != "list" && !plugin_name(name) {
+        fail plugin_invalid("plugin name is required for this action")
+    }
+    if action == "install" && (manifest.is_empty() || manifest.starts_with("/") || manifest.starts_with("\\") || (manifest.len() > 1u64 && manifest.byte(1) == 58u8)) {
+        fail plugin_invalid("plugin install requires a local relative manifest path")
+    }
+    if action == "invoke" && !plugin_name(action_name) {
+        fail plugin_invalid("plugin invoke requires an action_name")
+    }
+    let input = if data.get_view("input") is .Some(value) { plugin_json(std.json.encode(value), "plugin input")? } else { std.json.Value.Null }
+    if !input.is_null() && !input.is_object() {
+        fail plugin_invalid("plugin input must be an object")
+    }
+    PluginConfig { action, name, manifest: std.path.normalize(manifest), action_name, input }
+}
+
+fn plugin_registry_path(dir: str) -> str {
+    std.path.join(dir, ".plugins.json")
+}
+
+fn plugin_manifest_json(manifest: PluginManifest) -> str {
+    let name = json_escape(manifest.name)
+    let version = json_escape(manifest.version)
+    let description = json_escape(manifest.description)
+    let out = "{\"schema_version\":1,\"name\":\"$name\",\"version\":\"$version\",\"description\":\"$description\",\"permissions\":["
+    for i in 0..manifest.permissions.len() {
+        if i > 0u64 { out.push(",") }
+        let permission = json_escape(manifest.permissions[i])
+        out.push("\"$permission\"")
+    }
+    out.push("],\"actions\":[")
+    for i in 0..manifest.actions.len() {
+        if i > 0u64 { out.push(",") }
+        let action = manifest.actions[i]
+        let action_name = json_escape(action.name)
+        let method = json_escape(action.method)
+        let permission = json_escape(action.permission)
+        let params = std.json.encode(action.params)
+        out.push("{\"name\":\"$action_name\",\"method\":\"$method\",\"permission\":\"$permission\",\"params\":$params,\"allow\":[")
+        for j in 0..action.allow.len() {
+            if j > 0u64 { out.push(",") }
+            let allowed = json_escape(action.allow[j])
+            out.push("\"$allowed\"")
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    out
+}
+
+fn plugin_registry_json(registry: PluginRegistry) -> str {
+    let out = "{\"schema_version\":1,\"plugins\":["
+    for i in 0..registry.plugins.len() {
+        if i > 0u64 { out.push(",") }
+        let record = registry.plugins[i]
+        let name = json_escape(record.manifest.name)
+        let enabled = inspect_bool(record.enabled)
+        let manifest = plugin_manifest_json(record.manifest)
+        out.push("{\"name\":\"$name\",\"enabled\":$enabled,\"manifest\":$manifest}")
+    }
+    out.push("]}")
+    out
+}
+
+fn plugin_read_registry(dir: str) -> PluginRegistry needs { std.sys.Fs } fails { PluginError } {
+    let path = plugin_registry_path(dir)
+    let exists = std.sys.Fs.exists(path) catch {
+        _ => fail plugin_error(.Io, "could not inspect plugin registry")
+    }
+    if !exists {
+        return PluginRegistry { plugins: Vec.new<PluginRecord>() }
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail plugin_error(.Io, "could not read plugin registry")
+    }
+    let data = plugin_json(text, "plugin registry")?
+    if !data.is_object() || plugin_u64(data, "schema_version", 0u64)? != 1u64 {
+        fail plugin_invalid("plugin registry has an unsupported schema")
+    }
+    let raw_plugins = data.get_view("plugins") ?? std.json.Value.Null
+    if !raw_plugins.is_array() || raw_plugins.len() > 32u64 {
+        fail plugin_invalid("plugin registry must contain at most 32 plugins")
+    }
+    let registry = PluginRegistry { plugins: Vec.new<PluginRecord>() }
+    for i in 0..raw_plugins.len() {
+        let raw = raw_plugins.at_view(i) ?? {
+            fail plugin_invalid("plugin registry entry is missing")
+        }
+        if !raw.is_object() {
+            fail plugin_invalid("each plugin registry entry must be an object")
+        }
+        let manifest_value = raw.get_view("manifest") ?? {
+            fail plugin_invalid("plugin registry entry is missing its manifest")
+        }
+        let manifest = plugin_parse_manifest(manifest_value.clone())?
+        let enabled = plugin_bool(raw, "enabled", false)?
+        let _ = registry.plugins.push(PluginRecord { manifest, enabled })
+    }
+    registry
+}
+
+fn plugin_write_registry(dir: str, move registry: PluginRegistry) -> () needs { std.sys.Fs } fails { PluginError } {
+    if registry.plugins.len() > 32u64 {
+        fail plugin_invalid("plugin registry is capped at 32 plugins")
+    }
+    registry.plugins.sort_by(|a: PluginRecord, b: PluginRecord| -> std.Ordering { a.manifest.name.cmp(b.manifest.name) })
+    let path = plugin_registry_path(dir)
+    make_parent_dirs(path) catch {
+        _ => fail plugin_error(.Io, "could not create plugin registry directory")
+    }
+    let temporary = "${path}.tmp"
+    std.sys.write_text(temporary, plugin_registry_json(registry)) catch {
+        _ => fail plugin_error(.Io, "could not write plugin registry")
+    }
+    std.sys.Fs.rename(temporary, path) catch {
+        _ => fail plugin_error(.Io, "could not replace plugin registry")
+    }
+}
+
+fn plugin_find(registry: PluginRegistry, name: str) -> Option<u64> {
+    for i in 0..registry.plugins.len() {
+        if registry.plugins[i].manifest.name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn plugin_list_json(registry: PluginRegistry) -> str {
+    let out = "{\"count\":${registry.plugins.len()},\"plugins\":["
+    for i in 0..registry.plugins.len() {
+        if i > 0u64 { out.push(",") }
+        let record = registry.plugins[i]
+        let name = json_escape(record.manifest.name)
+        let version = json_escape(record.manifest.version)
+        let description = json_escape(record.manifest.description)
+        let enabled = inspect_bool(record.enabled)
+        out.push("{\"name\":\"$name\",\"version\":\"$version\",\"description\":\"$description\",\"enabled\":$enabled,\"permissions\":[")
+        for j in 0..record.manifest.permissions.len() {
+            if j > 0u64 { out.push(",") }
+            let permission = json_escape(record.manifest.permissions[j])
+            out.push("\"$permission\"")
+        }
+        out.push("],\"actions\":[")
+        for j in 0..record.manifest.actions.len() {
+            if j > 0u64 { out.push(",") }
+            let action = record.manifest.actions[j]
+            let action_name = json_escape(action.name)
+            let method = json_escape(action.method)
+            let permission = json_escape(action.permission)
+            out.push("{\"name\":\"$action_name\",\"method\":\"$method\",\"permission\":\"$permission\"}")
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    out
+}
+
+fn plugin_install(config: PluginConfig, dir: str) -> PluginOutcome needs { std.sys.Fs } fails { PluginError } {
+    let path = std.path.join(dir, config.manifest)
+    let bytes = std.sys.Fs.read(path) catch {
+        _ => fail plugin_error(.NotFound, "could not read plugin manifest '${config.manifest}'")
+    }
+    if bytes.len() > 1_048_576u64 {
+        fail plugin_invalid("plugin manifest exceeds 1048576 bytes")
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail plugin_error(.Io, "could not read plugin manifest '${config.manifest}'")
+    }
+    let manifest = plugin_parse_manifest(plugin_json(text, "plugin manifest")?)?
+    let registry = plugin_read_registry(dir)?
+    if plugin_find(registry, manifest.name) is .Some(_) {
+        fail plugin_error(.DuplicateName, "plugin '${manifest.name}' is already installed")
+    }
+    let name = manifest.name.clone()
+    let version = manifest.version.clone()
+    let count = manifest.actions.len()
+    let updated = registry
+    let _ = updated.plugins.push(PluginRecord { manifest, enabled: false })
+    plugin_write_registry(dir, updated)?
+    let escaped_name = json_escape(name)
+    let escaped_version = json_escape(version)
+    PluginOutcome { data: "{\"installed\":\"$escaped_name\",\"version\":\"$escaped_version\",\"enabled\":false,\"actions\":$count}", raw_envelope: false, ok: true }
+}
+
+fn plugin_set_enabled(config: PluginConfig, dir: str, enabled: bool) -> PluginOutcome needs { std.sys.Fs } fails { PluginError } {
+    let registry = plugin_read_registry(dir)?
+    let index = plugin_find(registry, config.name) ?? {
+        fail plugin_error(.NotFound, "plugin '${config.name}' is not installed")
+    }
+    registry.plugins[index].enabled = enabled
+    plugin_write_registry(dir, registry)?
+    let name = json_escape(config.name)
+    let state = inspect_bool(enabled)
+    PluginOutcome { data: "{\"name\":\"$name\",\"enabled\":$state}", raw_envelope: false, ok: true }
+}
+
+fn plugin_remove(config: PluginConfig, dir: str) -> PluginOutcome needs { std.sys.Fs } fails { PluginError } {
+    let registry = plugin_read_registry(dir)?
+    let index = plugin_find(registry, config.name) ?? {
+        fail plugin_error(.NotFound, "plugin '${config.name}' is not installed")
+    }
+    let _ = registry.plugins.remove(index) catch {
+        _ => fail plugin_error(.NotFound, "plugin '${config.name}' is not installed")
+    }
+    plugin_write_registry(dir, registry)?
+    let name = json_escape(config.name)
+    PluginOutcome { data: "{\"removed\":\"$name\"}", raw_envelope: false, ok: true }
+}
+
+fn plugin_params(action: PluginAction, input: std.json.Value) -> std.json.Value fails { PluginError } {
+    let entries = Vec.new<(str, std.json.Value)>()
+    match action.params {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let _ = entries.push((keys[i].clone(), values[i].clone()))
+            }
+        }
+        _ => fail plugin_invalid("plugin action params must be an object"),
+    }
+    let input = if input.is_null() { std.json.object().finish() } else { input }
+    match input {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let allowed = false
+                for candidate in action.allow {
+                    if candidate == keys[i] {
+                        allowed = true
+                    }
+                }
+                if !allowed {
+                    fail plugin_error(.PermissionDenied, "plugin input key '${keys[i]}' is not in the action allow list")
+                }
+                let replaced = false
+                for j in 0..entries.len() {
+                    if entries[j].0 == keys[i] {
+                        entries[j].1 = values[i].clone()
+                        replaced = true
+                    }
+                }
+                if !replaced {
+                    let _ = entries.push((keys[i].clone(), values[i].clone()))
+                }
+            }
+        }
+        _ => fail plugin_invalid("plugin input must be an object"),
+    }
+    let builder = std.json.object()
+    for entry in entries {
+        builder.push(entry.0, entry.1)
+    }
+    builder.finish()
+}
+
+fn plugin_invoke(config: PluginConfig, dir: str, max_tris: u64) -> PluginOutcome needs { std.sys.Fs } fails { PluginError } {
+    let registry = plugin_read_registry(dir)?
+    let index = plugin_find(registry, config.name) ?? {
+        fail plugin_error(.NotFound, "plugin '${config.name}' is not installed")
+    }
+    let record = registry.plugins[index]
+    if !record.enabled {
+        fail plugin_error(.PermissionDenied, "plugin '${config.name}' is disabled; enable it before invoke")
+    }
+    let action_index: Option<u64> = .None
+    for i in 0..record.manifest.actions.len() {
+        if record.manifest.actions[i].name == config.action_name {
+            action_index = .Some(i)
+        }
+    }
+    let action_at = action_index ?? {
+        fail plugin_error(.NotFound, "plugin action '${config.action_name}' does not exist")
+    }
+    let action = record.manifest.actions[action_at]
+    let params = plugin_params(action.clone(), config.input)?
+    let result = rpc_execute(action.method, params, dir, max_tris)
+    let ok = result.starts_with("{\"ok\":true")
+    PluginOutcome { data: result, raw_envelope: true, ok }
+}
+
+pub fn plugin_execute(config: PluginConfig, dir: str, max_tris: u64) -> PluginOutcome needs { std.sys.Fs } fails { PluginError } {
+    if config.action == "install" {
+        return plugin_install(config, dir)?
+    }
+    if config.action == "list" {
+        let registry = plugin_read_registry(dir)?
+        return PluginOutcome { data: plugin_list_json(registry), raw_envelope: false, ok: true }
+    }
+    if config.action == "enable" {
+        return plugin_set_enabled(config, dir, true)?
+    }
+    if config.action == "disable" {
+        return plugin_set_enabled(config, dir, false)?
+    }
+    if config.action == "remove" {
+        return plugin_remove(config, dir)?
+    }
+    plugin_invoke(config, dir, max_tris)?
+}

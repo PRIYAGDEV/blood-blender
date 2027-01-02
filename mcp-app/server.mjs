@@ -76,16 +76,18 @@ class BlenderClient {
     });
 
     proc.on("exit", () => {
+      if (this.proc !== proc) return;
       const err = new Error("blender.exe serve exited unexpectedly");
       for (const [, entry] of this.pending) entry.reject(err);
       this.pending.clear();
-      if (this.proc === proc) this.proc = null;
+      this.proc = null;
     });
 
     proc.on("error", (err) => {
+      if (this.proc !== proc) return;
       for (const [, entry] of this.pending) entry.reject(err);
       this.pending.clear();
-      if (this.proc === proc) this.proc = null;
+      this.proc = null;
     });
   }
 
@@ -579,12 +581,12 @@ server.registerTool(
 server.registerTool(
   "scene_import",
   {
-    title: "Import OBJ Mesh",
-    description: "Import OBJ, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian .blend mesh data into the current scene.",
+    title: "Import Mesh",
+    description: "Import OBJ, ASCII PLY, ASCII/binary STL, glTF 2.0 with embedded buffers, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian .blend mesh data into the current scene.",
     inputSchema: {
       path: z.string(),
       name: z.string().optional(),
-      format: z.enum(["obj", "fbx", "usd", "usda", "blend"]).optional(),
+      format: z.enum(["obj", "ply", "stl", "gltf", "fbx", "usd", "usda", "blend"]).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
@@ -592,7 +594,7 @@ server.registerTool(
   async ({ path, name, format, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
     const params = { path: toPosixPath(resolve(targetDir, path)) };
-    if (name) params.name = name;
+    if (name !== undefined) params.name = name;
     if (format) params.format = format;
     const res = await client.call(targetDir, "import", params);
     recordActivity("import", res?.ok ? `Imported ${name || path}` : res?.error?.message || "failed", Boolean(res?.ok));
@@ -824,13 +826,20 @@ server.registerTool(
   "scene_op",
   {
     title: "Apply Mesh Operation",
-    description: "Apply transform, extrude, solidify, subdivision, decimate, knife/loop cut, bevel, PBR/refractive/PNG-texture material, color, or boolean to a named object.",
+    description: "Apply transform, proportional editing, vertex/edge/face/grid snapping, extrude, solidify, subdivision, decimate, knife/loop cut, bevel, weld, hole filling, UV projection, PBR/refractive/PNG-texture material, color, or boolean to a named object.",
     inputSchema: {
       target: z.string(),
-      op: z.enum(["transform", "extrude", "solidify", "subdivide", "subsurface", "decimate", "knife", "loopcut", "bevel", "material", "color", "boolean"]),
+      op: z.enum(["transform", "proportional", "extrude", "solidify", "subdivide", "subsurface", "decimate", "knife", "loopcut", "bevel", "material", "color", "boolean", "weld", "fill_holes", "uv"]),
       pos: z.string().optional().describe('Translation as "x,y,z"'),
       rot: z.string().optional().describe('Euler rotation in degrees as "x,y,z"'),
       scale: z.string().optional().describe('Scale as "x,y,z"'),
+      proportional: z.boolean().optional().describe("Apply a weighted mesh-local TRS delta"),
+      center: vec3Schema.optional().describe("Proportional center or snap anchor"),
+      radius: z.number().positive().max(1000000).optional().describe("Proportional radius"),
+      falloff: z.enum(["smoothstep", "linear", "constant"]).optional(),
+      snap: z.enum(["vertex", "edge", "face", "grid"]).optional(),
+      snap_target: z.string().optional().describe("Target object for vertex/edge/face snapping"),
+      grid: z.number().positive().max(1000000).optional().describe("Grid spacing for grid snapping"),
       color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional().describe('Hex color as "#rrggbb"'),
       metallic: z.number().min(0).max(1).optional(),
       roughness: z.number().min(0).max(1).optional(),
@@ -854,8 +863,9 @@ server.registerTool(
       normal: vec3Schema.optional(),
       distance: z.number().optional(),
       amount: z.number().optional(),
+      epsilon: z.number().min(0).max(1000000).optional().describe("Weld distance; default 0.000001"),
       other: z.string().optional().describe("Second object name for boolean op"),
-      mode: z.enum(["union", "difference", "intersection"]).optional(),
+      mode: z.enum(["union", "difference", "intersection", "planar", "box", "cylindrical", "spherical"]).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
@@ -883,6 +893,61 @@ server.registerTool(
     recordActivity("inspect", "Inspected scene", true);
     const state = await buildUiState(targetDir, { view, lastAction: "Inspected scene" });
     return makeToolResult(JSON.stringify(state.scene ?? state.error), state, !state.ok);
+  },
+);
+
+server.registerTool(
+  "scene_perf_render",
+  {
+    title: "Render Tiled Path Tracing with BVH",
+    description: "Render deterministic independent-pixel tiles with optional BVH acceleration and return tile, node-test, and triangle-test statistics. CPU only; no GPU dependency.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ tile_size?: 1..512 (default 64), bvh?: boolean (default true) }"),
+      view: viewSchema,
+      out: z.string().optional(),
+      width: z.number().int().min(1).max(2048).optional(),
+      height: z.number().int().min(1).max(2048).optional(),
+      shadows: z.boolean().optional(),
+      projection: z.enum(["orthographic", "perspective"]).optional(),
+      camera_pos: z.string().optional(),
+      look_at: z.string().optional(),
+      up: z.string().optional(),
+      fov: z.number().gt(1).lt(179).optional(),
+      focal: z.number().positive().optional(),
+      roll: z.number().optional(),
+      near: z.number().positive().optional(),
+      far: z.number().positive().optional(),
+      quality: z.boolean().optional(),
+      legacy_lighting: z.boolean().optional(),
+      tone_map: z.enum(["fiction", "aces", "reinhard"]).optional(),
+      exposure: z.number().min(0).max(64).optional(),
+      ambient_intensity: z.number().min(0).max(4).optional(),
+      shadow_radius: z.number().min(0).max(32).optional(),
+      shadow_bias: z.number().min(0).max(16).optional(),
+      sky_color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
+      ground_color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
+      bloom_threshold: z.number().min(0).max(1).optional(),
+      bloom_radius: z.number().min(0).max(32).optional(),
+      bloom_intensity: z.number().min(0).max(4).optional(),
+      ...pathTraceRenderSchema,
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, view, out, width, height, shadows, projection, dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = { data: data || {}, view: view || lastView, width: width || 256, height: height || 256, path_tracing: true };
+    if (shadows !== undefined) params.shadows = shadows;
+    if (projection !== undefined) params.projection = projection;
+    for (const [key, value] of Object.entries(rest)) {
+      if (value !== undefined) params[key] = value;
+    }
+    params.out = toPosixPath(resolve(targetDir, out || "perf.png"));
+    const res = await client.call(targetDir, "perf_render", params);
+    const stats = res?.data?.stats;
+    recordActivity("perf_render", res?.ok ? `Rendered ${stats?.tiles ?? 0} tiles with ${stats?.triangle_tests ?? 0} triangle tests` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { view, lastAction: res?.ok ? `Rendered ${stats?.tiles ?? 0} performance tiles` : "Performance render failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
   },
 );
 
@@ -938,6 +1003,160 @@ server.registerTool(
     const res = await client.call(targetDir, "render", params);
     recordActivity("render", res?.ok ? `Rendered ${v}${params.projection === "perspective" ? " (perspective)" : ""}` : res?.error?.message || "failed", Boolean(res?.ok));
     const state = await buildUiState(targetDir, { view: v, size: Math.min(w, h), lastAction: res?.ok ? `Rendered ${v}` : "Render failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_sequence_render",
+  {
+    title: "Render Video Sequence",
+    description: "Render a deterministic timeline of current-scene, solid-color, and PNG clips with opacity and fades to numbered PNG frames, an uncompressed AVI, and a JSON manifest.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ fps, start, end, width, height, background?, clips: [{ name, kind: scene|color|image, start, end, opacity?, fade_in?, fade_out?, color?, image? }] }"),
+      view: viewSchema,
+      out: z.string().optional().describe("Output prefix for numbered PNGs, <prefix>.avi, and <prefix>.json"),
+      ssaa: z.union([z.literal(1), z.literal(2), z.literal(4)]).optional(),
+      shadows: z.boolean().optional(),
+      projection: z.enum(["orthographic", "perspective"]).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, view, out, ssaa, shadows, projection, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = { data, view: view || lastView };
+    if (ssaa !== undefined) params.ssaa = ssaa;
+    if (shadows !== undefined) params.shadows = shadows;
+    if (projection !== undefined) params.projection = projection;
+    params.out = toPosixPath(resolve(targetDir, out || "sequence"));
+    const res = await client.call(targetDir, "sequence_render", params);
+    recordActivity("sequence_render", res?.ok ? "Rendered video sequence" : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { view, lastAction: res?.ok ? "Rendered sequence" : "Sequence render failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_grease_render",
+  {
+    title: "Render Grease Pencil Animation",
+    description: "Render deterministic 2D stroke keyframes with linear or smoothstep interpolation, round caps, opacity, and transparent, solid-color, or current-scene backgrounds to numbered PNGs and a JSON manifest.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ start, end, width, height, background?: '#rrggbb'|null, scene?: boolean, strokes: [{ name, color?, width?, opacity?, easing?: linear|smoothstep, keys: [{ frame, points: [[x,y],...], opacity? }] }] }"),
+      view: viewSchema,
+      out: z.string().optional().describe("Output prefix for numbered PNGs and <prefix>.json"),
+      ssaa: z.union([z.literal(1), z.literal(2), z.literal(4)]).optional(),
+      shadows: z.boolean().optional(),
+      projection: z.enum(["orthographic", "perspective"]).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, view, out, ssaa, shadows, projection, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = { data, view: view || lastView };
+    if (ssaa !== undefined) params.ssaa = ssaa;
+    if (shadows !== undefined) params.shadows = shadows;
+    if (projection !== undefined) params.projection = projection;
+    params.out = toPosixPath(resolve(targetDir, out || "grease"));
+    const res = await client.call(targetDir, "grease_render", params);
+    recordActivity("grease_render", res?.ok ? "Rendered grease pencil animation" : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { view, lastAction: res?.ok ? "Rendered grease pencil" : "Grease pencil render failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_render_layers",
+  {
+    title: "Render Layers and Passes",
+    description: "Render named object layers to combined, depth, normal, emission, and mask PNGs, then composite them in order with over/add modes and opacity.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ layers: [{ name, objects, passes }], composite?: [{ layer, opacity?, mode? }], background?: '#rrggbb'|null }"),
+      view: viewSchema,
+      out: z.string().optional().describe("Output prefix; writes <prefix>-<layer>-<pass>.png and <prefix>-composite.png"),
+      width: z.number().int().min(64).max(2048).optional(),
+      height: z.number().int().min(64).max(2048).optional(),
+      ssaa: z.union([z.literal(1), z.literal(2), z.literal(4)]).optional(),
+      shadows: z.boolean().optional(),
+      projection: z.enum(["orthographic", "perspective"]).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, view, out, width, height, ssaa, shadows, projection, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const w = width || DEFAULT_SIZE;
+    const h = height || DEFAULT_SIZE;
+    const params = { data, view: view || lastView, width: w, height: h };
+    if (ssaa !== undefined) params.ssaa = ssaa;
+    if (shadows !== undefined) params.shadows = shadows;
+    if (projection !== undefined) params.projection = projection;
+    params.out = toPosixPath(resolve(targetDir, out || "layers"));
+    const res = await client.call(targetDir, "render_layers", params);
+    recordActivity("render_layers", res?.ok ? "Rendered layers and composite" : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { view, size: Math.min(w, h), lastAction: res?.ok ? "Rendered layers" : "Layer render failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_asset_index",
+  {
+    title: "Index Assets and Render Thumbnails",
+    description: "Recursively index scene, OBJ, FBX, USD, BLEND, and PNG assets with SHA-256 metadata and deterministic fixed-size PNG thumbnails.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ root?: '.', out?: 'asset-browser', recursive?: true, width?: 16..256, height?: 16..256 }"),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "asset_index", { data: data || {} });
+    recordActivity("asset_index", res?.ok ? `Indexed ${res?.data?.count ?? 0} assets` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Indexed ${res?.data?.count ?? 0} assets` : "Asset index failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_collab",
+  {
+    title: "Collaborate Through Local Shared Files",
+    description: "Publish, sync, or inspect optimistic-concurrency scene collaboration using a local shared JSON state, revision checks, and deterministic conflict preservation. No network service is started.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ action: 'publish'|'sync'|'status', shared?: 'shared', author?: 'alice', operation?: 'op-001', base_revision?: 0 }"),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "collab", { data });
+    recordActivity("collab", res?.ok ? `Collaboration ${data?.action || "status"} completed` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Collaboration ${data?.action || "status"}` : "Collaboration failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_plugin",
+  {
+    title: "Manage Declarative Plugins",
+    description: "Install, list, enable, disable, remove, or invoke validated local declarative plugins with explicit permissions and fixed RPC action allowlists. No native code is loaded.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ action: 'install'|'list'|'enable'|'disable'|'remove'|'invoke', name?, manifest?, action_name?, input? }"),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "plugin", { data });
+    recordActivity("plugin", res?.ok ? `Plugin ${data?.action || "list"} completed` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Plugin ${data?.action || "list"}` : "Plugin operation failed" });
     return makeToolResult(JSON.stringify(res), state, !res?.ok);
   },
 );
@@ -1003,6 +1222,33 @@ server.registerTool(
     const res = await client.call(targetDir, "export", params);
     recordActivity("export", res?.ok ? `Exported ${outFile}` : res?.error?.message || "failed", Boolean(res?.ok));
     const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Exported ${outFile}` : "Export failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_wave",
+  {
+    title: "Deterministic Feature Wave",
+    description: "Set, list, or delete a versioned scene extension. Supports deterministic object constraints, nested collections, fog, hair/fur, ocean, geometry graphs and linked-channel/Fresnel shader graphs, sculpt strokes, voxel retopology, UV texture painting, and HDRI environment lighting; additional features use the same atomic CLI/RPC/MCP route.",
+    inputSchema: {
+      feature: z.enum(["constraint", "collection", "fog", "hair", "ocean", "geometry", "shader", "sculpt", "retopo", "paint", "hdri"]),
+      action: z.enum(["set", "list", "delete"]).default("list"),
+      name: z.string().optional(),
+      data: z.record(z.any()).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ feature, action, name, data, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = { feature, action };
+    if (name) params.name = name;
+    else if (action !== "list") params.name = feature;
+    if (data !== undefined) params.data = data;
+    const res = await client.call(targetDir, "wave", params);
+    recordActivity(feature, res?.ok ? `${feature} ${action}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: `${feature} ${action}` });
     return makeToolResult(JSON.stringify(res), state, !res?.ok);
   },
 );

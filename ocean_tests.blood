@@ -1,0 +1,128 @@
+namespace blender
+
+fn ocean_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn ocean_test_config() -> str {
+    "{\"size\":4,\"resolution\":4,\"amplitude\":0.2,\"choppiness\":0.5,\"wind_speed\":1.2,\"wind_direction\":45,\"level\":0,\"seed\":42,\"color\":\"#1f6f8b\",\"metallic\":0.25,\"roughness\":0.18,\"emission\":0.03,\"transmission\":0.25}"
+}
+
+test "ocean generates exact grid topology and compact persistent config" {
+    let outcome = wave_apply(Scene.new(DEFAULT_MAX_TRIS), "ocean", "set", "ocean", ocean_test_data(ocean_test_config())?)?
+    assert outcome.changed
+    assert outcome.scene.nodes.len() == 1
+    assert outcome.scene.materials.len() == 1
+    let generated = outcome.scene.nodes[0].clone()
+    assert generated.generated
+    assert generated.mesh.positions.len() == 25u64
+    assert generated.mesh.triangles.len() == 32u64
+    generated.mesh.validate_topology()?
+    let encoded = scene_to_json(outcome.scene)
+    let restored = scene_from_json(encoded.clone())?
+    assert restored.nodes.is_empty()
+    assert restored.materials.len() == 1
+    assert restored.extensions.len() == 1
+    assert scene_to_json(restored) == encoded
+}
+
+test "ocean frame evaluation is seeded deterministic and animated" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let settings = ocean_settings("ocean", ocean_test_data(ocean_test_config())?)?
+    let first = ocean_build_node(s, settings.clone(), 0)?
+    let repeated = ocean_build_node(s, settings.clone(), 0)?
+    let later = ocean_build_node(s, settings.clone(), 12)?
+    assert first.mesh.positions.len() == repeated.mesh.positions.len()
+    for i in 0..first.mesh.positions.len() {
+        assert first.mesh.positions[i].x.to_bits() == repeated.mesh.positions[i].x.to_bits()
+        assert first.mesh.positions[i].y.to_bits() == repeated.mesh.positions[i].y.to_bits()
+        assert first.mesh.positions[i].z.to_bits() == repeated.mesh.positions[i].z.to_bits()
+    }
+    let changed = false
+    for i in 0..first.mesh.positions.len() {
+        if first.mesh.positions[i].y.to_bits() != later.mesh.positions[i].y.to_bits() {
+            changed = true
+        }
+    }
+    assert changed
+    let different = ocean_settings("ocean", ocean_test_data("{\"size\":4,\"resolution\":4,\"seed\":43}")?)?
+    let seeded = ocean_build_node(s, different, 0)?
+    assert first.mesh.positions[0].y.to_bits() != seeded.mesh.positions[0].y.to_bits()
+}
+
+test "ocean zero amplitude and choppiness produces an exact flat grid" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let settings = ocean_settings("flat", ocean_test_data("{\"size\":2,\"resolution\":2,\"amplitude\":0,\"choppiness\":0,\"level\":0.5}")?)?
+    let node = ocean_build_node(s, settings, 99)?
+    for i in 0..node.mesh.positions.len() {
+        assert node.mesh.positions[i].y == 0.5
+        assert node.mesh.normals[i].y == 1.0
+    }
+}
+
+test "ocean validation and material conflicts are atomic" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let resolution: Option<WaveOutcome> = try { wave_apply(s.clone(), "ocean", "set", "ocean", ocean_test_data("{\"resolution\":0}")?)? }
+    assert resolution.is_none()
+    let amplitude: Option<WaveOutcome> = try { wave_apply(s.clone(), "ocean", "set", "ocean", ocean_test_data("{\"amplitude\":-1}")?)? }
+    assert amplitude.is_none()
+    let color: Option<WaveOutcome> = try { wave_apply(s.clone(), "ocean", "set", "ocean", ocean_test_data("{\"color\":\"blue\"}")?)? }
+    assert color.is_none()
+    let conflict_scene = s.clone()
+    let _ = conflict_scene.materials.push(Material {
+        name: "ocean__material"
+        base_color: "#ffffff"
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha: 1.0
+    })
+    let conflict: Option<WaveOutcome> = try { wave_apply(conflict_scene, "ocean", "set", "ocean", ocean_test_data("{}")?)? }
+    assert conflict.is_none()
+    assert s.nodes.is_empty()
+    assert s.materials.is_empty()
+    assert s.extensions.is_empty()
+}
+
+test "ocean delete removes runtime node and extension but keeps reusable material" {
+    let configured = wave_apply(Scene.new(DEFAULT_MAX_TRIS), "ocean", "set", "ocean", ocean_test_data(ocean_test_config())?)?
+    let deleted = wave_apply(configured.scene, "ocean", "delete", "ocean", std.json.Value.Null)?
+    assert deleted.scene.nodes.is_empty()
+    assert deleted.scene.extensions.is_empty()
+    assert deleted.scene.materials.len() == 1
+}
+
+test "ocean render frames are byte-identical and different frames differ" {
+    let configured = wave_apply(Scene.new(DEFAULT_MAX_TRIS), "ocean", "set", "ocean", ocean_test_data(ocean_test_config())?)?
+    let camera = perspective_camera_for_scene(configured.scene, 64u32, 64u32)?
+    let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+    let options = legacy_options(false, 1u32)
+    let first = render_camera_png_frame(configured.scene.clone(), request, 64u32, 64u32, options, 0)?
+    let later = render_camera_png_frame(configured.scene.clone(), request, 64u32, 64u32, options, 12)?
+    let repeated = render_camera_png_frame(configured.scene, request, 64u32, 64u32, options, 12)?
+    assert later == repeated
+    assert first != later
+}
+
+test "ocean JSON-RPC regenerates on load and rejects atomically" {
+    provide { std.sys.MemFs } {
+        let set = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"wave\",\"params\":{\"feature\":\"ocean\",\"action\":\"set\",\"name\":\"ocean\",\"data\":{\"resolution\":4,\"seed\":42}}}", ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        let compact = scene_from_json(std.sys.Fs.read_text(scene_path("."))?)?
+        assert compact.nodes.is_empty()
+        let inspect = handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"inspect\",\"params\":{}}", ".", DEFAULT_MAX_TRIS)
+        assert inspect.contains("ocean")
+        assert inspect.contains("\"triangles\":32")
+        let listed = handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"wave\",\"params\":{\"feature\":\"ocean\",\"action\":\"list\"}}", ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("ocean")
+        let before = std.sys.Fs.read_text(scene_path("."))?
+        let rejected = handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"wave\",\"params\":{\"feature\":\"ocean\",\"action\":\"set\",\"name\":\"ocean\",\"data\":{\"amplitude\":9}}}", ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false")
+        assert std.sys.Fs.read_text(scene_path("."))? == before
+        let deleted = handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"wave\",\"params\":{\"feature\":\"ocean\",\"action\":\"delete\",\"name\":\"ocean\"}}", ".", DEFAULT_MAX_TRIS)
+        assert deleted.contains("\"ok\":true")
+        let stored = scene_from_json(std.sys.Fs.read_text(scene_path("."))?)?
+        assert stored.nodes.is_empty()
+        assert stored.extensions.is_empty()
+    }
+}

@@ -1,0 +1,205 @@
+namespace blender
+
+fn paint_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn paint_test_asset(width: u32, height: u32) -> TextureAsset {
+    let side = width.to_u64()
+    let pixels = Vec.filled<u8>(side * height.to_u64() * 4u64, 255u8)
+    for i in 0..side * height.to_u64() {
+        pixels[i * 4] = 0u8
+        pixels[i * 4 + 1] = 0u8
+        pixels[i * 4 + 2] = 255u8
+        pixels[i * 4 + 3] = 255u8
+    }
+    TextureAsset { width, height, pixels }
+}
+
+fn paint_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add_material(Material {
+        name: "paint"
+        base_color: "#204060"
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha: 1.0
+    })?
+    s.add(Node {
+        name: "mesh"
+        parent: .None
+        transform: default_transform()
+        mesh: cube(2.0)?
+        material: .Some("paint")
+    })?
+    s
+}
+
+fn paint_test_pixels(s: Scene) -> Vec<u8> {
+    let mapping = s.materials[0].texture.clone() ?? default_texture_mapping()
+    mapping.base_asset.pixels
+}
+
+fn paint_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "paint circle changes the exact addressed texel deterministically" {
+    let stroke = paint_parse(paint_test_data("{\"target\":\"mesh\",\"uv\":[0.125,0.125,0],\"radius\":0.1,\"strength\":1,\"color\":\"#ff0000\",\"brush\":\"circle\",\"resolution\":4}")?)?
+    let first = paint_apply(paint_test_asset(4u32, 4u32), stroke.clone())?
+    let second = paint_apply(paint_test_asset(4u32, 4u32), stroke)?
+    assert first.1 == 1u64
+    assert first.0.pixels == second.0.pixels
+    assert first.0.pixels[48] == 255u8
+    assert first.0.pixels[49] == 0u8
+    assert first.0.pixels[50] == 0u8
+    assert first.0.pixels[51] == 255u8
+    assert first.0.pixels[0] == 0u8
+    assert first.0.pixels[2] == 255u8
+}
+
+test "paint box and noise brushes are deterministic with fixed seeds" {
+    let box = paint_parse(paint_test_data("{\"target\":\"mesh\",\"uv\":[0.375,0.375,0],\"radius\":0.3,\"strength\":1,\"color\":\"#00ff00\",\"brush\":\"box\"}")?)?
+    let boxed = paint_apply(paint_test_asset(4u32, 4u32), box)?
+    assert boxed.1 == 9u64
+    assert boxed.0.pixels[36] == 0u8
+    assert boxed.0.pixels[37] == 255u8
+    assert boxed.0.pixels[38] == 0u8
+    assert boxed.0.pixels[0] == 0u8
+    assert boxed.0.pixels[2] == 255u8
+    let noise_a = paint_parse(paint_test_data("{\"target\":\"mesh\",\"radius\":2,\"strength\":0.8,\"brush\":\"noise\",\"seed\":7}")?)?
+    let noise_b = paint_parse(paint_test_data("{\"target\":\"mesh\",\"radius\":2,\"strength\":0.8,\"brush\":\"noise\",\"seed\":7}")?)?
+    let noise_c = paint_parse(paint_test_data("{\"target\":\"mesh\",\"radius\":2,\"strength\":0.8,\"brush\":\"noise\",\"seed\":8}")?)?
+    let first = paint_apply(paint_test_asset(4u32, 4u32), noise_a)?
+    let second = paint_apply(paint_test_asset(4u32, 4u32), noise_b)?
+    let different = paint_apply(paint_test_asset(4u32, 4u32), noise_c)?
+    assert first.1 == 16u64
+    assert first.0.pixels == second.0.pixels
+    assert first.0.pixels != different.0.pixels
+}
+
+test "paint validation is atomic and delete preserves the painted material" {
+    let s = paint_test_scene()?
+    let before = scene_to_json(s)
+    let missing: Option<WaveOutcome> = try { wave_apply(s.clone(), "paint", "set", "stroke", paint_test_data("{\"target\":\"ghost\"}")?)? }
+    assert missing.is_none()
+    let radius: Option<WaveOutcome> = try { wave_apply(s.clone(), "paint", "set", "stroke", paint_test_data("{\"target\":\"mesh\",\"radius\":0}")?)? }
+    assert radius.is_none()
+    let uv: Option<WaveOutcome> = try { wave_apply(s.clone(), "paint", "set", "stroke", paint_test_data("{\"target\":\"mesh\",\"uv\":[1.1,0.5,0]}")?)? }
+    assert uv.is_none()
+    let path: Option<WaveOutcome> = try { wave_apply(s.clone(), "paint", "set", "stroke", paint_test_data("{\"target\":\"mesh\",\"image\":\"../escape.png\"}")?)? }
+    assert path.is_none()
+    let brush: Option<WaveOutcome> = try { wave_apply(s.clone(), "paint", "set", "stroke", paint_test_data("{\"target\":\"mesh\",\"brush\":\"unknown\"}")?)? }
+    assert brush.is_none()
+    assert scene_to_json(s) == before
+    let configured = wave_apply(s, "paint", "set", "stroke", paint_test_data("{\"target\":\"mesh\",\"uv\":[0.125,0.125,0],\"radius\":0.1,\"strength\":1,\"resolution\":4}")?)?
+    let configured_before = scene_to_json(configured.scene)
+    let painted = paint_test_pixels(configured.scene)
+    let duplicate: Option<WaveOutcome> = try { wave_apply(configured.scene.clone(), "paint", "set", "stroke", paint_test_data("{\"target\":\"mesh\"}")?)? }
+    assert duplicate.is_none()
+    assert scene_to_json(configured.scene) == configured_before
+    let deleted = wave_apply(configured.scene, "paint", "delete", "stroke", std.json.Value.Null)?
+    assert deleted.scene.extensions.is_empty()
+    assert deleted.scene.materials[0].texture.is_some()
+    assert paint_test_pixels(deleted.scene) == painted
+}
+
+test "paint explicit material is assigned to an unassigned target" {
+    let s = paint_test_scene()?
+    s.nodes[0].material = .None
+    let missing: Option<WaveOutcome> = try { wave_apply(s.clone(), "paint", "set", "stroke", paint_test_data("{\"target\":\"mesh\"}")?)? }
+    assert missing.is_none()
+    assert s.nodes[0].material.is_none()
+    let configured = wave_apply(s, "paint", "set", "stroke", paint_test_data("{\"target\":\"mesh\",\"material\":\"paint\",\"uv\":[0.125,0.125,0],\"radius\":0.1,\"resolution\":4}")?)?
+    assert configured.scene.nodes[0].material == .Some("paint")
+    assert configured.scene.materials[0].base_color == "#ffffff"
+    assert configured.scene.nodes[0].mesh.material_id == WHITE_COLOR_ID
+}
+
+test "paint PNG reloads identical pixels and renders without reapplying strokes" {
+    provide { std.sys.MemFs } {
+        let original = paint_test_scene()?
+        let configured = wave_apply(original.clone(), "paint", "set", "stroke", paint_test_data("{\"target\":\"mesh\",\"uv\":[0.125,0.125,0],\"radius\":0.1,\"strength\":1,\"color\":\"#ff0000\",\"image\":\"textures/paint.png\",\"resolution\":4}")?)?
+        let painted = paint_test_pixels(configured.scene)
+        paint_write(".", configured.scene.clone(), "stroke")?
+        let path = std.path.join(".", "textures/paint.png")
+        let first_png = std.sys.Fs.read(path)?
+        paint_write(".", configured.scene.clone(), "stroke")?
+        assert std.sys.Fs.read(path)? == first_png
+        let encoded = scene_to_json(configured.scene)
+        assert !encoded.contains("base_asset")
+        let restored = scene_from_json(encoded.clone())?
+        let loaded = texture_load_scene(restored, ".")?
+        let prepared = wave_prepare_scene(loaded, 0)?
+        assert paint_test_pixels(prepared.clone()) == painted
+        assert scene_to_json(prepared.clone()) == encoded
+        let camera = perspective_camera_for_scene(original.clone(), 32u32, 32u32)?
+        let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+        let options = legacy_options(false, 1u32)
+        let first = render_camera_png(prepared.clone(), request, 32u32, 32u32, options)?
+        let second = render_camera_png(prepared, request, 32u32, 32u32, options)?
+        assert first == second
+        let plain = render_camera_png(original, request, 32u32, 32u32, options)?
+        assert first != plain
+    }
+}
+
+test "paint JSON-RPC writes reloadable PNGs renders deterministically and rejects atomically" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(paint_test_rpc("1", "create_scene", r##"{"materials":[{"name":"paint","base_color":"#204060"}],"objects":[{"name":"mesh","kind":"cube","material":"paint"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let set = handle_line(paint_test_rpc("2", "wave", r##"{"feature":"paint","action":"set","name":"stroke","data":{"target":"mesh","uv":[0.125,0.125,0],"radius":0.1,"strength":1,"color":"#ff0000","image":"rpc-paint.png","resolution":4}}"##), ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        assert std.sys.Fs.exists("rpc-paint.png")?
+        let stored = std.sys.Fs.read_text("scene.json")?
+        assert !stored.contains("base_asset")
+        let loaded = texture_load_scene(load_scene(".", DEFAULT_MAX_TRIS)?, ".")?
+        assert paint_test_pixels(loaded)[48] == 255u8
+        let unloaded = load_scene(".", DEFAULT_MAX_TRIS)?
+        let unloaded_mapping = unloaded.materials[0].texture.clone() ?? default_texture_mapping()
+        assert unloaded_mapping.base_asset.width == 0u32
+        let request = paint_test_rpc("3", "render", "{\"out\":\"rpc-render.png\",\"width\":32,\"height\":32,\"ssaa\":1,\"shadows\":false}")
+        assert handle_line(request, ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        let first = std.sys.Fs.read("rpc-render.png")?
+        assert handle_line(request, ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert std.sys.Fs.read("rpc-render.png")? == first
+        let listed = handle_line(paint_test_rpc("4", "wave", "{\"feature\":\"paint\",\"action\":\"list\"}"), ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("stroke")
+        assert listed.contains("affected")
+        let painted_png = std.sys.Fs.read("rpc-paint.png")?
+        let rejected = handle_line(paint_test_rpc("5", "wave", r##"{"feature":"paint","action":"set","name":"stroke","data":{"target":"mesh"}}"##), ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false")
+        assert rejected.contains("already exists")
+        assert std.sys.Fs.read_text("scene.json")? == stored
+        assert std.sys.Fs.read("rpc-paint.png")? == painted_png
+        let deleted = handle_line(paint_test_rpc("6", "wave", "{\"feature\":\"paint\",\"action\":\"delete\",\"name\":\"stroke\"}"), ".", DEFAULT_MAX_TRIS)
+        assert deleted.contains("\"ok\":true")
+        let after = scene_from_json(std.sys.Fs.read_text("scene.json")?)?
+        assert after.extensions.is_empty()
+        assert after.materials[0].texture.is_some()
+        assert std.sys.Fs.read("rpc-paint.png")? == painted_png
+    }
+}
+
+test "paint JSON-RPC preloads an existing PNG and accumulates only explicit strokes" {
+    provide { std.sys.MemFs } {
+        let encoded = image.png.encode(image.Image { w: 4u32, h: 4u32, pixels: paint_test_asset(4u32, 4u32).pixels })?
+        std.sys.Fs.write("existing.png", encoded)?
+        let created = handle_line(paint_test_rpc("1", "create_scene", r##"{"materials":[{"name":"paint","base_color":"#ffffff","texture":{"image":"existing.png"}}],"objects":[{"name":"mesh","kind":"cube","material":"paint"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let first = handle_line(paint_test_rpc("2", "wave", r##"{"feature":"paint","action":"set","name":"first","data":{"target":"mesh","uv":[0.125,0.125,0],"radius":0.1,"strength":1,"color":"#ff0000","image":"existing.png"}}"##), ".", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        let second = handle_line(paint_test_rpc("3", "wave", r##"{"feature":"paint","action":"set","name":"second","data":{"target":"mesh","uv":[0.875,0.875,0],"radius":0.1,"strength":1,"color":"#00ff00","image":"existing.png"}}"##), ".", DEFAULT_MAX_TRIS)
+        assert second.contains("\"ok\":true")
+        let asset = texture_load_asset(".", "existing.png")?
+        assert asset.pixels[48] == 255u8
+        assert asset.pixels[49] == 0u8
+        assert asset.pixels[50] == 0u8
+        assert asset.pixels[12] == 0u8
+        assert asset.pixels[13] == 255u8
+        assert asset.pixels[14] == 0u8
+        let stored = scene_from_json(std.sys.Fs.read_text("scene.json")?)?
+        assert stored.extensions.len() == 2u64
+    }
+}

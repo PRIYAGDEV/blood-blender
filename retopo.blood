@@ -1,0 +1,189 @@
+namespace blender
+
+pub struct RetopoSettings {
+    pub target: str
+    pub resolution: u64
+    pub smooth: f64
+    pub ratio: f64
+    pub material: str
+    pub offset: Vec3
+}
+
+fn retopo_invalid(message: str) -> WaveError {
+    wave_invalid(message)
+}
+
+pub fn retopo_parse(data: std.json.Value) -> RetopoSettings fails { WaveError } {
+    if !data.is_object() {
+        fail retopo_invalid("retopology data must be an object")
+    }
+    let target = wave_string(data, "target", "")?
+    let resolution = wave_u64(data, "resolution", 8)?
+    let smooth = wave_number(data, "smooth", 0.0)?
+    let ratio = wave_number(data, "ratio", 1.0)?
+    let material = wave_string(data, "material", "")?
+    let offset = wave_vec3(data, "offset", Vec3 { x: 0.0, y: 0.0, z: 0.0 })?
+    if target.is_empty() {
+        fail retopo_invalid("retopology target is required")
+    }
+    if resolution < 4 || resolution > 64 {
+        fail retopo_invalid("retopology resolution must be between 4 and 64")
+    }
+    if smooth < 0.0 || smooth > 1.0 {
+        fail retopo_invalid("retopology smooth must be between 0 and 1")
+    }
+    if ratio < 0.05 || ratio > 1.0 {
+        fail retopo_invalid("retopology ratio must be between 0.05 and 1")
+    }
+    RetopoSettings { target, resolution, smooth, ratio, material, offset }
+}
+
+fn retopo_smooth(mesh: IndexedMesh, amount: f64) -> IndexedMesh {
+    if amount == 0.0 {
+        return mesh.clone()
+    }
+    let count = mesh.positions.len()
+    let sums = Vec.filled<Vec3>(count, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let neighbors = Vec.filled<u64>(count, 0u64)
+    for i in 0..mesh.triangles.len() {
+        let triangle = mesh.triangles[i]
+        let indices = [triangle.a, triangle.b, triangle.c]
+        for edge in 0..3u64 {
+            let a = indices[edge].to_u64()
+            let b = indices[(edge + 1u64) % 3u64].to_u64()
+            sums[a] = sums[a].add(mesh.positions[b])
+            sums[b] = sums[b].add(mesh.positions[a])
+            neighbors[a] += 1u64
+            neighbors[b] += 1u64
+        }
+    }
+    let updated = Vec.new<Vec3>()
+    for i in 0..count {
+        if neighbors[i] == 0 {
+            let _ = updated.push(move mesh.positions[i])
+            continue
+        }
+        let average = sums[i].scale(1.0 / neighbors[i].to_f64())
+        let _ = updated.push(mesh.positions[i].scale(1.0 - amount).add(average.scale(amount)))
+    }
+    let out = IndexedMesh.empty()
+    out.material_id = mesh.material_id
+    out.positions = updated
+    for i in 0..mesh.normals.len() {
+        let _ = out.normals.push(move mesh.normals[i])
+    }
+    for i in 0..mesh.uvs.len() {
+        let _ = out.uvs.push(move mesh.uvs[i])
+    }
+    for i in 0..mesh.triangles.len() {
+        let _ = out.triangles.push(move mesh.triangles[i])
+    }
+    out.recompute_normals()
+    out
+}
+
+pub fn retopo_mesh(mesh: IndexedMesh, settings: RetopoSettings) -> IndexedMesh fails { WaveError } {
+    mesh.validate() catch {
+        _ => fail retopo_invalid("retopology target mesh is invalid"),
+    }
+    let voxel = apply(mesh, mesh, .Union, settings.resolution.to_u32()) catch {
+        MeshError.BudgetExceeded { wanted, cap } => fail WaveError.BudgetExceeded { wanted, cap },
+        _ => fail retopo_invalid("retopology voxel surface extraction failed"),
+    }
+    let smoothed = retopo_smooth(voxel, settings.smooth)
+    if settings.ratio == 1.0 {
+        return smoothed
+    }
+    decimate(smoothed, settings.ratio) catch {
+        MeshError.BudgetExceeded { wanted, cap } => fail WaveError.BudgetExceeded { wanted, cap },
+        _ => fail retopo_invalid("retopology decimation failed; voxel output exceeds the 4096-triangle decimator cap"),
+    }
+}
+
+fn retopo_install_node(move s: Scene, node: Node, replacing: bool) -> Scene fails { WaveError } {
+    if s.find(node.name.clone()) is .Some(index) {
+        if !replacing {
+            fail retopo_invalid("retopology node name '${node.name}' already exists")
+        }
+        let previous = s.nodes[index].mesh.triangle_count()
+        let wanted = s.total_tris() - previous + node.mesh.triangle_count()
+        if wanted > s.max_tris {
+            fail WaveError.BudgetExceeded { wanted, cap: s.max_tris }
+        }
+        s.nodes[index] = node.clone()
+        return s
+    }
+    let wanted = s.total_tris() + node.mesh.triangle_count()
+    if wanted > s.max_tris {
+        fail WaveError.BudgetExceeded { wanted, cap: s.max_tris }
+    }
+    let _ = s.nodes.push(move node.clone())
+    s
+}
+
+fn retopo_node(s: Scene, name: str, settings: RetopoSettings) -> (Node, u64, u64) fails { WaveError } {
+    let target_index = s.find(settings.target) ?? {
+        fail WaveError.NotFound { message: "retopology target '${settings.target}' was not found" }
+    }
+    let target = s.nodes[target_index].clone()
+    let material = if settings.material.is_empty() {
+        target.material.clone()
+    } else {
+        if s.find_material(settings.material).is_none() {
+            fail WaveError.NotFound { message: "retopology material '${settings.material}' was not found" }
+        }
+        Option<str>.Some(settings.material.clone())
+    }
+    let source_triangles = target.mesh.triangle_count()
+    let mesh = retopo_mesh(target.mesh, settings)?
+    let output_triangles = mesh.triangle_count()
+    let transform = target.transform
+    transform.pos = transform.pos.add(settings.offset)
+    let node = Node {
+        name: name.clone()
+        parent: target.parent.clone()
+        transform
+        mesh
+        material
+        generated: true
+    }
+    (node, source_triangles, output_triangles)
+}
+
+fn retopo_canonical(settings: RetopoSettings, source_triangles: u64, output_triangles: u64) -> std.json.Value fails { WaveError } {
+    let target = json_escape(settings.target)
+    let material = json_escape(settings.material)
+    let resolution = settings.resolution
+    let smooth = format_f64(settings.smooth)
+    let ratio = format_f64(settings.ratio)
+    let offset = ""
+    push_json_vec3(mut offset, settings.offset)
+    wave_json_value("{\"target\":\"$target\",\"resolution\":$resolution,\"smooth\":$smooth,\"ratio\":$ratio,\"material\":\"$material\",\"offset\":$offset,\"source_triangles\":$source_triangles,\"output_triangles\":$output_triangles}")?
+}
+
+pub fn retopo_regenerate(move s: Scene, name: str, data: std.json.Value) -> Scene fails { WaveError } {
+    let settings = retopo_parse(data)?
+    let built = retopo_node(s, name, settings)?
+    retopo_install_node(move s, built.0, true)?
+}
+
+pub fn retopo_set(move s: Scene, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
+    wave_validate_name(name)?
+    let settings = retopo_parse(data)?
+    let built = retopo_node(s, name.clone(), settings.clone())?
+    let canonical = retopo_canonical(settings, built.1, built.2)?
+    let replacing = wave_find(s, "retopo", name.clone()).is_some()
+    let updated = retopo_install_node(move s, built.0, replacing)?
+    let extension = WaveExtension { feature: "retopo", name: name.clone(), data: canonical }
+    let updated = wave_upsert(move updated, extension.clone())?
+    WaveOutcome { scene: updated, result: std.json.encode(extension), changed: true }
+}
+
+pub fn retopo_remove_node(move s: Scene, name: str) -> Scene fails { WaveError } {
+    if s.find(name) is .Some(index) {
+        let _ = s.nodes.remove(index) catch {
+            _ => fail WaveError.NotFound { message: "could not remove retopology node '$name'" }
+        }
+    }
+    s
+}

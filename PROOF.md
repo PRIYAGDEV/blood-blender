@@ -19,7 +19,7 @@ node proof/run-proof.mjs --binary ./blender
 | Clean runs compared per scenario | 2 |
 | Artifact comparisons | 21 |
 | Error contracts passed | 7 |
-| Blood tests | 268/268 passed; 0 failed |
+| Blood tests | 556/556 passed; 0 failed |
 | Node tests | 14/14 passed; 0 failed |
 
 ## Scenarios
@@ -37,27 +37,27 @@ The full workflow covers `create_scene`, `scene_patch`, `auto_layout`, boolean u
 
 | Scenario | Artifact | SHA-256 |
 |---|---|---|
-| full-workflow | scene/.history.json | `3aa4b24ca14a85c2cf05c902a2e84c6e8015dbbbe080f89186b0ffcb51532456` |
-| full-workflow | scene/.snapshots/proof-base.json | `fcf402946b87528261b9775a3bf33b4a46c82afc913984fe192aab67fa67ded0` |
+| full-workflow | scene/.history.json | `1a35345617893cf9762f5e8e5eadbd2f337641419ad47fc2c175a232f8410b64` |
+| full-workflow | scene/.snapshots/proof-base.json | `03efbc75a6f000e232f67bc77a3a632b8acfa5dce7e9335349f278eba216ceef` |
 | full-workflow | scene/exports/roundtrip.obj | `caacd0896fe29e44e11812a8e459f3e12cbdded1ff7a9aa51124cb046ef1704e` |
-| full-workflow | scene/exports/scene.gltf | `6f9afb3dff76d4b58aa1721968cc88d5a29e4e52e83b60b4aa1407aa9328d3a8` |
+| full-workflow | scene/exports/scene.gltf | `48e6789977027340804fbdef25729e9437784b1eaa0ccd27522e81e178638ae1` |
 | full-workflow | scene/exports/scene.obj | `0d3bc9befdbf8c63ec3da46cbb6d43d4203cdf38e9a319f665533311d3b18977` |
 | full-workflow | scene/exports/scene.ply | `756d3caa0b07031c8af7d1e39ff668c755191a2881d56fa1821d14ec5cb0d56f` |
 | full-workflow | scene/exports/scene.stl | `03404e4a3b326b2953578a708e1986c62ffa1db50af1c4e33d893b66d66371ad` |
-| full-workflow | scene/renders/final.png | `c015659a10d013e7e0bc16a97424b2fc3cd8d411c3724364c412bb81a3fdb861` |
-| full-workflow | scene/renders/frame-06.png | `1305d73ab631d8c486846f55131f255f4821425189f58e4aa0f25e5b14bd1ebc` |
-| full-workflow | scene/scene.json | `fcf402946b87528261b9775a3bf33b4a46c82afc913984fe192aab67fa67ded0` |
-| error-contract | scene/.history.json | `ada6e544e16abd7dace46357618d2b267a81cc5042de5cc8f5c844e18255ed2d` |
+| full-workflow | scene/renders/final.png | `81c54d728ba378caf7a95f68311160e51b449016f0d47f97c85018b49e9358cd` |
+| full-workflow | scene/renders/frame-06.png | `898020218bfb1c64c1fe8dda0d3725f7462d65298772c611e10d91d1177ef28f` |
+| full-workflow | scene/scene.json | `03efbc75a6f000e232f67bc77a3a632b8acfa5dce7e9335349f278eba216ceef` |
+| error-contract | scene/.history.json | `d6c541c82069607e0b82f76b15e4897c6be61e0271ba05b797c986fbc1fcfddb` |
 | error-contract | scene/baseline.obj | `19a13bdcda39c8e01ea93064303e6694a281e622ea94a77d451474501c9f5846` |
 | error-contract | scene/baseline.png | `3c6f592acb65618dc53ead4d45c09ebded0509e90e21c01b42f6929e9e2eb8b7` |
-| error-contract | scene/scene.json | `7401f955871a3db0cba43f8171dcae6d6ba7d0acc1c1a17361a32a9a48c857a2` |
-| inspect-warnings | parent-cycle/.history.json | `ada6e544e16abd7dace46357618d2b267a81cc5042de5cc8f5c844e18255ed2d` |
-| inspect-warnings | parent-cycle/scene.json | `5753f333a37ff9b09536907c4eb014a7e5a4421d26a1457b4d5f8181ec206906` |
-| inspect-warnings | valid/.history.json | `24f46e4b14b2d687fd3d664a4d0f9814e03a36389f14f95d1973d14f89e4757d` |
+| error-contract | scene/scene.json | `4e31eb6e68ff4fa6332eef777ce459a7c132d242b5be9edcd6a800771dadf21b` |
+| inspect-warnings | parent-cycle/.history.json | `d6c541c82069607e0b82f76b15e4897c6be61e0271ba05b797c986fbc1fcfddb` |
+| inspect-warnings | parent-cycle/scene.json | `8f0d9dac2e3af78204086ee6b9e9cbeb46f93244dcae7338eab25f9671d98aa6` |
+| inspect-warnings | valid/.history.json | `b1bb8bcd1e726816f0da54a9da92d17d7b018893d805bfb6263fbf5914d24d80` |
 | inspect-warnings | valid/nonmanifold.obj | `a1b63d926c8a8848f178006e7730b8d4e3ac33c17b7698c54667f3a768d05ccf` |
-| inspect-warnings | valid/scene.json | `b4484bed5a86fcbbb7ae4c17ac9d5b8b82652239aa2547c294afa3f6f899ee35` |
+| inspect-warnings | valid/scene.json | `a29a93fddf682223c635221ca5c2b91b161b24d9f4550e4d682a9b7590370e91` |
 | inspect-warnings | valid/warnings.obj | `1f6e9c73d702c4aa7260b09a7371d5004f91e19fb65b8f997c1299ac4f187530` |
-| inspect-warnings | valid/warnings.png | `8e12a7f7f1d8c0f1580dcdcf0fe27fbd9cdc1d9e30660070424f5624d812e9ec` |
+| inspect-warnings | valid/warnings.png | `c6ff002584e1aa3cd4d903d713fc9894937df1f3b0be5b9bd6f93c9834412dfc` |
 
 ## Error contracts
 
@@ -89,5 +89,5 @@ The full workflow covers `create_scene`, `scene_patch`, `auto_layout`, boolean u
 
 | Runner | Picked | Passed | Failed |
 |---|---:|---:|---:|
-| Blood | 268 | 268 | 0 |
+| Blood | 556 | 556 | 0 |
 | Node | 14 | 14 | 0 |

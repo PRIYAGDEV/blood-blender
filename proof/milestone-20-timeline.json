@@ -1,0 +1,1 @@
+{"fps":24,"start":0,"end":23,"width":256,"height":192,"background":"#101820","clips":[{"name":"scene","kind":"scene","start":0,"end":23},{"name":"warm","kind":"color","color":"#ff6038","start":0,"end":23,"opacity":0.18,"fade_in":6,"fade_out":6},{"name":"flash","kind":"color","color":"#44aaff","start":10,"end":13,"opacity":0.35,"fade_in":2,"fade_out":2}]}

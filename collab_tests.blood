@@ -1,0 +1,129 @@
+namespace blender
+
+fn collab_test_config(text: str) -> CollabConfig fails { CollabError } {
+    collab_parse(collab_json(text, "test input")?)?
+}
+
+fn collab_test_scene(kind: str) -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let mesh = if kind == "sphere" { sphere(1.0, 12u32, 6u32)? } else { cube(1.0)? }
+    s.add(Node { name: kind.clone(), parent: .None, transform: default_transform(), mesh, material: .None })?
+    s
+}
+
+fn collab_test_rpc(id: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"collab\",\"params\":$params}"
+}
+
+test "collab configuration validates actions authors operations and local paths" {
+    let config = collab_test_config("{\"action\":\"publish\",\"shared\":\"../shared\",\"author\":\"alice\",\"operation\":\"op-001\",\"base_revision\":3}")?
+    assert config.action == "publish" && config.shared == "../shared"
+    assert config.author == "alice" && config.operation == "op-001" && config.base_revision == 3u64
+    let action: Option<CollabConfig> = try { collab_test_config("{\"action\":\"merge\"}")? }
+    assert action.is_none()
+    let author: Option<CollabConfig> = try { collab_test_config("{\"action\":\"publish\",\"author\":\"bad name\",\"operation\":\"op\"}")? }
+    assert author.is_none()
+    let operation: Option<CollabConfig> = try { collab_test_config("{\"action\":\"publish\",\"author\":\"alice\"}")? }
+    assert operation.is_none()
+    let path: Option<CollabConfig> = try { collab_test_config("{\"action\":\"status\",\"shared\":\"/tmp/shared\"}")? }
+    assert path.is_none()
+    let revision: Option<CollabConfig> = try { collab_test_config("{\"action\":\"status\",\"base_revision\":-1}")? }
+    assert revision.is_none()
+}
+
+test "collab publish sync and stale rejection are deterministic across independent roots" {
+    provide { std.sys.MemFs } {
+        for root in ["a", "b"] {
+            save_scene("$root/alice", collab_test_scene("cube")?)?
+            let published = collab_execute(collab_test_config("{\"action\":\"publish\",\"shared\":\"../shared\",\"author\":\"alice\",\"operation\":\"op-001\",\"base_revision\":0}")?, "$root/alice", DEFAULT_MAX_TRIS)?
+            assert published.contains("\"revision\":1") && published.contains("\"published\":true")
+            let state = std.sys.Fs.read_text("$root/shared/state.json")?
+            let stale: Option<str> = try { collab_execute(collab_test_config("{\"action\":\"publish\",\"shared\":\"../shared\",\"author\":\"alice\",\"operation\":\"stale\",\"base_revision\":0}")?, "$root/alice", DEFAULT_MAX_TRIS)? }
+            assert stale.is_none()
+            assert std.sys.Fs.read_text("$root/shared/state.json")? == state
+            assert !std.sys.Fs.exists("$root/shared/.lock")?
+            save_scene("$root/bob", Scene.new(DEFAULT_MAX_TRIS))?
+            let synced = collab_execute(collab_test_config("{\"action\":\"sync\",\"shared\":\"../shared\",\"author\":\"bob\"}")?, "$root/bob", DEFAULT_MAX_TRIS)?
+            assert synced.contains("\"synced\":true") && synced.contains("\"revision\":1")
+            assert std.sys.Fs.read_text("$root/bob/scene.json")? == std.sys.Fs.read_text("$root/alice/scene.json")?
+            let status = collab_execute(collab_test_config("{\"action\":\"status\",\"shared\":\"../shared\"}")?, "$root/bob", DEFAULT_MAX_TRIS)?
+            assert status.contains("\"dirty\":false") && status.contains("\"conflict\":false")
+            let before = std.sys.Fs.read_text("$root/bob/scene.json")?
+            let repeated = collab_execute(collab_test_config("{\"action\":\"sync\",\"shared\":\"../shared\",\"author\":\"bob\"}")?, "$root/bob", DEFAULT_MAX_TRIS)?
+            assert repeated.contains("\"reason\":\"already_current\"")
+            assert std.sys.Fs.read_text("$root/bob/scene.json")? == before
+        }
+        assert std.sys.Fs.read_text("a/shared/state.json")? == std.sys.Fs.read_text("b/shared/state.json")?
+        assert std.sys.Fs.read_text("a/alice/.collab.json")? == std.sys.Fs.read_text("b/alice/.collab.json")?
+        assert std.sys.Fs.read_text("a/bob/scene.json")? == std.sys.Fs.read_text("b/bob/scene.json")?
+    }
+}
+
+test "collab dirty conflicts preserve both scenes and resolve at the new base" {
+    provide { std.sys.MemFs } {
+        save_scene("alice", collab_test_scene("cube")?)?
+        let _ = collab_execute(collab_test_config("{\"action\":\"publish\",\"shared\":\"../shared\",\"author\":\"alice\",\"operation\":\"op-001\",\"base_revision\":0}")?, "alice", DEFAULT_MAX_TRIS)?
+        let _ = collab_execute(collab_test_config("{\"action\":\"sync\",\"shared\":\"../shared\",\"author\":\"bob\"}")?, "bob", DEFAULT_MAX_TRIS)?
+        save_scene("bob", collab_test_scene("sphere")?)?
+        let bob_before = std.sys.Fs.read_text("bob/scene.json")?
+        save_scene("alice", collab_test_scene("cube")?)?
+        let _ = collab_execute(collab_test_config("{\"action\":\"publish\",\"shared\":\"../shared\",\"author\":\"alice\",\"operation\":\"op-002\",\"base_revision\":1}")?, "alice", DEFAULT_MAX_TRIS)?
+        let conflict: Option<str> = try { collab_execute(collab_test_config("{\"action\":\"sync\",\"shared\":\"../shared\",\"author\":\"bob\"}")?, "bob", DEFAULT_MAX_TRIS)? }
+        assert conflict.is_none()
+        assert std.sys.Fs.read_text("bob/scene.json")? == bob_before
+        let entries = std.sys.Fs.list("bob/.collab/conflicts")?
+        assert entries.len() == 1u64
+        let report = std.sys.Fs.read_text(std.path.join("bob/.collab/conflicts", entries[0].name))?
+        assert report.contains("\"local_revision\":1") && report.contains("\"shared_revision\":2")
+        assert report.contains("\"local_scene\":") && report.contains("\"shared_scene\":")
+        let resolved = collab_execute(collab_test_config("{\"action\":\"publish\",\"shared\":\"../shared\",\"author\":\"bob\",\"operation\":\"op-003\",\"base_revision\":2}")?, "bob", DEFAULT_MAX_TRIS)?
+        assert resolved.contains("\"revision\":3")
+        let _ = collab_execute(collab_test_config("{\"action\":\"sync\",\"shared\":\"../shared\",\"author\":\"alice\"}")?, "alice", DEFAULT_MAX_TRIS)?
+        assert std.sys.Fs.read_text("alice/scene.json")? == std.sys.Fs.read_text("bob/scene.json")?
+        let status = collab_execute(collab_test_config("{\"action\":\"status\",\"shared\":\"../shared\"}")?, "alice", DEFAULT_MAX_TRIS)?
+        assert status.contains("\"dirty\":false") && status.contains("\"conflict\":false")
+    }
+}
+
+test "collab lock and shared hash tampering return clean conflicts" {
+    provide { std.sys.MemFs } {
+        save_scene("alice", collab_test_scene("cube")?)?
+        std.sys.Fs.make_dir_all("shared/.lock")?
+        let locked: Option<str> = try { collab_execute(collab_test_config("{\"action\":\"publish\",\"shared\":\"../shared\",\"author\":\"alice\",\"operation\":\"op\",\"base_revision\":0}")?, "alice", DEFAULT_MAX_TRIS)? }
+        assert locked.is_none()
+        assert !std.sys.Fs.exists("shared/state.json")?
+        std.sys.Fs.remove("shared/.lock")?
+        let _ = collab_execute(collab_test_config("{\"action\":\"publish\",\"shared\":\"../shared\",\"author\":\"alice\",\"operation\":\"op\",\"base_revision\":0}")?, "alice", DEFAULT_MAX_TRIS)?
+        let state = std.sys.Fs.read_text("shared/state.json")?
+        let hash = collab_sha256(scene_to_json(load_scene("alice", DEFAULT_MAX_TRIS)?))
+        let tampered = std.text.replace(state, hash, "0000000000000000000000000000000000000000000000000000000000000000")
+        std.sys.write_text("shared/state.json", tampered)?
+        let invalid: Option<str> = try { collab_execute(collab_test_config("{\"action\":\"status\",\"shared\":\"../shared\"}")?, "alice", DEFAULT_MAX_TRIS)? }
+        assert invalid.is_none()
+    }
+}
+
+test "collab JSON-RPC exposes conflict codes and never writes on stale publish" {
+    provide { std.sys.MemFs } {
+        let created = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"create_scene\",\"params\":{\"objects\":[{\"name\":\"cube\",\"kind\":\"cube\"}]}}", "alice", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("alice/scene.json")?
+        let history_before = std.sys.Fs.read_text("alice/.history.json")?
+        let publish = collab_test_rpc("2", "{\"data\":{\"action\":\"publish\",\"shared\":\"../shared\",\"author\":\"alice\",\"operation\":\"op\",\"base_revision\":0}}")
+        assert handle_line(publish, "alice", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        let state = std.sys.Fs.read_text("shared/state.json")?
+        let stale = collab_test_rpc("3", "{\"data\":{\"action\":\"publish\",\"shared\":\"../shared\",\"author\":\"alice\",\"operation\":\"stale\",\"base_revision\":0}}")
+        let rejected = handle_line(stale, "alice", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false") && rejected.contains("\"code\":\"conflict\"")
+        assert std.sys.Fs.read_text("shared/state.json")? == state
+        assert std.sys.Fs.read_text("alice/scene.json")? == scene_before
+        assert std.sys.Fs.read_text("alice/.history.json")? == history_before
+        let sync = collab_test_rpc("4", "{\"data\":{\"action\":\"sync\",\"shared\":\"../shared\",\"author\":\"bob\"}}")
+        let sync_result = handle_line(sync, "bob", DEFAULT_MAX_TRIS)
+        assert sync_result.contains("\"ok\":true")
+        assert std.sys.Fs.read_text("bob/scene.json")? == scene_before
+        let status = collab_test_rpc("5", "{\"data\":{\"action\":\"status\",\"shared\":\"../shared\"}}")
+        let status_result = handle_line(status, "bob", DEFAULT_MAX_TRIS)
+        assert status_result.contains("\"dirty\":false") && status_result.contains("\"conflict\":false")
+    }
+}

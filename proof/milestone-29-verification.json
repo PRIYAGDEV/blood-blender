@@ -1,0 +1,14 @@
+{
+  "atomic_error_unchanged": true,
+  "brush": "crease",
+  "falloff": "linear",
+  "independent_workflows": 2,
+  "repeat_render_equal": true,
+  "sha256": {
+    ".history.json": "71a458aa5f98dc9a2a1fe518df9aa806f73150a5e61bb87cd7166b38d9730029",
+    "render.png": "3c962ffd4925c8c30876cb23e939c3c37dc6f24cd827ec7a4b30ab004115b1c6",
+    "repeat.png": "3c962ffd4925c8c30876cb23e939c3c37dc6f24cd827ec7a4b30ab004115b1c6",
+    "scene.json": "6796c430c6c74d6758b0280bee4851f5cb3dec22f2747043f89ff6da032d5d40",
+    "scene.obj": "5aadd453c85aa0149ba30649ea49d1d368ea744bfa9f369b4d9de2a792c4d354"
+  }
+}

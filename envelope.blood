@@ -13,6 +13,8 @@ namespace blender
     InvalidMesh
     InvalidScene
     InvalidParams
+    Conflict
+    PermissionDenied
     Io
 }
 
@@ -25,6 +27,8 @@ pub fn ErrorKind.code(k: ErrorKind) -> str {
         .InvalidMesh => "invalid_mesh"
         .InvalidScene => "invalid_scene"
         .InvalidParams => "invalid_params"
+        .Conflict => "conflict"
+        .PermissionDenied => "permission_denied"
         .Io => "io"
     }
 }

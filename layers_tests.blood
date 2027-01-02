@@ -1,0 +1,184 @@
+namespace blender
+
+fn layers_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn layers_test_config() -> LayersConfig fails { WaveError } {
+    let data = layers_test_data("{\"layers\":[{\"name\":\"left\",\"objects\":[\"left\"],\"passes\":[\"combined\",\"depth\",\"normal\",\"emission\",\"mask\"]},{\"name\":\"right\",\"objects\":[\"right\"],\"passes\":[\"combined\",\"mask\"]}],\"composite\":[{\"layer\":\"left\"},{\"layer\":\"right\"}],\"background\":null}")?
+    layers_parse(data)?
+}
+
+fn layers_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add_material(Material { name: "left-mat", base_color: "#ff6038", metallic: 0.0, roughness: 0.5, emission: 0.5, alpha: 1.0 })?
+    s.add_material(Material { name: "right-mat", base_color: "#44aaff", metallic: 0.2, roughness: 0.35, emission: 0.25, alpha: 1.0 })?
+    let left = default_transform()
+    left.pos = Vec3 { x: -1.25, y: 0.0, z: 0.0 }
+    let right = default_transform()
+    right.pos = Vec3 { x: 1.25, y: 0.0, z: 0.0 }
+    s.add(Node { name: "left", parent: .None, transform: left, mesh: cube(1.5)?, material: .Some("left-mat") })?
+    s.add(Node { name: "right", parent: .None, transform: right, mesh: cube(1.5)?, material: .Some("right-mat") })?
+    s.settings.legacy_lighting = false
+    s.settings.tone_map = .Aces
+    s
+}
+
+fn layers_test_options() -> RenderOptions {
+    let options = legacy_options(false, 1u32)
+    options.legacy_lighting = false
+    options.tone_map = .Aces
+    options
+}
+
+fn layers_test_png(rgba: [u8]) -> Vec<u8> fails { image.Error } {
+    let pixels = Vec.new<u8>()
+    for value in rgba {
+        let _ = pixels.push(value)
+    }
+    image.png.encode(image.Image { w: 1u32, h: 1u32, pixels })?
+}
+
+fn layers_test_output(layer: str, pass: str, bytes: Vec<u8>) -> LayerOutput {
+    LayerOutput { layer: layer.clone(), pass: pass.clone(), path: "${layer}-${pass}.png", bytes: bytes.clone() }
+}
+
+fn layers_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "render layers config validation is actionable and atomic" {
+    let config = layers_test_config()?
+    assert config.layers.len() == 2u64
+    assert config.composite.len() == 2u64
+    assert config.layers[0].passes.len() == 5u64
+    let duplicate: Option<LayersConfig> = try { layers_parse(layers_test_data(r##"{"layers":[{"name":"a","objects":["left"],"passes":["combined"]},{"name":"a","objects":["right"],"passes":["combined"]}]}"##)?)? }
+    assert duplicate.is_none()
+    let unknown_pass: Option<LayersConfig> = try { layers_parse(layers_test_data("{\"layers\":[{\"name\":\"a\",\"objects\":[\"left\"],\"passes\":[\"unknown\"]}]}")?)? }
+    assert unknown_pass.is_none()
+    let unknown_layer: Option<LayersConfig> = try { layers_parse(layers_test_data("{\"layers\":[{\"name\":\"a\",\"objects\":[\"left\"],\"passes\":[\"combined\"}],\"composite\":[{\"layer\":\"ghost\"}]}")?)? }
+    assert unknown_layer.is_none()
+    let s = layers_test_scene()?
+    let missing: Option<()> = try { layers_validate_scene(s, layers_parse(layers_test_data("{\"layers\":[{\"name\":\"a\",\"objects\":[\"ghost\"],\"passes\":[\"combined\"]}]}")?)?)? }
+    assert missing.is_none()
+    let child = default_transform()
+    let with_child = layers_test_scene()?
+    with_child.add(Node { name: "child", parent: .Some("left"), transform: child, mesh: cube(0.5)?, material: .None })?
+    let parent: Option<()> = try { layers_validate_scene(with_child, layers_parse(layers_test_data("{\"layers\":[{\"name\":\"a\",\"objects\":[\"child\"],\"passes\":[\"combined\"]}]}")?)?)? }
+    assert parent.is_some()
+}
+
+test "render layers composite over add opacity and background match exact pixels" {
+    let bottom = layers_test_output("bottom", "combined", layers_test_png([100u8, 150u8, 200u8, 128u8])?)
+    let top = layers_test_output("top", "combined", layers_test_png([200u8, 100u8, 50u8, 128u8])?)
+    let outputs = Vec.new<LayerOutput>()
+    let _ = outputs.push(bottom.clone())
+    let _ = outputs.push(top.clone())
+    let over = Vec.new<LayerCompositeSpec>()
+    let _ = over.push(LayerCompositeSpec { layer: "bottom", opacity: 1.0, mode: "over" })
+    let _ = over.push(LayerCompositeSpec { layer: "top", opacity: 0.5, mode: "over" })
+    let config = LayersConfig { layers: Vec.new<LayerSpec>(), composite: over, background: .None }
+    let encoded = layers_composite(config, outputs.clone(), 1u32, 1u32)?
+    let decoded = image.decode(encoded, image.Caps { max_pixels: 1u64 })?
+    assert decoded.pixels[0] == 140u8
+    assert decoded.pixels[1] == 130u8
+    assert decoded.pixels[2] == 140u8
+    assert decoded.pixels[3] == 160u8
+    let add = Vec.new<LayerCompositeSpec>()
+    let _ = add.push(LayerCompositeSpec { layer: "bottom", opacity: 1.0, mode: "over" })
+    let _ = add.push(LayerCompositeSpec { layer: "top", opacity: 0.5, mode: "add" })
+    let add_config = LayersConfig { layers: Vec.new<LayerSpec>(), composite: add, background: .None }
+    let added = image.decode(layers_composite(add_config, outputs, 1u32, 1u32)?, image.Caps { max_pixels: 1u64 })?
+    assert added.pixels[0] == 150u8
+    assert added.pixels[1] == 175u8
+    assert added.pixels[2] == 213u8
+    assert added.pixels[3] == 128u8
+    let background = LayersConfig { layers: Vec.new<LayerSpec>(), composite: Vec.new<LayerCompositeSpec>(), background: .Some(color_to_id("#102030")?) }
+    let solid = image.decode(layers_composite(background, Vec.new<LayerOutput>(), 1u32, 1u32)?, image.Caps { max_pixels: 1u64 })?
+    assert solid.pixels[0] == 16u8 && solid.pixels[1] == 32u8 && solid.pixels[2] == 48u8 && solid.pixels[3] == 255u8
+}
+
+test "render layers orthographic passes are deterministic and composite aligns with full scene" {
+    let s = layers_test_scene()?
+    let config = layers_test_config()?
+    let bounds = scene_bounds(s)?
+    let camera = perspective_camera_for_scene(s, 32u32, 32u32)?
+    let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+    let options = layers_test_options()
+    options.shadows = true
+    let first = layers_render(s, config, request, 32u32, 32u32, options, "test")?
+    let second = layers_render(s, config, request, 32u32, 32u32, options, "test")?
+    assert first.len() == 8u64 && second.len() == 8u64
+    for i in 0..first.len() {
+        assert first[i].bytes == second[i].bytes
+        assert first[i].path == second[i].path
+    }
+    assert first[0].path == "test-left-combined.png"
+    assert first[7].path == "test-composite.png"
+    assert first[0].bytes != first[1].bytes
+    assert first[1].bytes != first[2].bytes
+    assert first[0].bytes != first[3].bytes
+    let mask = image.decode(first[4].bytes, image.Caps { max_pixels: 1024u64 })?
+    let transparent = false
+    let opaque = false
+    for i in 0..1024u64 {
+        if mask.pixels[i * 4u64 + 3u64] == 0u8 {
+            transparent = true
+        }
+        if mask.pixels[i * 4u64 + 3u64] == 255u8 {
+            opaque = true
+        }
+    }
+    assert transparent && opaque
+    let full_options = options
+    full_options.transparent_background = true
+    let orthographic_camera = Camera.new(.Iso, 32u32, 32u32, bounds)
+    let full = render_png_with_camera(s, orthographic_camera, bounds, 32u32, 32u32, full_options)?
+    assert first[7].bytes == full
+    let too_large: Option<Vec<LayerOutput>> = try { layers_render(s, config, request, 2048u32, 2048u32, options, "huge")? }
+    assert too_large.is_none()
+}
+
+test "render layers perspective composite aligns with full-scene bounded render" {
+    let s = layers_test_scene()?
+    let config = layers_test_config()?
+    let bounds = scene_bounds(s)?
+    let camera = perspective_camera_for_scene(s, 32u32, 32u32)?
+    let request = CameraRequest { projection: .Perspective, view: .Iso, camera }
+    let options = layers_test_options()
+    options.shadows = true
+    let outputs = layers_render(s, config, request, 32u32, 32u32, options, "perspective")?
+    let repeated = layers_render(s, config, request, 32u32, 32u32, options, "perspective")?
+    for i in 0..outputs.len() {
+        assert outputs[i].bytes == repeated[i].bytes
+    }
+    let full_options = options
+    full_options.transparent_background = true
+    let full = render_perspective_png_bounded(s, camera, bounds, 32u32, 32u32, full_options)?
+    assert outputs[outputs.len() - 1u64].bytes == full
+}
+
+test "render layers JSON-RPC writes deterministic outputs without mutating scene" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(layers_test_rpc("1", "create_scene", r##"{"materials":[{"name":"left-mat","base_color":"#ff6038","emission":0.5},{"name":"right-mat","base_color":"#44aaff","emission":0.25}],"objects":[{"name":"left","kind":"cube","size":1.5,"pos":[-1.25,0,0],"material":"left-mat"},{"name":"right","kind":"cube","size":1.5,"pos":[1.25,0,0],"material":"right-mat"}],"settings":{"legacy_lighting":false,"tone_map":"aces"}}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let before = std.sys.Fs.read_text("scene.json")?
+        let request = layers_test_rpc("2", "render_layers", r##"{"out":"rpc","width":32,"height":32,"ssaa":1,"shadows":false,"data":{"layers":[{"name":"left","objects":["left"],"passes":["combined","depth","normal","emission","mask"]},{"name":"right","objects":["right"],"passes":["combined","mask"]}],"composite":[{"layer":"left"},{"layer":"right"}],"background":null}}"##)
+        let response = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"ok\":true")
+        assert response.contains("rpc-composite.png")
+        assert std.sys.Fs.read_text("scene.json")? == before
+        let first = std.sys.Fs.read("rpc-composite.png")?
+        let left = std.sys.Fs.read("rpc-left-combined.png")?
+        let depth = std.sys.Fs.read("rpc-left-depth.png")?
+        assert first != left && left != depth
+        assert handle_line(request, ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert std.sys.Fs.read("rpc-composite.png")? == first
+        assert std.sys.Fs.read("rpc-left-combined.png")? == left
+        let bad = handle_line(layers_test_rpc("3", "render_layers", r##"{"out":"bad","width":32,"height":32,"data":{"layers":[{"name":"left","objects":["ghost"],"passes":["combined"]}]}}"##), ".", DEFAULT_MAX_TRIS)
+        assert bad.contains("\"ok\":false")
+        assert bad.contains("was not found")
+        assert !std.sys.Fs.exists("bad-left-combined.png")?
+        assert std.sys.Fs.read_text("scene.json")? == before
+    }
+}

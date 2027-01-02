@@ -192,7 +192,7 @@ fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
     let o = Options.new()
     let keys = o.keys
     let values = o.values
-    let numeric_keys = ["size", "radius", "height", "depth", "distance", "major_radius", "minor_radius", "amount", "ratio", "offset", "metallic", "roughness", "emission", "transmission", "ior", "thickness", "normal_strength", "bump_strength"]
+    let numeric_keys = ["size", "radius", "height", "depth", "distance", "major_radius", "minor_radius", "amount", "ratio", "offset", "epsilon", "grid", "metallic", "roughness", "emission", "transmission", "ior", "thickness", "normal_strength", "bump_strength"]
     for key in numeric_keys {
         if object.get_view(key) is .Some(value) {
             let number = agent_number_value(value, key)?
@@ -213,13 +213,23 @@ fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
             let _ = values.push(move text)
         }
     }
+    let bool_keys = ["proportional"]
+    for key in bool_keys {
+        if object.get_view(key) is .Some(value) {
+            let enabled = value.as_bool() ?? {
+                fail agent_invalid("$key must be a boolean")
+            }
+            let _ = keys.push(move key.clone())
+            let _ = values.push(if enabled { "true" } else { "false" })
+        }
+    }
     if object.get_view("color") is .Some(value) {
         let color = agent_string_value(value, "color")?
         let _ = agent_color_id(color)?
         let _ = keys.push(move "color")
         let _ = values.push(move color)
     }
-    let string_keys = ["mode", "with", "axis", "points", "balls", "text", "texture", "normal_texture", "bump_texture"]
+    let string_keys = ["mode", "with", "axis", "points", "balls", "text", "texture", "normal_texture", "bump_texture", "falloff", "snap", "snap_target"]
     for key in string_keys {
         if object.get_view(key) is .Some(value) {
             let text = if value.is_null() && (key == "texture" || key == "normal_texture" || key == "bump_texture") {
@@ -231,7 +241,7 @@ fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
             let _ = values.push(move text)
         }
     }
-    let texture_vector_keys = ["texture_repeat", "texture_offset", "normal"]
+    let texture_vector_keys = ["texture_repeat", "texture_offset", "normal", "center"]
     for key in texture_vector_keys {
         if object.get_view(key) is .Some(value) {
             let vector = agent_vec3(value, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, key)?
@@ -544,6 +554,7 @@ fn agent_node(value: std.json.Value, base: Option<Node>, s: Scene) -> Node fails
         keyframes: existing.keyframes.clone()
         easing: existing.easing.clone()
         loop_mode: existing.loop_mode.clone()
+        generated: existing.generated
     }
 }
 

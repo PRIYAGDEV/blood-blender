@@ -1,0 +1,265 @@
+namespace blender
+
+fn hdri_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn hdri_test_flat(width: u64, height: u64, r: u8, g: u8, b: u8, e: u8) -> Vec<u8> {
+    let out = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y $height +X $width\n")
+    for _ in 0..width * height {
+        let _ = out.push(r)
+        let _ = out.push(g)
+        let _ = out.push(b)
+        let _ = out.push(e)
+    }
+    out
+}
+
+fn hdri_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add_material(Material {
+        name: "surface"
+        base_color: "#b86b3d"
+        metallic: 0.35
+        roughness: 0.3
+        emission: 0.0
+        alpha: 1.0
+    })?
+    s.add(Node {
+        name: "sphere"
+        parent: .None
+        transform: default_transform()
+        mesh: sphere(1.0, 20u32, 10u32)?
+        material: .Some("surface")
+    })?
+    s.settings.legacy_lighting = false
+    s.settings.tone_map = .Aces
+    s
+}
+
+fn hdri_test_options() -> RenderOptions {
+    let options = legacy_options(false, 1u32)
+    options.legacy_lighting = false
+    options.tone_map = .Aces
+    options
+}
+
+fn hdri_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "hdri flat RGBE pixels decode to exact radiance values" {
+    provide { std.sys.MemFs } {
+        let bytes = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n")
+        let values: [u8; 8] = [128u8, 64u8, 32u8, 128u8, 255u8, 128u8, 0u8, 129u8]
+        for value in values {
+            let _ = bytes.push(value)
+        }
+        std.sys.Fs.write("flat.hdr", bytes)?
+        let asset = hdri_load_asset(".", "flat.hdr")?
+        assert asset.width == 2u64 && asset.height == 1u64
+        assert asset.pixels[0] == 0.5
+        assert asset.pixels[1] == 0.25
+        assert asset.pixels[2] == 0.125
+        assert asset.pixels[3] == 1.9921875
+        assert asset.pixels[4] == 1.0
+        assert asset.pixels[5] == 0.0
+    }
+}
+
+test "hdri scanline and old-style RLE decode deterministically" {
+    provide { std.sys.MemFs } {
+        let scanline = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n")
+        let marker: [u8; 4] = [2u8, 2u8, 0u8, 8u8]
+        for value in marker {
+            let _ = scanline.push(value)
+        }
+        let _ = scanline.push(8u8)
+        for _ in 0..8u64 {
+            let _ = scanline.push(128u8)
+        }
+        let _ = scanline.push(136u8)
+        let _ = scanline.push(64u8)
+        let _ = scanline.push(4u8)
+        for _ in 0..4u64 {
+            let _ = scanline.push(32u8)
+        }
+        let _ = scanline.push(132u8)
+        let _ = scanline.push(32u8)
+        let _ = scanline.push(136u8)
+        let _ = scanline.push(128u8)
+        std.sys.Fs.write("rle.hdr", scanline)?
+        let decoded = hdri_load_asset(".", "rle.hdr")?
+        for i in 0..8u64 {
+            assert decoded.pixels[i * 3u64] == 0.5
+            assert decoded.pixels[i * 3u64 + 1u64] == 0.25
+            assert decoded.pixels[i * 3u64 + 2u64] == 0.125
+        }
+        let old = std.bytes.of_str("#?RGBE\n\n-Y 1 +X 4\n")
+        let first: [u8; 4] = [128u8, 64u8, 32u8, 128u8]
+        for value in first {
+            let _ = old.push(value)
+        }
+        let repeat: [u8; 4] = [1u8, 1u8, 1u8, 3u8]
+        for value in repeat {
+            let _ = old.push(value)
+        }
+        std.sys.Fs.write("old.hdr", old)?
+        let old_decoded = hdri_load_asset(".", "old.hdr")?
+        for i in 0..4u64 {
+            assert old_decoded.pixels[i * 3u64] == 0.5
+            assert old_decoded.pixels[i * 3u64 + 1u64] == 0.25
+            assert old_decoded.pixels[i * 3u64 + 2u64] == 0.125
+        }
+        let truncated = hdri_test_flat(8u64, 1u64, 128u8, 64u8, 32u8, 128u8).slice(0u64, 20u64)
+        std.sys.Fs.write("truncated.hdr", truncated)?
+        let invalid: Option<HdriAsset> = try { hdri_load_asset(".", "truncated.hdr")? }
+        assert invalid.is_none()
+    }
+}
+
+test "hdri PNG loading and file validation errors are clean and atomic" {
+    provide { std.sys.MemFs } {
+        let rgba: [u8; 8] = [255u8, 128u8, 0u8, 255u8, 0u8, 64u8, 255u8, 255u8]
+        let pixels = Vec.new<u8>()
+        for value in rgba {
+            let _ = pixels.push(value)
+        }
+        let encoded = image.png.encode(image.Image { w: 2u32, h: 1u32, pixels })?
+        std.sys.Fs.write("env.png", encoded)?
+        let asset = hdri_load_asset(".", "env.png")?
+        assert asset.pixels[0] == 1.0
+        assert asset.pixels[1] == 128.0 / 255.0
+        assert asset.pixels[2] == 0.0
+        assert asset.pixels[3] == 0.0
+        assert asset.pixels[4] == 64.0 / 255.0
+        assert asset.pixels[5] == 1.0
+        let missing: Option<HdriAsset> = try { hdri_load_asset(".", "missing.hdr")? }
+        assert missing.is_none()
+        let traversal: Option<HdriAsset> = try { hdri_load_asset(".", "../escape.hdr")? }
+        assert traversal.is_none()
+        let suffix: Option<HdriAsset> = try { hdri_load_asset(".", "env.txt")? }
+        assert suffix.is_none()
+        std.sys.Fs.write("bad.hdr", std.bytes.of_str("not an hdr"))?
+        let malformed: Option<HdriAsset> = try { hdri_load_asset(".", "bad.hdr")? }
+        assert malformed.is_none()
+    }
+}
+
+test "hdri spherical projection preserves constant energy and rotation is deterministic" {
+    let asset = HdriAsset { width: 8u64, height: 4u64, pixels: Vec.filled<f64>(8u64 * 4u64 * 3u64, 1.0) }
+    let coefficients = hdri_project(asset.clone(), 0.0)
+    let repeated = hdri_project(asset.clone(), 0.0)
+    let directional = asset.clone()
+    directional.pixels[0] = 8.0
+    let directional_base = hdri_project(directional.clone(), 0.0)
+    let rotated = hdri_project(directional, 90.0)
+    for i in 0..27u64 {
+        assert coefficients[i].to_bits() == repeated[i].to_bits()
+    }
+    let options = hdri_test_options()
+    options.environment = EnvironmentOptions { enabled: true, intensity: 1.0, coefficients }
+    let direction = Vec3 { x: 0.3, y: 0.8, z: -0.2 }.normalized()
+    let radiance = hdri_radiance(direction, options)
+    let diffuse = hdri_diffuse(direction, options)
+    assert approx(radiance.x, 1.0, 0.0001)
+    assert approx(radiance.y, 1.0, 0.0001)
+    assert approx(radiance.z, 1.0, 0.0001)
+    assert approx(diffuse.x, 1.0, 0.0001)
+    assert approx(diffuse.y, 1.0, 0.0001)
+    assert approx(diffuse.z, 1.0, 0.0001)
+    options.environment.intensity = 2.0
+    assert approx(hdri_radiance(direction, options).x, 2.0, 0.0001)
+    let different = false
+    for i in 0..27u64 {
+        if directional_base[i].to_bits() != rotated[i].to_bits() {
+            different = true
+        }
+    }
+    assert different
+}
+
+test "hdri set update and delete preserve legacy state and reject atomically" {
+    let s = hdri_test_scene()?
+    s.settings.legacy_lighting = true
+    let before = scene_to_json(s)
+    let intensity: Option<WaveOutcome> = try { wave_apply(s.clone(), "hdri", "set", "main", hdri_test_data("{\"image\":\"env.hdr\",\"intensity\":17}")?)? }
+    assert intensity.is_none()
+    let rotation: Option<WaveOutcome> = try { wave_apply(s.clone(), "hdri", "set", "main", hdri_test_data("{\"image\":\"env.hdr\",\"rotation\":361}")?)? }
+    assert rotation.is_none()
+    let path: Option<WaveOutcome> = try { wave_apply(s.clone(), "hdri", "set", "main", hdri_test_data("{\"image\":\"../env.hdr\"}")?)? }
+    assert path.is_none()
+    assert scene_to_json(s) == before
+    let configured = wave_apply(s, "hdri", "set", "main", hdri_test_data("{\"image\":\"env.hdr\",\"intensity\":1.5,\"rotation\":25}")?)?
+    assert !configured.scene.settings.legacy_lighting
+    assert configured.scene.extensions.len() == 1u64
+    let updated = wave_apply(configured.scene, "hdri", "set", "main", hdri_test_data("{\"image\":\"env.hdr\",\"intensity\":2}")?)?
+    assert updated.scene.extensions.len() == 1u64
+    let second: Option<WaveOutcome> = try { wave_apply(updated.scene.clone(), "hdri", "set", "other", hdri_test_data("{\"image\":\"env.hdr\"}")?)? }
+    assert second.is_none()
+    assert updated.scene.extensions.len() == 1u64
+    let deleted = wave_apply(updated.scene, "hdri", "delete", "main", std.json.Value.Null)?
+    assert deleted.scene.extensions.is_empty()
+    assert deleted.scene.settings.legacy_lighting
+}
+
+test "hdri raster and path-traced renders are deterministic and change lighting" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("env.hdr", hdri_test_flat(8u64, 4u64, 128u8, 128u8, 128u8, 129u8))?
+        let s = hdri_test_scene()?
+        let configured = wave_apply(s.clone(), "hdri", "set", "main", hdri_test_data("{\"image\":\"env.hdr\",\"intensity\":1.5,\"rotation\":25}")?)?
+        let base = hdri_test_options()
+        let environment = hdri_render_options(configured.scene.clone(), ".", base)?
+        assert environment.environment.enabled
+        assert !environment.legacy_lighting
+        let camera = perspective_camera_for_scene(s, 32u32, 32u32)?
+        let request = CameraRequest { projection: .Orthographic, view: .Iso, camera }
+        let plain = render_camera_png(configured.scene.clone(), request, 32u32, 32u32, base)?
+        let first = render_camera_png(configured.scene.clone(), request, 32u32, 32u32, environment)?
+        let second = render_camera_png(configured.scene.clone(), request, 32u32, 32u32, environment)?
+        assert first == second
+        assert first != plain
+        let path_base = hdri_test_options()
+        path_base.path_tracing = true
+        path_base.path_samples = 2u64
+        path_base.path_bounces = 2u64
+        path_base.path_seed = 7u64
+        let path_environment = hdri_render_options(configured.scene.clone(), ".", path_base)?
+        let path_plain = render_camera_png(configured.scene.clone(), request, 16u32, 16u32, path_base)?
+        let path_first = render_camera_png(configured.scene.clone(), request, 16u32, 16u32, path_environment)?
+        let path_second = render_camera_png(configured.scene, request, 16u32, 16u32, path_environment)?
+        assert path_first == path_second
+        assert path_first != path_plain
+        let untouched = hdri_render_options(s, ".", base)?
+        assert !untouched.environment.enabled
+    }
+}
+
+test "hdri JSON-RPC validates files atomically lists renders and deletes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("env.hdr", hdri_test_flat(8u64, 4u64, 128u8, 128u8, 128u8, 129u8))?
+        let created = handle_line(hdri_test_rpc("1", "create_scene", r##"{"materials":[{"name":"surface","base_color":"#b86b3d","metallic":0.35,"roughness":0.3}],"objects":[{"name":"sphere","kind":"sphere","segments":16,"rings":8,"material":"surface"}],"settings":{"legacy_lighting":true,"tone_map":"aces"}}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let set = handle_line(hdri_test_rpc("2", "wave", r##"{"feature":"hdri","action":"set","name":"main","data":{"image":"env.hdr","intensity":1.5,"rotation":25}}"##), ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        let stored = std.sys.Fs.read_text("scene.json")?
+        assert stored.contains("hdri")
+        assert !stored.contains("coefficients")
+        let listed = handle_line(hdri_test_rpc("3", "wave", "{\"feature\":\"hdri\",\"action\":\"list\"}"), ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("env.hdr")
+        let request = hdri_test_rpc("4", "render", "{\"out\":\"hdri.png\",\"width\":32,\"height\":32,\"ssaa\":1,\"shadows\":false}")
+        assert handle_line(request, ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        let first = std.sys.Fs.read("hdri.png")?
+        assert handle_line(request, ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert std.sys.Fs.read("hdri.png")? == first
+        let rejected = handle_line(hdri_test_rpc("5", "wave", r##"{"feature":"hdri","action":"set","name":"main","data":{"image":"missing.hdr"}}"##), ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false")
+        assert rejected.contains("could not read hdri image")
+        assert std.sys.Fs.read_text("scene.json")? == stored
+        let deleted = handle_line(hdri_test_rpc("6", "wave", "{\"feature\":\"hdri\",\"action\":\"delete\",\"name\":\"main\"}"), ".", DEFAULT_MAX_TRIS)
+        assert deleted.contains("\"ok\":true")
+        let after = scene_from_json(std.sys.Fs.read_text("scene.json")?)?
+        assert after.extensions.is_empty()
+        assert after.settings.legacy_lighting
+    }
+}

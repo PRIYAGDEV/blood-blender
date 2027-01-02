@@ -26,6 +26,8 @@ pub struct Node {
     pub bones: Vec<Bone> = []
     pub skin: Vec<SkinWeight> = []
     pub pose_keyframes: Vec<PoseKeyframe> = []
+    pub generated: bool = false
+    pub layer_hidden: bool = false
 }
 
 pub struct TextureAsset {
@@ -45,6 +47,11 @@ pub struct TextureMapping {
     pub base_asset: TextureAsset
     pub normal_asset: TextureAsset
     pub bump_asset: TextureAsset
+    pub metallic_asset: TextureAsset
+    pub roughness_asset: TextureAsset
+    pub emission_asset: TextureAsset
+    pub alpha_asset: TextureAsset
+    pub transmission_asset: TextureAsset
 }
 
 pub struct Material {
@@ -58,6 +65,9 @@ pub struct Material {
     pub ior: f64 = DEFAULT_IOR
     pub thickness: f64 = DEFAULT_THICKNESS
     pub texture: Option<TextureMapping> = .None
+    pub fresnel_ior: f64 = 0.0
+    pub fresnel_strength: f64 = 0.0
+    pub fresnel_color: str = "#ffffff"
 }
 
 pub struct ParticleEmitter {
@@ -153,6 +163,13 @@ pub fn default_scene_settings() -> SceneSettings {
     }
 }
 
+@derive(std.Json)
+pub struct WaveExtension {
+    pub feature: str
+    pub name: str
+    pub data: std.json.Value
+}
+
 pub struct Scene {
     pub nodes: Vec<Node>
     pub max_tris: u64
@@ -165,6 +182,7 @@ pub struct Scene {
     pub particles: Vec<ParticleEmitter> = []
     pub bodies: Vec<RigidBody> = []
     pub cloth: Vec<ClothSim> = []
+    pub extensions: Vec<WaveExtension> = []
 }
 
 pub const SCENE_SCHEMA_VERSION: u64 = 10
@@ -228,6 +246,7 @@ pub fn Scene.new(max_tris: u64) -> Scene {
         particles: Vec.new<ParticleEmitter>()
         bodies: Vec.new<RigidBody>()
         cloth: Vec.new<ClothSim>()
+        extensions: Vec.new<WaveExtension>()
     }
 }
 

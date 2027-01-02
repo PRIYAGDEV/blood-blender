@@ -116,6 +116,9 @@ struct SnapshotMaterial {
     ior: f64 = DEFAULT_IOR
     thickness: f64 = DEFAULT_THICKNESS
     texture: Option<SnapshotTexture> = .None
+    fresnel_ior: f64 = 0.0
+    fresnel_strength: f64 = 0.0
+    fresnel_color: str = "#ffffff"
 }
 
 @derive(std.Json)
@@ -211,6 +214,7 @@ struct SnapshotDocument {
     particles: Vec<SnapshotParticle> = []
     bodies: Vec<SnapshotRigidBody> = []
     cloth: Vec<SnapshotCloth> = []
+    extensions: Vec<WaveExtension> = []
 }
 
 fn malformed_snapshot() -> SceneError {
@@ -338,6 +342,12 @@ fn push_json_material(move out: str, m: Material) -> str {
     if m.thickness != DEFAULT_THICKNESS {
         let thickness = format_f64(m.thickness)
         out.push(",\"thickness\":$thickness")
+    }
+    if m.fresnel_strength != 0.0 || m.fresnel_ior != 0.0 {
+        let ior = format_f64(m.fresnel_ior)
+        let strength = format_f64(m.fresnel_strength)
+        out.push(",\"fresnel_ior\":$ior,\"fresnel_strength\":$strength,\"fresnel_color\":")
+        push_json_string(mut out, m.fresnel_color)
     }
     if m.texture is .Some(mapping) {
         out.push(",\"texture\":")
@@ -476,12 +486,21 @@ pub fn scene_to_json(s: Scene) -> str {
         out.push(",\"cloth\":")
         out.push(physics_cloth_to_json(s.cloth))
     }
+    if !s.extensions.is_empty() {
+        out.push(",\"extensions\":")
+        out.push(std.json.encode(s.extensions))
+    }
     out.push(",\"nodes\":[")
+    let emitted = 0u64
     for i in 0..s.nodes.len() {
-        if i > 0 {
+        if s.nodes[i].generated {
+            continue
+        }
+        if emitted > 0 {
             out.push(",")
         }
         out.push(node_to_json(s.nodes[i]))
+        emitted += 1
     }
     out.push("]}")
     out
@@ -605,6 +624,9 @@ fn snapshot_material_from_json(move m: SnapshotMaterial) -> Material {
         } else {
             .None
         }
+        fresnel_ior: m.fresnel_ior
+        fresnel_strength: m.fresnel_strength
+        fresnel_color: m.fresnel_color
     }
 }
 
@@ -827,6 +849,9 @@ pub fn scene_from_json(text: str) -> Scene fails { SceneError } {
             damping: stored.damping
             stiffness: stored.stiffness
         })
+    }
+    for extension in move doc.extensions {
+        let _ = s.extensions.push(move extension)
     }
     physics_validate(s.clone()) catch {
         _ => fail malformed_snapshot(),

@@ -94,7 +94,7 @@ fn rpc_ssaa_option(params: std.json.Value) -> Option<u32> {
     .Some(default_render_options().ssaa)
 }
 
-fn rpc_render_options(params: std.json.Value) -> Option<RenderOptions> {
+fn rpc_render_options_default(params: std.json.Value, path_default: Option<bool>) -> Option<RenderOptions> {
     let defaults = default_render_options()
     let preset = if params.get_view("quality") is .Some(value) {
         value.as_bool() ?? { return .None }
@@ -102,6 +102,9 @@ fn rpc_render_options(params: std.json.Value) -> Option<RenderOptions> {
         false
     }
     let base = if preset { quality_render_options() } else { defaults }
+    if path_default is .Some(value) {
+        base.path_tracing = value
+    }
     let shadows = rpc_bool_option(params, "shadows", base.shadows) ?? { return .None }
     let ssaa = rpc_ssaa_option(params) ?? { return .None }
     let legacy = if params.get_view("legacy_lighting") is .Some(value) {
@@ -141,6 +144,10 @@ fn rpc_render_options(params: std.json.Value) -> Option<RenderOptions> {
         ShadingError.Invalid { .. } => return .None,
     }
     .Some(options)
+}
+
+fn rpc_render_options(params: std.json.Value) -> Option<RenderOptions> {
+    rpc_render_options_default(params, .None)
 }
 
 fn rpc_scene_bloom_options(params: std.json.Value, settings: SceneSettings, base: RenderOptions) -> Option<RenderOptions> {
@@ -440,6 +447,9 @@ fn rpc_render_frame(params: std.json.Value, dir: str, max_tris: u64) -> str need
     let textured = texture_load_scene(s.clone(), dir) catch {
         error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: texture_error_message(error) }, "null")
     }
+    let options = hdri_render_options(textured, dir, options) catch {
+        error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: wave_error_message(error) }, "null")
+    }
     let png = motion_render_camera_png(textured, frame, request, width, height, options) catch {
         MotionError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
         MotionError.NotFound { message } => return envelope_err(EnvelopeError { kind: .NotFound, message }, "null"),
@@ -700,8 +710,252 @@ fn rpc_import_interop(path: str, name: str, format: ImportFormat, dir: str, max_
     envelope_ok("{\"imported\":\"$escaped_name\",\"path\":\"$escaped_path\"}", summary_json(updated))
 }
 
+fn rpc_sequence_render(params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    let data_text = if params.get_view("data") is .Some(value) { std.json.encode(value) } else { std.json.encode(params) }
+    let data = wave_json_value(data_text) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    let config = sequence_parse(data) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    let out = rpc_param_str(params, "out") ?? "sequence"
+    let options = rpc_render_options(params) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid sequence-render options" }, "null")
+    }
+    let s = load_scene(dir, max_tris) catch {
+        _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+    }
+    let options = rpc_scene_bloom_options(params, s.settings, options) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid sequence-render bloom options" }, "null")
+    }
+    let request = rpc_camera_request(params, s, config.width, config.height) catch {
+        CameraError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+    } ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: CAMERA_ERROR }, "null")
+    }
+    let textured = texture_load_scene(s.clone(), dir) catch {
+        error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: texture_error_message(error) }, "null")
+    }
+    let options = hdri_render_options(textured, dir, options) catch {
+        error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: wave_error_message(error) }, "null")
+    }
+    let result = sequence_render(textured, config, request, options, dir, out) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    sequence_write(result) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    envelope_ok(result.manifest, summary_json(s))
+}
+
+fn rpc_grease_render(params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    let data_text = if params.get_view("data") is .Some(value) { std.json.encode(value) } else { std.json.encode(params) }
+    let data = wave_json_value(data_text) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    let config = grease_parse(data) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    let out = rpc_param_str(params, "out") ?? "grease"
+    let options = rpc_render_options(params) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid grease-render options" }, "null")
+    }
+    let s = load_scene(dir, max_tris) catch {
+        _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+    }
+    let options = if config.scene {
+        rpc_scene_bloom_options(params, s.settings, options) ?? {
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid grease-render bloom options" }, "null")
+        }
+    } else {
+        options
+    }
+    let request = rpc_camera_request(params, s, config.width, config.height) catch {
+        CameraError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+    } ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: CAMERA_ERROR }, "null")
+    }
+    let textured = if config.scene {
+        texture_load_scene(s.clone(), dir) catch {
+            error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: texture_error_message(error) }, "null")
+        }
+    } else {
+        s.clone()
+    }
+    let options = if config.scene {
+        hdri_render_options(textured, dir, options) catch {
+            error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: wave_error_message(error) }, "null")
+        }
+    } else {
+        options
+    }
+    let result = grease_render(textured, config, request, options, dir, out) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    grease_write(result) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    envelope_ok(result.manifest, summary_json(s))
+}
+
+fn rpc_asset_index(params: std.json.Value, dir: str) -> str needs { std.sys.Fs } {
+    let data_text = if params.get_view("data") is .Some(value) { std.json.encode(value) } else { std.json.encode(params) }
+    let data = wave_json_value(data_text) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    let config = asset_parse(data) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    let result = asset_index(config, dir) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    asset_write(result, dir) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    envelope_ok(result.index, "null")
+}
+
+fn rpc_collab(params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    let data_text = if params.get_view("data") is .Some(value) { std.json.encode(value) } else { std.json.encode(params) }
+    let data = wave_json_value(data_text) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    let config = collab_parse(data) catch {
+        error => return envelope_err(EnvelopeError { kind: error.kind, message: error.message }, "null")
+    }
+    let result = collab_execute(config, dir, max_tris) catch {
+        error => return envelope_err(EnvelopeError { kind: error.kind, message: error.message }, "null")
+    }
+    envelope_ok(result, "null")
+}
+
+fn rpc_plugin(params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    let data_text = if params.get_view("data") is .Some(value) { std.json.encode(value) } else { std.json.encode(params) }
+    let data = wave_json_value(data_text) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    let config = plugin_parse(data) catch {
+        error => return envelope_err(EnvelopeError { kind: error.kind, message: error.message }, "null")
+    }
+    let outcome = plugin_execute(config, dir, max_tris) catch {
+        error => return envelope_err(EnvelopeError { kind: error.kind, message: error.message }, "null")
+    }
+    if outcome.raw_envelope {
+        return outcome.data
+    }
+    envelope_ok(outcome.data, "null")
+}
+
+fn rpc_perf_render(params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    let data_text = if params.get_view("data") is .Some(value) { std.json.encode(value) } else { std.json.encode(params) }
+    let data = wave_json_value(data_text) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    let config = perf_parse(data) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    let out = rpc_param_str(params, "out") ?? "perf.png"
+    let width = rpc_param_uint(params, "width", 256).to_u32()
+    let height = rpc_param_uint(params, "height", 256).to_u32()
+    let options = rpc_render_options_default(params, Option<bool>.Some(true)) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid perf-render options" }, "null")
+    }
+    let s = load_scene(dir, max_tris) catch {
+        _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+    }
+    let options = rpc_scene_bloom_options(params, s.settings, options) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid perf-render bloom options" }, "null")
+    }
+    let request = rpc_camera_request(params, s, width, height) catch {
+        CameraError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+    } ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: CAMERA_ERROR }, "null")
+    }
+    let textured = texture_load_scene(s.clone(), dir) catch {
+        error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: texture_error_message(error) }, "null")
+    }
+    let options = hdri_render_options(textured, dir, options) catch {
+        error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: wave_error_message(error) }, "null")
+    }
+    let result = perf_render(textured, request, width, height, options, config) catch {
+        CameraError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+    }
+    make_parent_dirs(out) catch {
+        _ => return envelope_err(EnvelopeError { kind: .Io, message: "could not create parent directory for '$out'" }, "null")
+    }
+    std.sys.Fs.write(out, result.png) catch {
+        _ => return envelope_err(EnvelopeError { kind: .Io, message: "could not write '$out'" }, "null")
+    }
+    let escaped_out = json_escape(out)
+    envelope_ok("{\"rendered\":\"$escaped_out\",\"stats\":${result.stats_json}}", summary_json(s))
+}
+
+fn rpc_render_layers(params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    let data_text = if params.get_view("data") is .Some(value) { std.json.encode(value) } else { std.json.encode(params) }
+    let data = wave_json_value(data_text) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    let config = layers_parse(data) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    let out = rpc_param_str(params, "out") ?? "layers"
+    let width = rpc_param_uint(params, "width", 512).to_u32()
+    let height = rpc_param_uint(params, "height", 512).to_u32()
+    let options = rpc_render_options(params) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render-layers options" }, "null")
+    }
+    let s = load_scene(dir, max_tris) catch {
+        _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+    }
+    let options = rpc_scene_bloom_options(params, s.settings, options) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "invalid render-layers bloom options" }, "null")
+    }
+    let request = rpc_camera_request(params, s, width, height) catch {
+        CameraError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+    } ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: CAMERA_ERROR }, "null")
+    }
+    let textured = texture_load_scene(s.clone(), dir) catch {
+        error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: texture_error_message(error) }, "null")
+    }
+    let options = hdri_render_options(textured, dir, options) catch {
+        error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: wave_error_message(error) }, "null")
+    }
+    let outputs = layers_render(textured, config, request, width, height, options, out) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    layers_write(outputs) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null")
+    }
+    envelope_ok(layers_result_json(config, outputs, width, height), summary_json(s))
+}
+
 // Execute one method against the scene in `dir`. Returns the envelope text.
 fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    if method == "wave" {
+        return wave_rpc(params, dir, max_tris)
+    }
+    if method == "render_layers" || method == "render-layers" {
+        return rpc_render_layers(params, dir, max_tris)
+    }
+    if method == "sequence_render" || method == "sequence-render" {
+        return rpc_sequence_render(params, dir, max_tris)
+    }
+    if method == "grease_render" || method == "grease-render" {
+        return rpc_grease_render(params, dir, max_tris)
+    }
+    if method == "asset_index" || method == "asset-index" {
+        return rpc_asset_index(params, dir)
+    }
+    if method == "collab" {
+        return rpc_collab(params, dir, max_tris)
+    }
+    if method == "plugin" {
+        return rpc_plugin(params, dir, max_tris)
+    }
+    if method == "perf_render" || method == "perf-render" {
+        return rpc_perf_render(params, dir, max_tris)
+    }
     if method == "physics" {
         return rpc_physics(params, dir, max_tris)
     }
@@ -820,7 +1074,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         if target == "" || op == "" {
             return envelope_err(EnvelopeError { kind: .InvalidParams, message: "op needs target and op" }, "null")
         }
-        let known = op == "transform" || op == "extrude" || op == "solidify" || op == "subdivide" || op == "subsurface" || op == "decimate" || op == "knife" || op == "loopcut" || op == "bevel" || op == "material" || op == "color" || op == "boolean"
+        let known = op == "transform" || op == "proportional" || op == "extrude" || op == "solidify" || op == "subdivide" || op == "subsurface" || op == "decimate" || op == "knife" || op == "loopcut" || op == "bevel" || op == "material" || op == "color" || op == "boolean" || op == "weld" || op == "fill_holes" || op == "uv"
         if !known {
             return envelope_err(EnvelopeError { kind: .InvalidParams, message: "unknown operation '$op'" }, "null")
         }
@@ -857,7 +1111,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
             Option<str>.None
         }
         let format = parse_import_format(path, explicit) ?? {
-            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "import format must be obj, fbx, usd, usda or blend" }, "null")
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "import format must be obj, ply, stl, gltf, fbx, usd, usda or blend" }, "null")
         }
         if format != ImportFormat.Obj {
             return rpc_import_interop(path, name, format, dir, max_tris)
@@ -950,6 +1204,9 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         let textured = texture_load_scene(s.clone(), dir) catch {
             error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: texture_error_message(error) }, "null")
         }
+        let options = hdri_render_options(textured, dir, options) catch {
+            error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: wave_error_message(error) }, "null")
+        }
         let png = render_camera_png(textured, request, width, height, options) catch {
             CameraError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidMesh, message }, "null"),
         }
@@ -1004,7 +1261,7 @@ pub fn handle_line(line: str, dir: str, max_tris: u64) -> str needs { std.sys.Fs
         return rpc_error(id, RPC_INVALID_REQUEST, "method must be a string")
     }
     let params = request.get_view("params") ?? rpc_null_id()
-    let known = method_name == "new" || method_name == "light" || method_name == "add" || method_name == "op" || method_name == "import" || method_name == "keyframe" || method_name == "keyframe_set" || method_name == "keyframe_list" || method_name == "keyframe_delete" || method_name == "render_frame" || method_name == "render-frame" || method_name == "inspect" || method_name == "export" || method_name == "snapshot" || method_name == "rollback" || method_name == "render" || method_name == "rig" || method_name == "physics" || method_name == "create_scene" || method_name == "scene_patch" || method_name == "scene_diff" || method_name == "auto_layout" || method_name == "undo" || method_name == "redo" || method_name == "history" || method_name == "particle" || method_name == "particle_set" || method_name == "particle_list" || method_name == "particle_delete"
+    let known = method_name == "wave" || method_name == "new" || method_name == "light" || method_name == "add" || method_name == "op" || method_name == "import" || method_name == "keyframe" || method_name == "keyframe_set" || method_name == "keyframe_list" || method_name == "keyframe_delete" || method_name == "render_frame" || method_name == "render-frame" || method_name == "inspect" || method_name == "export" || method_name == "snapshot" || method_name == "rollback" || method_name == "render" || method_name == "render_layers" || method_name == "render-layers" || method_name == "sequence_render" || method_name == "sequence-render" || method_name == "grease_render" || method_name == "grease-render" || method_name == "asset_index" || method_name == "asset-index" || method_name == "collab" || method_name == "plugin" || method_name == "perf_render" || method_name == "perf-render" || method_name == "rig" || method_name == "physics" || method_name == "create_scene" || method_name == "scene_patch" || method_name == "scene_diff" || method_name == "auto_layout" || method_name == "undo" || method_name == "redo" || method_name == "history" || method_name == "particle" || method_name == "particle_set" || method_name == "particle_list" || method_name == "particle_delete"
     if !known {
         if !has_id {
             return ""

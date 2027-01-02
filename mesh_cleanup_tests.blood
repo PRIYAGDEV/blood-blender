@@ -1,0 +1,278 @@
+namespace blender
+
+fn cleanup_test_point(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+fn cleanup_test_uv() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+fn cleanup_test_quad() -> IndexedMesh {
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(cleanup_test_point(-1.0, -1.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(1.0, -1.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(1.0, 1.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(-1.0, 1.0, 0.0))
+    for _ in 0..4 {
+        let _ = m.uvs.push(cleanup_test_uv())
+    }
+    let _ = m.triangles.push(Triangle { a: 0u32, b: 1u32, c: 2u32 })
+    let _ = m.triangles.push(Triangle { a: 0u32, b: 2u32, c: 3u32 })
+    m.recompute_normals()
+    m
+}
+
+fn cleanup_test_open_cube() -> IndexedMesh fails { MeshError } {
+    let base = cube(2.0)?
+    let out = IndexedMesh.empty()
+    out.material_id = base.material_id
+    for i in 0..base.positions.len() {
+        let _ = out.positions.push(base.positions[i])
+        let _ = out.uvs.push(base.uvs[i])
+    }
+    for i in 2..base.triangles.len() {
+        let _ = out.triangles.push(base.triangles[i])
+    }
+    out.recompute_normals()
+    out
+}
+
+fn cleanup_test_duplicate_cube() -> IndexedMesh fails { MeshError } {
+    let m = cube(2.0)?
+    let first = m.triangles[0]
+    let duplicate = m.positions[0].add(cleanup_test_point(0.0001, 0.0, 0.0))
+    let _ = m.positions.push(duplicate)
+    let _ = m.normals.push(m.normals[0])
+    let _ = m.uvs.push(cleanup_test_point(0.75, 0.75, 0.0))
+    let _ = m.triangles.push(Triangle { a: first.b, b: first.c, c: first.a })
+    let _ = m.triangles.push(Triangle { a: 8u32, b: first.b, c: first.c })
+    let _ = m.triangles.push(Triangle { a: 0u32, b: 0u32, c: 1u32 })
+    m
+}
+
+fn cleanup_test_degenerate_mesh() -> IndexedMesh {
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(cleanup_test_point(0.0, 0.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(1.0, 0.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(0.0, 1.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(2.0, 0.0, 0.0))
+    for _ in 0..4 {
+        let _ = m.uvs.push(cleanup_test_uv())
+    }
+    let _ = m.triangles.push(Triangle { a: 0u32, b: 1u32, c: 2u32 })
+    let _ = m.triangles.push(Triangle { a: 1u32, b: 2u32, c: 0u32 })
+    let _ = m.triangles.push(Triangle { a: 0u32, b: 1u32, c: 1u32 })
+    let _ = m.triangles.push(Triangle { a: 0u32, b: 1u32, c: 3u32 })
+    m.recompute_normals()
+    m
+}
+
+fn cleanup_test_ambiguous_boundary() -> IndexedMesh {
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(cleanup_test_point(0.0, 0.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(1.0, 0.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(0.0, 1.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(-1.0, 0.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(0.0, -1.0, 0.0))
+    for _ in 0..5 {
+        let _ = m.uvs.push(cleanup_test_uv())
+    }
+    let _ = m.triangles.push(Triangle { a: 0u32, b: 1u32, c: 2u32 })
+    let _ = m.triangles.push(Triangle { a: 0u32, b: 3u32, c: 4u32 })
+    m.recompute_normals()
+    m
+}
+
+fn cleanup_test_non_manifold_edge() -> IndexedMesh {
+    let m = IndexedMesh.empty()
+    let _ = m.positions.push(cleanup_test_point(0.0, 0.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(1.0, 0.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(0.0, 1.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(0.0, -1.0, 0.0))
+    let _ = m.positions.push(cleanup_test_point(0.0, 0.0, 1.0))
+    for _ in 0..5 {
+        let _ = m.uvs.push(cleanup_test_uv())
+    }
+    let _ = m.triangles.push(Triangle { a: 0u32, b: 1u32, c: 2u32 })
+    let _ = m.triangles.push(Triangle { a: 1u32, b: 0u32, c: 3u32 })
+    let _ = m.triangles.push(Triangle { a: 0u32, b: 1u32, c: 4u32 })
+    m.recompute_normals()
+    m
+}
+
+fn cleanup_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+fn cleanup_test_args(items: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..items.len() {
+        let _ = out.push(items[i].clone())
+    }
+    out
+}
+
+test "weld merges exact and epsilon duplicates with stable first UVs" {
+    let source = cleanup_test_duplicate_cube()?
+    let exact = weld_mesh(source.clone(), 0.0)?
+    let welded = weld_mesh(source.clone(), 0.001)?
+    let repeated = weld_mesh(source, 0.001)?
+    assert exact.positions.len() == 9u64
+    assert welded.positions.len() == 8u64
+    assert welded.triangles.len() == 12u64
+    assert welded.uvs.len() == welded.positions.len()
+    assert approx(welded.uvs[0].x, 0.0, 0.0)
+    assert approx(welded.uvs[0].y, 0.0, 0.0)
+    assert mesh_hash_with_normals(welded.clone()) == mesh_hash_with_normals(repeated)
+    welded.validate()?
+}
+
+test "weld removes cyclic duplicates and degenerate triangles deterministically" {
+    let source = cleanup_test_degenerate_mesh()
+    let first = weld_mesh(source.clone(), 0.0)?
+    let second = weld_mesh(source, 0.0)?
+    assert first.positions.len() == 4u64
+    assert first.triangles.len() == 1u64
+    assert first.triangles[0].a == 0u32
+    assert first.triangles[0].b == 1u32
+    assert first.triangles[0].c == 2u32
+    assert mesh_hash_with_normals(first.clone()) == mesh_hash_with_normals(second)
+    first.validate()?
+    let invalid: Option<IndexedMesh> = try { weld_mesh(cleanup_test_quad(), -0.01)? }
+    assert invalid.is_none()
+    let non_finite: Option<IndexedMesh> = try { weld_mesh(cleanup_test_quad(), std.f64.NAN)? }
+    assert non_finite.is_none()
+}
+
+test "fill holes closes an open cube and leaves closed meshes unchanged" {
+    let closed = cube(2.0)?
+    let unchanged = fill_holes(closed.clone())?
+    assert mesh_hash_with_normals(unchanged.clone()) == mesh_hash_with_normals(closed)
+    let open = cleanup_test_open_cube()?
+    assert !watertight(open.clone())
+    let filled = fill_holes(open.clone())?
+    let repeated = fill_holes(open)?
+    assert filled.triangles.len() == 12u64
+    assert watertight(filled.clone())
+    assert watertight_oriented(filled.clone())
+    assert manifold(filled.clone())
+    assert describe(filled.clone()).boundary_edges == 0u64
+    assert mesh_hash_with_normals(filled.clone()) == mesh_hash_with_normals(repeated)
+    filled.validate()?
+}
+
+test "fill holes rejects ambiguous boundaries and non manifold edges" {
+    let ambiguous: Option<IndexedMesh> = try { fill_holes(cleanup_test_ambiguous_boundary())? }
+    assert ambiguous.is_none()
+    let non_manifold: Option<IndexedMesh> = try { fill_holes(cleanup_test_non_manifold_edge())? }
+    assert non_manifold.is_none()
+}
+
+test "planar and box UV projection normalize coordinates and preserve determinism" {
+    let quad = cleanup_test_quad()
+    let planar = project_uvs(quad.clone(), "planar", "z")?
+    let repeated = project_uvs(quad.clone(), "planar", "z")?
+    assert planar.uvs.len() == 4u64
+    assert approx(planar.uvs[0].x, 0.0, 0.000000001)
+    assert approx(planar.uvs[0].y, 0.0, 0.000000001)
+    assert approx(planar.uvs[2].x, 1.0, 0.000000001)
+    assert approx(planar.uvs[2].y, 1.0, 0.000000001)
+    assert mesh_hash(planar.clone()) == mesh_hash(repeated)
+    let planar_x = project_uvs(quad.clone(), "planar", "x")?
+    assert approx(planar_x.uvs[0].y, 0.5, 0.000000001)
+    let boxed = project_uvs(quad, "box", "z")?
+    assert mesh_hash(boxed.clone()) == mesh_hash(planar)
+    boxed.validate()?
+}
+
+test "cylindrical and spherical UV projection honor every axis" {
+    let source = sphere(1.0, 8u32, 4u32)?
+    let modes = ["cylindrical", "spherical"]
+    let axes = ["x", "y", "z"]
+    for mode in modes {
+        for axis in axes {
+            let first = project_uvs(source.clone(), mode, axis)?
+            let second = project_uvs(source.clone(), mode, axis)?
+            assert first.uvs.len() == first.positions.len()
+            assert mesh_hash_with_normals(first.clone()) == mesh_hash_with_normals(second)
+            for i in 0..first.uvs.len() {
+                assert first.uvs[i].is_finite()
+            }
+            first.validate()?
+        }
+    }
+    let cylindrical_x = project_uvs(source.clone(), "cylindrical", "x")?
+    let cylindrical_y = project_uvs(source.clone(), "cylindrical", "y")?
+    let spherical_x = project_uvs(source.clone(), "spherical", "x")?
+    let spherical_z = project_uvs(source, "spherical", "z")?
+    assert mesh_hash(cylindrical_x.clone()) != mesh_hash(cylindrical_y.clone())
+    assert mesh_hash(spherical_x.clone()) != mesh_hash(spherical_z.clone())
+}
+
+test "UV projection rejects invalid modes and axes" {
+    let bad_mode: Option<IndexedMesh> = try { project_uvs(cleanup_test_quad(), "warp", "z")? }
+    assert bad_mode.is_none()
+    let bad_axis: Option<IndexedMesh> = try { project_uvs(cleanup_test_quad(), "planar", "w")? }
+    assert bad_axis.is_none()
+}
+
+test "mesh cleanup RPC forwards epsilon and failures leave scene and history untouched" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(cleanup_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"mesh\",\"kind\":\"cube\"}]}"), "rpc", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let initial = load_scene("rpc", DEFAULT_MAX_TRIS)?
+        initial.nodes[0].mesh = cleanup_test_duplicate_cube()?
+        save_scene("rpc", initial)?
+        let before_scene = std.sys.Fs.read_text("rpc/scene.json")?
+        let before_history = std.sys.Fs.read_text("rpc/.history.json")?
+        let welded = handle_line(cleanup_test_rpc("2", "op", "{\"target\":\"mesh\",\"op\":\"weld\",\"epsilon\":0.001}"), "rpc", DEFAULT_MAX_TRIS)
+        assert welded.contains("\"ok\":true")
+        let updated = load_scene("rpc", DEFAULT_MAX_TRIS)?
+        assert updated.nodes[0].mesh.positions.len() == 8u64
+        assert updated.nodes[0].mesh.triangles.len() == 12u64
+        let after_scene = std.sys.Fs.read_text("rpc/scene.json")?
+        let after_history = std.sys.Fs.read_text("rpc/.history.json")?
+        assert after_scene != before_scene
+        let bad_epsilon = handle_line(cleanup_test_rpc("3", "op", "{\"target\":\"mesh\",\"op\":\"weld\",\"epsilon\":\"loud\"}"), "rpc", DEFAULT_MAX_TRIS)
+        assert bad_epsilon.contains("\"ok\":false")
+        assert bad_epsilon.contains("invalid_params")
+        assert std.sys.Fs.read_text("rpc/scene.json")? == after_scene
+        assert std.sys.Fs.read_text("rpc/.history.json")? == after_history
+        let bad_uv = handle_line(cleanup_test_rpc("4", "op", "{\"target\":\"mesh\",\"op\":\"uv\",\"mode\":\"warp\"}"), "rpc", DEFAULT_MAX_TRIS)
+        assert bad_uv.contains("\"ok\":false")
+        assert std.sys.Fs.read_text("rpc/scene.json")? == after_scene
+        assert std.sys.Fs.read_text("rpc/.history.json")? == after_history
+        let undone = handle_line(cleanup_test_rpc("5", "undo", "{}"), "rpc", DEFAULT_MAX_TRIS)
+        assert undone.contains("\"ok\":true")
+        assert std.sys.Fs.read_text("rpc/scene.json")? == before_scene
+        let redone = handle_line(cleanup_test_rpc("6", "redo", "{}"), "rpc", DEFAULT_MAX_TRIS)
+        assert redone.contains("\"ok\":true")
+        assert std.sys.Fs.read_text("rpc/scene.json")? == after_scene
+        assert before_history != after_history
+    }
+}
+
+test "mesh cleanup CLI exposes UV and strict weld errors as JSON" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let created = handle_line(cleanup_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"mesh\",\"kind\":\"cube\"}]}"), "cli", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        std.sys.Stdio.Capture.clear_stdout()
+        let uv_code = dispatch(parse_args(cleanup_test_args(["op", "mesh", "uv", "--mode", "planar", "--axis", "z", "--dir", "cli", "--json"])))
+        assert uv_code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"ok\":true")
+        let projected = load_scene("cli", DEFAULT_MAX_TRIS)?
+        assert projected.nodes[0].mesh.uvs.len() == projected.nodes[0].mesh.positions.len()
+        let before_scene = std.sys.Fs.read_text("cli/scene.json")?
+        let before_history = std.sys.Fs.read_text("cli/.history.json")?
+        std.sys.Stdio.Capture.clear_stdout()
+        let bad_code = dispatch(parse_args(cleanup_test_args(["op", "mesh", "weld", "--epsilon", "loud", "--dir", "cli", "--json"])))
+        assert bad_code == 1u8
+        let error = std.sys.Stdio.Capture.stdout_text()?
+        assert error.contains("\"ok\":false")
+        assert error.contains("invalid_params")
+        assert error.contains("epsilon")
+        assert std.sys.Fs.read_text("cli/scene.json")? == before_scene
+        assert std.sys.Fs.read_text("cli/.history.json")? == before_history
+    }
+}

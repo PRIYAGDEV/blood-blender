@@ -36,6 +36,11 @@ pub fn default_texture_mapping() -> TextureMapping {
         base_asset: empty_texture_asset()
         normal_asset: empty_texture_asset()
         bump_asset: empty_texture_asset()
+        metallic_asset: empty_texture_asset()
+        roughness_asset: empty_texture_asset()
+        emission_asset: empty_texture_asset()
+        alpha_asset: empty_texture_asset()
+        transmission_asset: empty_texture_asset()
     }
 }
 
@@ -103,7 +108,7 @@ pub fn texture_load_scene(move s: Scene, dir: str) -> Scene needs { std.sys.Fs }
         if s.materials[i].texture is .Some(existing) {
             let mapping = existing.clone()
             texture_validate_mapping(mapping)?
-            if mapping.image is .Some(path) && mapping.base_asset.width == 0 {
+            if mapping.image is .Some(path) && mapping.base_asset.width == 0 && !path.starts_with("shader://") {
                 mapping.base_asset = texture_load_asset(dir, path)?
             }
             if mapping.normal_image is .Some(path) && mapping.normal_asset.width == 0 {
@@ -165,6 +170,43 @@ pub fn texture_base_color(base: Vec3, texture: Option<TextureMapping>, uv: Vec3)
         }
     }
     base
+}
+
+pub fn texture_resolved_material(base: ResolvedMaterial, texture: Option<TextureMapping>, uv: Vec3) -> ResolvedMaterial {
+    let result = base
+    if texture is .Some(mapping) {
+        if mapping.metallic_asset.width > 0 && mapping.metallic_asset.height > 0 {
+            result.metallic = texture_sample(mapping.metallic_asset, mapping, uv).x
+        }
+        if mapping.roughness_asset.width > 0 && mapping.roughness_asset.height > 0 {
+            result.roughness = texture_sample(mapping.roughness_asset, mapping, uv).x
+        }
+        if mapping.emission_asset.width > 0 && mapping.emission_asset.height > 0 {
+            result.emission = texture_sample(mapping.emission_asset, mapping, uv).x * 4.0
+        }
+        if mapping.alpha_asset.width > 0 && mapping.alpha_asset.height > 0 {
+            result.alpha = texture_sample(mapping.alpha_asset, mapping, uv).x
+        }
+        if mapping.transmission_asset.width > 0 && mapping.transmission_asset.height > 0 {
+            result.transmission = texture_sample(mapping.transmission_asset, mapping, uv).x
+        }
+    }
+    result
+}
+
+pub fn shader_fragment_material(base: ResolvedMaterial, texture: Option<TextureMapping>, uv: Vec3, normal: Vec3, view: Vec3) -> ResolvedMaterial {
+    let result = texture_resolved_material(base, texture, uv)
+    result.base = texture_base_color(result.base, texture, uv)
+    if result.fresnel_strength <= 0.0 || result.fresnel_ior <= 1.0 || normal.length() <= 1e-12 || view.length() <= 1e-12 {
+        return result
+    }
+    let facing = std.f64.clamp(std.f64.abs(normal.normalized().dot(view.normalized())), 0.0, 1.0)
+    let ratio = (result.fresnel_ior - 1.0) / (result.fresnel_ior + 1.0)
+    let f0 = ratio * ratio
+    let fresnel = f0 + (1.0 - f0) * std.f64.pow(1.0 - facing, 5.0)
+    let amount = std.f64.clamp(fresnel * result.fresnel_strength, 0.0, 1.0)
+    result.base = result.base.scale(1.0 - amount).add(result.fresnel_color.scale(amount))
+    result
 }
 
 @derive(Copy) pub struct TextureVertex {
