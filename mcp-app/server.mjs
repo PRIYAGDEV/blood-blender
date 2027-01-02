@@ -582,11 +582,11 @@ server.registerTool(
   "scene_import",
   {
     title: "Import Mesh",
-    description: "Import OBJ, ASCII PLY, ASCII/binary STL, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian .blend mesh data into the current scene.",
+    description: "Import OBJ, ASCII PLY, ASCII/binary STL, glTF 2.0 with embedded buffers, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian .blend mesh data into the current scene.",
     inputSchema: {
       path: z.string(),
       name: z.string().optional(),
-      format: z.enum(["obj", "ply", "stl", "fbx", "usd", "usda", "blend"]).optional(),
+      format: z.enum(["obj", "ply", "stl", "gltf", "fbx", "usd", "usda", "blend"]).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
@@ -594,7 +594,7 @@ server.registerTool(
   async ({ path, name, format, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
     const params = { path: toPosixPath(resolve(targetDir, path)) };
-    if (name) params.name = name;
+    if (name !== undefined) params.name = name;
     if (format) params.format = format;
     const res = await client.call(targetDir, "import", params);
     recordActivity("import", res?.ok ? `Imported ${name || path}` : res?.error?.message || "failed", Boolean(res?.ok));

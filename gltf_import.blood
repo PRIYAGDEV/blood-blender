@@ -1,0 +1,540 @@
+namespace blender
+
+const GLTF_IMPORT_MAX_BUFFERS: u64 = 64
+const GLTF_IMPORT_MAX_NODES: u64 = 4096
+const GLTF_IMPORT_MAX_ACCESSORS: u64 = 1_000_000
+
+pub struct GltfAsset {
+    pub nodes: Vec<Node>
+    pub materials: Vec<Material>
+}
+
+struct GltfAccessorInfo {
+    buffer_index: u64
+    offset: u64
+    view_end: u64
+    stride: u64
+    component_size: u64
+    component_type: u64
+    count: u64
+    components: u64
+}
+
+fn gltf_import_required_u64(value: std.json.Value, key: str, context: str) -> u64 fails { FileFormatError } {
+    let field = value.get_view(key) ?? {
+        fail mesh_import_invalid("$context is missing $key")
+    }
+    field.as_u64() ?? {
+        fail mesh_import_invalid("$context $key must be a non-negative integer")
+    }
+}
+
+fn gltf_import_optional_u64(value: std.json.Value, key: str, fallback: u64, context: str) -> u64 fails { FileFormatError } {
+    if value.get_view(key) is .Some(field) {
+        return field.as_u64() ?? {
+            fail mesh_import_invalid("$context $key must be a non-negative integer")
+        }
+    }
+    fallback
+}
+
+fn gltf_import_string(value: std.json.Value, key: str, fallback: str, context: str) -> str fails { FileFormatError } {
+    if value.get_view(key) is .Some(field) {
+        return field.as_str() ?? {
+            fail mesh_import_invalid("$context $key must be a string")
+        }
+    }
+    fallback.clone()
+}
+
+fn gltf_import_array(value: std.json.Value, key: str, context: str, cap: u64) -> u64 fails { FileFormatError } {
+    let items = value.get_view(key) ?? {
+        fail mesh_import_invalid("$context is missing $key")
+    }
+    if !items.is_array() || items.len() > cap {
+        fail mesh_import_invalid("$context $key must be an array within the safety cap")
+    }
+    items.len()
+}
+
+fn gltf_import_factor(value: std.json.Value, context: str) -> f64 fails { FileFormatError } {
+    let number = value.as_f64() ?? {
+        fail mesh_import_invalid("$context must be a number")
+    }
+    if !std.f64.is_finite(number) || number < 0.0 || number > 1.0 {
+        fail mesh_import_invalid("$context must be finite and between 0 and 1")
+    }
+    number
+}
+
+fn gltf_import_optional_factor(value: std.json.Value, key: str, fallback: f64, context: str) -> f64 fails { FileFormatError } {
+    if value.get_view(key) is .Some(field) {
+        return gltf_import_factor(field, context)?
+    }
+    fallback
+}
+
+fn gltf_import_channel(value: f64) -> u64 {
+    (std.f64.clamp(value, 0.0, 1.0) * 255.0).round().to_u64()
+}
+
+fn gltf_import_color(color: Vec3) -> str {
+    let red = gltf_import_channel(color.x)
+    let green = gltf_import_channel(color.y)
+    let blue = gltf_import_channel(color.z)
+    id_to_color(16777216u32 + (red * 65536u64 + green * 256u64 + blue).to_u32())
+}
+
+fn gltf_import_materials(root: std.json.Value) -> Vec<Material> fails { FileFormatError } {
+    let materials = Vec.new<Material>()
+    if root.get_view("materials") is .None {
+        return materials
+    }
+    let count = gltf_import_array(root, "materials", "glTF", GLTF_IMPORT_MAX_NODES)?
+    let items = root.get_view("materials") ?? {
+        fail mesh_import_invalid("glTF materials are missing")
+    }
+    for i in 0..count {
+        let value = items.at_view(i) ?? {
+            fail mesh_import_invalid("glTF material $i is missing")
+        }
+        if !value.is_object() {
+            fail mesh_import_invalid("glTF material $i must be an object")
+        }
+        let name = gltf_import_string(value, "name", "material-${i + 1u64}", "glTF material")?
+        let color = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        let alpha = 1.0
+        let metallic = 1.0
+        let roughness = 1.0
+        if value.get_view("pbrMetallicRoughness") is .Some(pbr) {
+            if !pbr.is_object() {
+                fail mesh_import_invalid("glTF material $i pbrMetallicRoughness must be an object")
+            }
+            if pbr.get_view("baseColorFactor") is .Some(factor) {
+                if !factor.is_array() || factor.len() != 4u64 {
+                    fail mesh_import_invalid("glTF material $i baseColorFactor must contain four numbers")
+                }
+                color.x = gltf_import_factor(factor.at_view(0) ?? { fail mesh_import_invalid("glTF base color is missing red") }, "glTF base color red")?
+                color.y = gltf_import_factor(factor.at_view(1) ?? { fail mesh_import_invalid("glTF base color is missing green") }, "glTF base color green")?
+                color.z = gltf_import_factor(factor.at_view(2) ?? { fail mesh_import_invalid("glTF base color is missing blue") }, "glTF base color blue")?
+                alpha = gltf_import_factor(factor.at_view(3) ?? { fail mesh_import_invalid("glTF base color is missing alpha") }, "glTF base color alpha")?
+            }
+            metallic = gltf_import_optional_factor(pbr, "metallicFactor", 1.0, "glTF metallicFactor")?
+            roughness = gltf_import_optional_factor(pbr, "roughnessFactor", 1.0, "glTF roughnessFactor")?
+        }
+        let _ = materials.push(Material {
+            name: name.clone()
+            base_color: gltf_import_color(color)
+            metallic
+            roughness
+            emission: 0.0
+            alpha
+        })
+    }
+    materials
+}
+
+fn gltf_import_buffers(root: std.json.Value) -> Vec<Vec<u8>> fails { FileFormatError } {
+    let buffers = Vec.new<Vec<u8>>()
+    if root.get_view("buffers") is .None {
+        return buffers
+    }
+    let count = gltf_import_array(root, "buffers", "glTF", GLTF_IMPORT_MAX_BUFFERS)?
+    let items = root.get_view("buffers") ?? {
+        fail mesh_import_invalid("glTF buffers are missing")
+    }
+    let total: u64 = 0
+    for i in 0..count {
+        let value = items.at_view(i) ?? {
+            fail mesh_import_invalid("glTF buffer $i is missing")
+        }
+        let wanted = gltf_import_required_u64(value, "byteLength", "glTF buffer")?
+        if wanted > MESH_IMPORT_MAX_FILE || total + wanted > MESH_IMPORT_MAX_FILE {
+            fail mesh_import_invalid("glTF buffers exceed the 64MiB safety cap")
+        }
+        let uri = gltf_import_string(value, "uri", "", "glTF buffer")?
+        if !uri.starts_with("data:") {
+            fail mesh_import_invalid("external glTF buffers are not supported; embed the buffer as a data URI")
+        }
+        let marker = uri.find(";base64,") ?? {
+            fail mesh_import_invalid("glTF buffer data URI must use base64 encoding")
+        }
+        let encoded = uri[marker + 8u64..uri.len()].clone()
+        let decoded = std.enc.base64_decode_vec(encoded, .Standard) catch {
+            _ => fail mesh_import_invalid("glTF buffer $i has invalid base64 data")
+        }
+        if decoded.len() != wanted {
+            fail mesh_import_invalid("glTF buffer $i byteLength does not match its decoded data")
+        }
+        total += wanted
+        let _ = buffers.push(decoded)
+    }
+    buffers
+}
+
+fn gltf_import_component_size(component_type: u64) -> Option<u64> {
+    if component_type == 5120u64 || component_type == 5121u64 { return .Some(1u64) }
+    if component_type == 5122u64 || component_type == 5123u64 { return .Some(2u64) }
+    if component_type == 5125u64 || component_type == 5126u64 { return .Some(4u64) }
+    .None
+}
+
+fn gltf_import_accessor(root: std.json.Value, buffers: Vec<Vec<u8>>, index: u64, components: u64, indices: bool) -> GltfAccessorInfo fails { FileFormatError } {
+    let accessor_count = gltf_import_array(root, "accessors", "glTF", GLTF_IMPORT_MAX_ACCESSORS)?
+    if index >= accessor_count {
+        fail mesh_import_invalid("glTF accessor index $index is out of range")
+    }
+    let accessors = root.get_view("accessors") ?? {
+        fail mesh_import_invalid("glTF accessors are missing")
+    }
+    let accessor = accessors.at_view(index) ?? {
+        fail mesh_import_invalid("glTF accessor $index is missing")
+    }
+    if accessor.get_view("sparse") is .Some(_) {
+        fail mesh_import_invalid("sparse glTF accessors are not supported")
+    }
+    let view_index = gltf_import_required_u64(accessor, "bufferView", "glTF accessor")?
+    let component_type = gltf_import_required_u64(accessor, "componentType", "glTF accessor")?
+    let component_size = gltf_import_component_size(component_type) ?? {
+        fail mesh_import_invalid("glTF accessor $index has an unsupported componentType")
+    }
+    if indices {
+        if component_type != 5121u64 && component_type != 5123u64 && component_type != 5125u64 {
+            fail mesh_import_invalid("glTF indices must use unsigned byte, short, or int components")
+        }
+    } else if component_type != 5126u64 {
+        fail mesh_import_invalid("glTF positions, normals, and UVs must use float components")
+    }
+    let count = gltf_import_required_u64(accessor, "count", "glTF accessor")?
+    if count == 0u64 || count > GLTF_IMPORT_MAX_ACCESSORS {
+        fail mesh_import_invalid("glTF accessor $index has an invalid count")
+    }
+    let kind = gltf_import_string(accessor, "type", "", "glTF accessor")?
+    let expected = if components == 1u64 { "SCALAR" } else if components == 2u64 { "VEC2" } else { "VEC3" }
+    if kind != expected {
+        fail mesh_import_invalid("glTF accessor $index must have type $expected")
+    }
+    let view_count = gltf_import_array(root, "bufferViews", "glTF", GLTF_IMPORT_MAX_ACCESSORS)?
+    if view_index >= view_count {
+        fail mesh_import_invalid("glTF bufferView index $view_index is out of range")
+    }
+    let views = root.get_view("bufferViews") ?? {
+        fail mesh_import_invalid("glTF bufferViews are missing")
+    }
+    let view = views.at_view(view_index) ?? {
+        fail mesh_import_invalid("glTF bufferView $view_index is missing")
+    }
+    let buffer_index = gltf_import_required_u64(view, "buffer", "glTF bufferView")?
+    if buffer_index >= buffers.len() {
+        fail mesh_import_invalid("glTF bufferView $view_index references a missing buffer")
+    }
+    let view_offset = gltf_import_optional_u64(view, "byteOffset", 0u64, "glTF bufferView")?
+    let view_length = gltf_import_required_u64(view, "byteLength", "glTF bufferView")?
+    let accessor_offset = gltf_import_optional_u64(accessor, "byteOffset", 0u64, "glTF accessor")?
+    if view_offset > MESH_IMPORT_MAX_FILE || view_length > MESH_IMPORT_MAX_FILE || accessor_offset > MESH_IMPORT_MAX_FILE {
+        fail mesh_import_invalid("glTF accessor offsets exceed the 64MiB safety cap")
+    }
+    let element_size = component_size * components
+    let stride = gltf_import_optional_u64(view, "byteStride", element_size, "glTF bufferView")?
+    if stride < element_size || stride > MESH_IMPORT_MAX_FILE {
+        fail mesh_import_invalid("glTF bufferView $view_index has an invalid byteStride")
+    }
+    let span = accessor_offset + (count - 1u64) * stride + element_size
+    if span > view_length || view_offset + view_length > buffers[buffer_index].len() {
+        fail mesh_import_invalid("glTF accessor $index exceeds its bufferView")
+    }
+    GltfAccessorInfo {
+        buffer_index
+        offset: view_offset + accessor_offset
+        view_end: view_offset + view_length
+        stride
+        component_size
+        component_type
+        count
+        components
+    }
+}
+
+fn gltf_import_raw(buffers: Vec<Vec<u8>>, info: GltfAccessorInfo, element: u64, component: u64) -> u64 fails { FileFormatError } {
+    if element >= info.count || component >= info.components {
+        fail mesh_import_invalid("glTF accessor read is out of range")
+    }
+    let offset = info.offset + element * info.stride + component * info.component_size
+    if offset + info.component_size > info.view_end {
+        fail mesh_import_invalid("glTF accessor read exceeds its bufferView")
+    }
+    let bytes = buffers[info.buffer_index]
+    if info.component_size == 1u64 {
+        return bytes[offset].to_u64()
+    }
+    if info.component_size == 2u64 {
+        return bytes[offset].to_u64() | (bytes[offset + 1u64].to_u64() << 8)
+    }
+    let value = mesh_import_u32(bytes, offset) ?? {
+        fail mesh_import_invalid("glTF accessor read is truncated")
+    }
+    return value.to_u64()
+}
+
+fn gltf_import_float(buffers: Vec<Vec<u8>>, info: GltfAccessorInfo, element: u64, component: u64) -> f64 fails { FileFormatError } {
+    if info.component_type != 5126u64 {
+        fail mesh_import_invalid("glTF float accessor has the wrong component type")
+    }
+    let bits = gltf_import_raw(buffers, info, element, component)?
+    let value = std.f32.from_bits(bits.to_u32()).to_f64()
+    if !std.f64.is_finite(value) {
+        fail mesh_import_invalid("glTF accessor values must be finite")
+    }
+    value
+}
+
+fn gltf_import_scene_order(root: std.json.Value) -> Vec<u64> fails { FileFormatError } {
+    let order = Vec.new<u64>()
+    let node_count = gltf_import_array(root, "nodes", "glTF", GLTF_IMPORT_MAX_NODES)?
+    if root.get_view("scenes") is .None {
+        for i in 0..node_count {
+            let _ = order.push(i)
+        }
+        return order
+    }
+    let scene_count = gltf_import_array(root, "scenes", "glTF", GLTF_IMPORT_MAX_NODES)?
+    let scene_index = gltf_import_optional_u64(root, "scene", 0u64, "glTF")?
+    if scene_index >= scene_count {
+        fail mesh_import_invalid("glTF scene index is out of range")
+    }
+    let scenes = root.get_view("scenes") ?? {
+        fail mesh_import_invalid("glTF scenes are missing")
+    }
+    let scene = scenes.at_view(scene_index) ?? {
+        fail mesh_import_invalid("glTF scene is missing")
+    }
+    if scene.get_view("nodes") is .None {
+        return order
+    }
+    let count = gltf_import_array(scene, "nodes", "glTF scene", GLTF_IMPORT_MAX_NODES)?
+    let items = scene.get_view("nodes") ?? {
+        fail mesh_import_invalid("glTF scene nodes are missing")
+    }
+    for i in 0..count {
+        let value = items.at_view(i) ?? {
+            fail mesh_import_invalid("glTF scene node $i is missing")
+        }
+        let index = value.as_u64() ?? {
+            fail mesh_import_invalid("glTF scene node indices must be non-negative integers")
+        }
+        if index >= node_count {
+            fail mesh_import_invalid("glTF scene node index $index is out of range")
+        }
+        let _ = order.push(index)
+    }
+    order
+}
+
+pub fn parse_gltf(text: str) -> GltfAsset fails { FileFormatError } {
+    if text.len() > MESH_IMPORT_MAX_FILE {
+        fail mesh_import_invalid("glTF input exceeds the 64MiB safety cap")
+    }
+    let root = std.json.decode<std.json.Value>(text) catch {
+        _ => fail mesh_import_invalid("glTF is not valid JSON")
+    }
+    if !root.is_object() {
+        fail mesh_import_invalid("glTF root must be an object")
+    }
+    let asset = root.get_view("asset") ?? {
+        fail mesh_import_invalid("glTF is missing its asset declaration")
+    }
+    let version = gltf_import_string(asset, "version", "", "glTF asset")?
+    if version != "2.0" {
+        fail mesh_import_invalid("glTF version 2.0 is required")
+    }
+    let buffers = gltf_import_buffers(root)?
+    let materials = gltf_import_materials(root)?
+    let mesh_count = gltf_import_array(root, "meshes", "glTF", GLTF_IMPORT_MAX_NODES)?
+    let _ = gltf_import_array(root, "nodes", "glTF", GLTF_IMPORT_MAX_NODES)?
+    let meshes = root.get_view("meshes") ?? {
+        fail mesh_import_invalid("glTF meshes are missing")
+    }
+    let node_items = root.get_view("nodes") ?? {
+        fail mesh_import_invalid("glTF nodes are missing")
+    }
+    let order = gltf_import_scene_order(root)?
+    let nodes = Vec.new<Node>()
+    for order_index in 0..order.len() {
+        let node_index = order[order_index]
+        let node_value = node_items.at_view(node_index) ?? {
+            fail mesh_import_invalid("glTF node $node_index is missing")
+        }
+        for key in ["matrix", "translation", "rotation", "scale", "children"] {
+            if node_value.get_view(key) is .Some(_) {
+                fail mesh_import_invalid("glTF node transforms and hierarchies are not supported; bake them before import")
+            }
+        }
+        if node_value.get_view("mesh") is .None {
+            continue
+        }
+        let mesh_index = gltf_import_required_u64(node_value, "mesh", "glTF node")?
+        if mesh_index >= mesh_count {
+            fail mesh_import_invalid("glTF node mesh index $mesh_index is out of range")
+        }
+        let mesh_value = meshes.at_view(mesh_index) ?? {
+            fail mesh_import_invalid("glTF mesh $mesh_index is missing")
+        }
+        let mesh_name = gltf_import_string(mesh_value, "name", "mesh-${node_index + 1u64}", "glTF mesh")?
+        let name = gltf_import_string(node_value, "name", mesh_name, "glTF node")?
+        let primitive_count = gltf_import_array(mesh_value, "primitives", "glTF mesh", 1u64)?
+        if primitive_count != 1u64 {
+            fail mesh_import_invalid("glTF meshes must contain exactly one primitive")
+        }
+        let primitives = mesh_value.get_view("primitives") ?? {
+            fail mesh_import_invalid("glTF mesh primitives are missing")
+        }
+        let primitive = primitives.at_view(0u64) ?? {
+            fail mesh_import_invalid("glTF primitive is missing")
+        }
+        let mode = gltf_import_optional_u64(primitive, "mode", 4u64, "glTF primitive")?
+        if mode != 4u64 {
+            fail mesh_import_invalid("glTF import supports triangle mode 4 only")
+        }
+        let attributes = primitive.get_view("attributes") ?? {
+            fail mesh_import_invalid("glTF primitive is missing attributes")
+        }
+        if !attributes.is_object() {
+            fail mesh_import_invalid("glTF primitive attributes must be an object")
+        }
+        let position_accessor = gltf_import_required_u64(attributes, "POSITION", "glTF attributes")?
+        let position_info = gltf_import_accessor(root, buffers, position_accessor, 3u64, false)?
+        if position_info.count > MESH_IMPORT_MAX_VERTICES {
+            fail mesh_import_invalid("glTF mesh exceeds the vertex cap")
+        }
+        let mesh = IndexedMesh.empty()
+        for vertex in 0..position_info.count {
+            let point = Vec3 {
+                x: gltf_import_float(buffers, position_info, vertex, 0u64)?
+                y: gltf_import_float(buffers, position_info, vertex, 1u64)?
+                z: gltf_import_float(buffers, position_info, vertex, 2u64)?
+            }
+            let _ = mesh_import_push_vertex(mut mesh, point)
+        }
+        let normal_values = Vec.new<Vec3>()
+        if attributes.get_view("NORMAL") is .Some(value) {
+            let accessor = value.as_u64() ?? {
+                fail mesh_import_invalid("glTF NORMAL accessor must be a non-negative integer")
+            }
+            let info = gltf_import_accessor(root, buffers, accessor, 3u64, false)?
+            if info.count != position_info.count {
+                fail mesh_import_invalid("glTF NORMAL count must match POSITION count")
+            }
+            for vertex in 0..info.count {
+                let normal = Vec3 {
+                    x: gltf_import_float(buffers, info, vertex, 0u64)?
+                    y: gltf_import_float(buffers, info, vertex, 1u64)?
+                    z: gltf_import_float(buffers, info, vertex, 2u64)?
+                }
+                let _ = normal_values.push(normal)
+            }
+        }
+        let uv_values = Vec.new<Vec3>()
+        if attributes.get_view("TEXCOORD_0") is .Some(value) {
+            let accessor = value.as_u64() ?? {
+                fail mesh_import_invalid("glTF TEXCOORD_0 accessor must be a non-negative integer")
+            }
+            let info = gltf_import_accessor(root, buffers, accessor, 2u64, false)?
+            if info.count != position_info.count {
+                fail mesh_import_invalid("glTF TEXCOORD_0 count must match POSITION count")
+            }
+            for vertex in 0..info.count {
+                let uv = Vec3 {
+                    x: gltf_import_float(buffers, info, vertex, 0u64)?
+                    y: gltf_import_float(buffers, info, vertex, 1u64)?
+                    z: 0.0
+                }
+                let _ = uv_values.push(uv)
+            }
+        }
+        if primitive.get_view("indices") is .Some(value) {
+            let accessor = value.as_u64() ?? {
+                fail mesh_import_invalid("glTF indices accessor must be a non-negative integer")
+            }
+            let info = gltf_import_accessor(root, buffers, accessor, 1u64, true)?
+            if info.count % 3u64 != 0u64 || info.count / 3u64 > DEFAULT_MAX_TRIS {
+                fail mesh_import_invalid("glTF index count must be a multiple of three within the triangle budget")
+            }
+            for triangle in 0..info.count / 3u64 {
+                let a = gltf_import_raw(buffers, info, triangle * 3u64, 0u64)?
+                let b = gltf_import_raw(buffers, info, triangle * 3u64 + 1u64, 0u64)?
+                let c = gltf_import_raw(buffers, info, triangle * 3u64 + 2u64, 0u64)?
+                if a >= position_info.count || b >= position_info.count || c >= position_info.count {
+                    fail mesh_import_invalid("glTF triangle index is out of range")
+                }
+                mesh_import_push_triangle(mut mesh, a.to_u32(), b.to_u32(), c.to_u32(), "glTF")?
+            }
+        } else {
+            if position_info.count % 3u64 != 0u64 {
+                fail mesh_import_invalid("non-indexed glTF POSITION count must be a multiple of three")
+            }
+            for triangle in 0..position_info.count / 3u64 {
+                let a = (triangle * 3u64).to_u32()
+                mesh_import_push_triangle(mut mesh, a, a + 1u32, a + 2u32, "glTF")?
+            }
+        }
+        mesh.recompute_normals()
+        for i in 0..normal_values.len() {
+            mesh.normals[i] = normal_values[i]
+        }
+        for i in 0..uv_values.len() {
+            mesh.uvs[i] = uv_values[i]
+        }
+        mesh_import_validate(mesh, "glTF")?
+        let material: Option<str> = .None
+        if primitive.get_view("material") is .Some(value) {
+            let index = value.as_u64() ?? {
+                fail mesh_import_invalid("glTF primitive material must be a non-negative integer")
+            }
+            if index >= materials.len() {
+                fail mesh_import_invalid("glTF primitive material index is out of range")
+            }
+            material = .Some(materials[index].name.clone())
+        }
+        let _ = nodes.push(Node { name: name.clone(), parent: .None, transform: default_transform(), mesh, material })
+    }
+    if nodes.is_empty() {
+        fail mesh_import_invalid("glTF contains no mesh nodes")
+    }
+    GltfAsset { nodes, materials }
+}
+
+pub fn read_gltf_asset(path: str) -> GltfAsset needs { std.sys.Fs } fails { std.sys.IoError, FileFormatError } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() > MESH_IMPORT_MAX_FILE {
+        fail mesh_import_invalid("glTF input exceeds the 64MiB safety cap")
+    }
+    if bytes.len() >= 4u64 && std.text.from_utf8_lossy(bytes[0..4].clone()) == "glTF" {
+        fail mesh_import_invalid("binary glTF GLB is not supported; provide JSON .gltf with embedded buffers")
+    }
+    let text = std.text.from_utf8_slice(bytes) catch {
+        _ => fail mesh_import_invalid("glTF '$path' is not valid UTF-8 JSON")
+    }
+    parse_gltf(text)?
+}
+
+pub fn import_gltf_scene(move s: Scene, path: str, name: str) -> Scene needs { std.sys.Fs } fails { SceneError, FileFormatError, std.sys.IoError } {
+    let asset = read_gltf_asset(path)?
+    for i in 0..asset.materials.len() {
+        let material = asset.materials[i].clone()
+        if s.find_material(material.name) is .Some(index) {
+            let existing = s.materials[index]
+            if existing.base_color != material.base_color || existing.metallic != material.metallic || existing.roughness != material.roughness || existing.alpha != material.alpha {
+                fail mesh_import_invalid("glTF material '${material.name}' conflicts with an existing material")
+            }
+        } else {
+            s.add_material(material)?
+        }
+    }
+    let count = asset.nodes.len()
+    for i in 0..count {
+        let node = asset.nodes[i].clone()
+        node.name = interop_import_name(name, node.name, count, i)
+        s.add(node)?
+    }
+    s
+}

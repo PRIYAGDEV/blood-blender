@@ -1,0 +1,20 @@
+{
+  "gltf_roundtrip_equal": true,
+  "independent_workflows": 2,
+  "repeat_render_equal": true,
+  "sha256": {
+    "albedo.png": "35810af46524b5475d78d11ca7489d6dd9d9cb57a1d343eaa7102c9ab0af8ab2",
+    "bump.png": "0286fbdebe162bf76e472dc29ed81ba13247ce65cab3705aab96283628563120",
+    "normal.png": "a5ae26d2a2750edcb9aebf8769bb581c3491096e451a450d44e7329a44aaca3e",
+    "render.png": "55b8d3f96a96d2e4cc5aab79fca64818cf17ee1d950dc32e06a6b1a9ad135384",
+    "repeat.png": "55b8d3f96a96d2e4cc5aab79fca64818cf17ee1d950dc32e06a6b1a9ad135384",
+    "roundtrip.gltf": "92258aaa0074f76f441cbfdd5aa710f4b612d92498652b13220a32a721ea48b7",
+    "scene.json": "5b662df58b2683d1e81f05cb8b319396cb6ba5a6a66790fd228e8f693d87c365",
+    "source.gltf": "92258aaa0074f76f441cbfdd5aa710f4b612d92498652b13220a32a721ea48b7"
+  },
+  "uv_maps": [
+    "albedo",
+    "normal",
+    "bump"
+  ]
+}

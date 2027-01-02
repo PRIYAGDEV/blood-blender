@@ -1111,7 +1111,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
             Option<str>.None
         }
         let format = parse_import_format(path, explicit) ?? {
-            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "import format must be obj, ply, stl, fbx, usd, usda or blend" }, "null")
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "import format must be obj, ply, stl, gltf, fbx, usd, usda or blend" }, "null")
         }
         if format != ImportFormat.Obj {
             return rpc_import_interop(path, name, format, dir, max_tris)

@@ -4,6 +4,7 @@ namespace blender
     Obj
     Ply
     Stl
+    Gltf
     Fbx
     Usd
     Blend
@@ -19,6 +20,7 @@ pub fn parse_import_format(path: str, explicit: Option<str>) -> Option<ImportFor
         if lower == "obj" { return .Some(ImportFormat.Obj) }
         if lower == "ply" { return .Some(ImportFormat.Ply) }
         if lower == "stl" { return .Some(ImportFormat.Stl) }
+        if lower == "gltf" { return .Some(ImportFormat.Gltf) }
         if lower == "fbx" { return .Some(ImportFormat.Fbx) }
         if lower == "usd" || lower == "usda" { return .Some(ImportFormat.Usd) }
         if lower == "blend" { return .Some(ImportFormat.Blend) }
@@ -27,6 +29,7 @@ pub fn parse_import_format(path: str, explicit: Option<str>) -> Option<ImportFor
     let lower = std.text.ascii_lower_str(path)
     if lower.ends_with(".ply") { return .Some(ImportFormat.Ply) }
     if lower.ends_with(".stl") { return .Some(ImportFormat.Stl) }
+    if lower.ends_with(".gltf") { return .Some(ImportFormat.Gltf) }
     if lower.ends_with(".fbx") { return .Some(ImportFormat.Fbx) }
     if lower.ends_with(".usd") || lower.ends_with(".usda") { return .Some(ImportFormat.Usd) }
     if lower.ends_with(".blend") { return .Some(ImportFormat.Blend) }
@@ -487,7 +490,11 @@ fn interop_single_node(node: Node) -> Vec<Node> {
 }
 
 pub fn import_interop_scene(move s: Scene, path: str, name: str, format: ImportFormat) -> Scene needs { std.sys.Fs } fails { SceneError, FileFormatError, std.sys.IoError } {
+    if format == ImportFormat.Gltf {
+        return import_gltf_scene(s, path, name)?
+    }
     let nodes = match format {
+        .Gltf => fail interop_invalid("glTF import uses the embedded-buffer importer"),
         .Ply => interop_single_node(read_ply_node(path)?),
         .Stl => interop_single_node(read_stl_node(path)?),
         .Fbx => parse_fbx(interop_read_text(path, "FBX")?)?,

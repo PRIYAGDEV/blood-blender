@@ -1,0 +1,137 @@
+namespace blender
+
+fn gltf_import_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add_material(Material { name: "paint", base_color: "#ff6038", metallic: 0.25, roughness: 0.4, emission: 0.0, alpha: 0.8 })?
+    let first = Node { name: "first", parent: .None, transform: default_transform(), mesh: cube(2.0)?, material: .Some("paint") }
+    for i in 0..first.mesh.uvs.len() {
+        first.mesh.uvs[i] = Vec3 { x: i.to_f64() / 8.0, y: (i % 2u64).to_f64(), z: 0.0 }
+    }
+    s.add(first)?
+    let second_transform = default_transform()
+    second_transform.pos = Vec3 { x: 10.0, y: 2.0, z: -3.0 }
+    let second = Node { name: "second", parent: .None, transform: second_transform, mesh: cube(2.0)?, material: .Some("paint") }
+    s.add(second)?
+    s
+}
+
+fn gltf_import_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+fn gltf_import_test_positions() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let points = [0xbf800000u32, 0xbf800000u32, 0u32, 0x3f800000u32, 0xbf800000u32, 0u32, 0u32, 0x3f800000u32, 0u32]
+    for i in 0..points.len() {
+        out.push_u32_le(points[i])
+    }
+    out
+}
+
+fn gltf_import_test_json(bytes: Vec<u8>, views: str, accessors: str, primitive: str) -> str {
+    let encoded = std.enc.base64_str(bytes.view_of(), .Standard)
+    let byte_length = bytes.len()
+    "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"tri\",\"mesh\":0}],\"meshes\":[{\"name\":\"tri\",\"primitives\":[$primitive]}],\"buffers\":[{\"byteLength\":$byte_length,\"uri\":\"data:application/octet-stream;base64,$encoded\"}],\"bufferViews\":$views,\"accessors\":$accessors}"
+}
+
+test "glTF round trip preserves geometry UV PBR and shared materials exactly" {
+    provide { std.sys.MemFs } {
+        let s = gltf_import_test_scene()?
+        let text = export_scene_gltf(s)?
+        assert text.contains("\"TEXCOORD_0\"") && text.contains("\"metallicFactor\":0.25") && text.contains("\"roughnessFactor\":0.4")
+        assert text.contains("\"baseColorFactor\"")
+        std.sys.write_text("scene.gltf", text)?
+        let asset = parse_gltf(std.sys.Fs.read_text("scene.gltf")?)?
+        assert asset.nodes.len() == 2u64 && asset.materials.len() == 2u64
+        assert asset.nodes[0].mesh.uvs.len() == 8u64 && asset.nodes[0].material is .Some("paint")
+        let imported = import_gltf_scene(Scene.new(DEFAULT_MAX_TRIS), "scene.gltf", "")?
+        assert imported.nodes.len() == 2u64 && imported.materials.len() == 1u64
+        assert imported.materials[0].metallic == 0.25 && imported.materials[0].roughness == 0.4 && imported.materials[0].alpha == 0.8
+        assert export_scene_gltf(imported)? == std.sys.Fs.read_text("scene.gltf")?
+    }
+}
+
+test "glTF import reads strided accessors and uint16 indices" {
+    let bytes = Vec.new<u8>()
+    let points = [Vec3 { x: -1.0, y: -1.0, z: 0.0 }, Vec3 { x: 1.0, y: -1.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 }]
+    for i in 0..points.len() {
+        let point = points[i]
+        bytes.push_u32_le(point.x.to_f32().to_bits())
+        bytes.push_u32_le(point.y.to_f32().to_bits())
+        bytes.push_u32_le(point.z.to_f32().to_bits())
+        bytes.push_u32_le(0u32)
+        bytes.push_u32_le(0u32)
+        bytes.push_u32_le(0x3f800000u32)
+    }
+    bytes.push_u16_le(0u16)
+    bytes.push_u16_le(1u16)
+    bytes.push_u16_le(2u16)
+    let views = "[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":72,\"byteStride\":24},{\"buffer\":0,\"byteOffset\":72,\"byteLength\":6,\"target\":34963}]"
+    let accessors = "[{\"bufferView\":0,\"byteOffset\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]"
+    let asset = parse_gltf(gltf_import_test_json(bytes, views, accessors, "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2}"))?
+    assert asset.nodes.len() == 1u64
+    let mesh = asset.nodes[0].mesh
+    assert mesh.positions.len() == 3u64 && mesh.triangles.len() == 1u64
+    assert approx(mesh.positions[1].x, 1.0, 0.000001) && approx(mesh.normals[0].z, 1.0, 0.000001)
+}
+
+test "glTF import reads nonindexed triangle geometry" {
+    let bytes = gltf_import_test_positions()
+    let views = "[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962}]"
+    let accessors = "[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]"
+    let asset = parse_gltf(gltf_import_test_json(bytes, views, accessors, "{\"attributes\":{\"POSITION\":0}}"))?
+    let mesh = asset.nodes[0].mesh
+    assert mesh.positions.len() == 3u64 && mesh.triangles.len() == 1u64
+    assert mesh.triangles[0].a == 0u32 && mesh.triangles[0].b == 1u32 && mesh.triangles[0].c == 2u32
+    assert approx(mesh.normals[0].z, 1.0, 0.000001)
+}
+
+test "glTF format resolution and unsupported inputs fail cleanly" {
+    assert parse_import_format("x.gltf", .None) is .Some(ImportFormat.Gltf)
+    assert parse_import_format("x.obj", .Some("GLTF")) is .Some(ImportFormat.Gltf)
+    let external: Option<GltfAsset> = try { parse_gltf("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":4,\"uri\":\"external.bin\"}],\"meshes\":[],\"nodes\":[],\"scenes\":[{\"nodes\":[]}],\"bufferViews\":[],\"accessors\":[]}")? }
+    assert external.is_none()
+    let bad_version: Option<GltfAsset> = try { parse_gltf("{\"asset\":{\"version\":\"1.0\"}}")? }
+    assert bad_version.is_none()
+    let bad_json: Option<GltfAsset> = try { parse_gltf("not json")? }
+    assert bad_json.is_none()
+    let s = gltf_import_test_scene()?
+    let transformed = std.text.replace(export_scene_gltf(s)?, "\"mesh\":0", "\"mesh\":0,\"translation\":[0,0,0]")
+    let hierarchy: Option<GltfAsset> = try { parse_gltf(transformed)? }
+    assert hierarchy.is_none()
+}
+
+test "glTF RPC round trip is exact and malformed files are atomic" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(gltf_import_test_rpc("1", "create_scene", "{\"materials\":[{\"name\":\"paint\",\"base_color\":\"#ff6038\",\"metallic\":0.25,\"roughness\":0.4,\"alpha\":0.8}],\"objects\":[{\"name\":\"cube\",\"kind\":\"cube\",\"size\":2,\"material\":\"paint\"}]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        assert handle_line(gltf_import_test_rpc("2", "export", "{\"out\":\"scene.gltf\",\"format\":\"gltf\"}"), ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        let text = std.sys.Fs.read_text("scene.gltf")?
+        assert handle_line(gltf_import_test_rpc("3", "create_scene", "{\"objects\":[]}"), ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert handle_line(gltf_import_test_rpc("4", "import", "{\"path\":\"scene.gltf\",\"name\":\"cube\",\"format\":\"gltf\"}"), ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert handle_line(gltf_import_test_rpc("5", "export", "{\"out\":\"roundtrip.gltf\",\"format\":\"gltf\"}"), ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert std.sys.Fs.read_text("roundtrip.gltf")? == text
+        let before = std.sys.Fs.read_text("scene.json")?
+        std.sys.write_text("external.gltf", "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":4,\"uri\":\"external.bin\"}]}")?
+        let external = handle_line(gltf_import_test_rpc("6", "import", "{\"path\":\"external.gltf\",\"format\":\"gltf\"}"), ".", DEFAULT_MAX_TRIS)
+        assert external.contains("\"ok\":false") && external.contains("external glTF buffers are not supported")
+        assert std.sys.Fs.read_text("scene.json")? == before
+        std.sys.Fs.write("binary.gltf", std.bytes.of_str("glTF-binary"))?
+        let binary = handle_line(gltf_import_test_rpc("7", "import", "{\"path\":\"binary.gltf\",\"format\":\"gltf\"}"), ".", DEFAULT_MAX_TRIS)
+        assert binary.contains("\"ok\":false") && binary.contains("binary glTF GLB is not supported")
+        assert std.sys.Fs.read_text("scene.json")? == before
+    }
+}
+
+test "glTF material conflicts are rejected without changing the scene" {
+    provide { std.sys.MemFs } {
+        let s = gltf_import_test_scene()?
+        std.sys.write_text("scene.gltf", export_scene_gltf(s)?)?
+        let created = handle_line(gltf_import_test_rpc("1", "create_scene", "{\"materials\":[{\"name\":\"paint\",\"base_color\":\"#000000\"}],\"objects\":[]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let before = std.sys.Fs.read_text("scene.json")?
+        let rejected = handle_line(gltf_import_test_rpc("2", "import", "{\"path\":\"scene.gltf\",\"name\":\"\",\"format\":\"gltf\"}"), ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false") && rejected.contains("conflicts with an existing material")
+        assert std.sys.Fs.read_text("scene.json")? == before
+    }
+}

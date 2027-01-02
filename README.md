@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 541 tests
+   blood test      # 547 tests
    blood build     # produces blender.exe
    ```
 
@@ -92,6 +92,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe import quad.obj --name quad --dir . --json
 .\blender.exe import scene.ply --name imported-ply --format ply --dir . --json
 .\blender.exe import scene.stl --name imported-stl --format stl --dir . --json
+.\blender.exe import scene.gltf --name imported-gltf --format gltf --dir . --json
 .\blender.exe export --out out.obj --dir . --json
 .\blender.exe export --out scene.gltf --dir . --json
 .\blender.exe export --out scene.ply --dir . --json
@@ -216,9 +217,16 @@ The parser supports `v`, `vt`, `vn` and `f`, including `v/vt/vn`, `v//vn`, polyg
 
 Re-importing blood-blender's own nonempty PLY or ASCII STL export and exporting again produces byte-identical files. Binary STL imports deterministically but re-exports as the existing deterministic ASCII STL representation. Binary PLY remains unsupported.
 
-### glTF, PLY and STL export
+### glTF, PLY and STL import and export
 
-`export --format gltf` writes deterministic glTF 2.0 JSON with one embedded base64 buffer. Positions and normals are little-endian float32, indices are little-endian uint32, and accessors include position bounds. Geometry is flattened into world space in node order, and each primitive references a material `baseColorFactor` resolved from the node's named or legacy material. Empty geometry nodes are skipped. No external `.bin` file or network access is needed.
+`import --format gltf` reads glTF 2.0 JSON with embedded base64 buffers through CLI, JSON-RPC, and MCP. It supports scene-node ordering, float positions/normals/UVs, tightly packed or strided accessors, unsigned byte/short/int indices, nonindexed triangles, and shared base-color/alpha/metallic/roughness materials. Multi-node imports preserve names when `--name ""` is explicit; otherwise the existing import-name prefix rules apply. Shared materials are deduplicated in `scene.json` without changing re-export order. External buffers, GLB, sparse accessors, node transforms/hierarchies, multiple primitives per mesh, and non-triangle modes return explicit clean errors. Inputs are capped at 64MiB and the existing vertex/triangle budgets, and every failure is atomic.
+
+```powershell
+.\blender.exe import scene.gltf --name imported-gltf --format gltf --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"import","params":{"path":"scene.gltf","name":"imported-gltf","format":"gltf"}}' | .\blender.exe serve --dir .
+```
+
+Re-importing blood-blender's own nonempty glTF export with an explicit empty name and exporting again produces byte-identical JSON, including node order, geometry, UVs, and PBR factors. `export --format gltf` writes deterministic glTF 2.0 JSON with one embedded base64 buffer. Positions, normals, and UVs are little-endian float32, indices are little-endian uint32, and accessors include position bounds. Geometry is flattened into world space in node order, and each primitive references a material `baseColorFactor`, `metallicFactor`, and `roughnessFactor` resolved from the node's named or legacy material. Empty geometry nodes are skipped. No external `.bin` file or network access is needed.
 
 `export --format ply` writes deterministic ASCII PLY with `vertex` and `face` elements, world-space positions and cumulative face indices across nodes.
 
@@ -893,6 +901,12 @@ From a directory containing the proof input as `scene.json`, reproduce the accel
 
 This 512×384 fixed-seed path-traced render contains two cubes imported from [PLY](proof/milestone-26-source.ply) and a triangle imported from [binary STL](proof/milestone-26-binary.stl). Two fresh CLI workflows produced byte-identical source, round-trip, scene, and render artifacts; a repeat render also matched. [PLY round-trip](proof/milestone-26-roundtrip.ply) and [STL round-trip](proof/milestone-26-roundtrip.stl) are byte-identical to their sources. PLY SHA-256: `eb6b3885335dca549d153e058d701cd476e7b2902fae9715167697e26bba2ca5`; STL SHA-256: `63884b776ecdc2981c76fbaec8541793e3b30a3395847d307b5e362301a761bc`; binary STL SHA-256: `9c0681f628997478591cceb86d7ca3c7869a378df98846e5cd662106355b741d`; render SHA-256: `8f2fec6724d74c284f6b3ad35bc09a67dcde218a98759ee728129e34ef9a30c4`; scene SHA-256: `3b28707eb5104fb497bd5bc9a6ffc479bb9da90907798ae28dd24da2988f3e22`. The reproducible final input is [proof/milestone-26-mesh-import.scene.json](proof/milestone-26-mesh-import.scene.json), and all comparisons are recorded in [the verification manifest](proof/milestone-26-verification.json). Blood checks pass with 541/541 tests; MCP unit tests pass 14/14, and the mesh-import integration verifies two independent workflows, exact round-trips, binary STL, and atomic errors.
 
+### Milestone 27 proof
+
+![glTF import with UV textures proof](proof/milestone-27-gltf-import.png)
+
+This 512×384 fixed-seed path-traced render shows two cubes imported from [glTF](proof/milestone-27-source.gltf), with [albedo](proof/milestone-27-albedo.png), [normal](proof/milestone-27-normal.png), and [bump](proof/milestone-27-bump.png) maps applied through their imported UVs. Two fresh CLI workflows produced byte-identical source, [round-trip](proof/milestone-27-roundtrip.gltf), scene, texture, and render artifacts; a repeat render also matched. glTF SHA-256: `92258aaa0074f76f441cbfdd5aa710f4b612d92498652b13220a32a721ea48b7`; render SHA-256: `55b8d3f96a96d2e4cc5aab79fca64818cf17ee1d950dc32e06a6b1a9ad135384`; scene SHA-256: `5b662df58b2683d1e81f05cb8b319396cb6ba5a6a66790fd228e8f693d87c365`. The reproducible final input is [proof/milestone-27-gltf-import.scene.json](proof/milestone-27-gltf-import.scene.json), and all comparisons are recorded in [the verification manifest](proof/milestone-27-verification.json). Blood checks pass with 547/547 tests, including strided accessors, uint16 and nonindexed geometry, exact shared-material/UV/PBR round-trips, and atomic errors; MCP unit tests pass 14/14, and the glTF integration verifies two independent workflows and four clean failure classes.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -900,7 +914,7 @@ This 512×384 fixed-seed path-traced render contains two cubes imported from [PL
 | `new` | Create an empty scene |
 | `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus`, `curve`, `text` or `metaball` (torus takes `--major-radius`/`--minor-radius`, `--segments`, `--rings`), with optional TRS, truecolor, PBR/refractive materials and PNG albedo/normal/bump texture controls |
 | `op <target> <op>` | `transform`, `extrude`, `solidify`, `subdivide`, `subsurface`, `decimate`, `knife`, `loopcut`, `bevel`, `material`, `color` or `boolean`; `material` accepts PBR/refraction and PNG texture options and `boolean` accepts `mode`, `with`, `resolution` |
-| `import <file>` | Import OBJ, ASCII PLY, ASCII/binary STL, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian BLEND classic mesh data with atomic undoable additions |
+| `import <file>` | Import OBJ, ASCII PLY, ASCII/binary STL, glTF 2.0 with embedded buffers, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian BLEND classic mesh data with atomic undoable additions |
 | `light` | Set directional light name, direction, intensity, truecolor and shadows |
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
@@ -1023,7 +1037,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Collaboration is local-file optimistic concurrency for full scenes, not live sessions, CRDTs, or field-level merges; a crashed publisher can leave `.lock` behind for manual removal after confirming no publisher is active.
 - Plugins are declarative RPC aliases, not native add-ons or an OS sandbox; trusted local manifests can still perform their explicitly allowed scene/render/collab writes, and registry editors can change fixed params within those allowlists.
 - `perf-render` is CPU-only, uses an independent-pixel sample sequence rather than the legacy sequential tracer, and supports one still scene without motion blur; Blood 0.0.28 exposes no GPU compute API, and intersection counters are not wall-clock benchmarks.
-- PLY import accepts ASCII 1.0 only; binary PLY and glTF import are not yet supported, while binary STL imports and re-exports as deterministic ASCII STL.
+- PLY import accepts ASCII 1.0 only. glTF import accepts JSON 2.0 with embedded buffers, but not GLB, external buffers, sparse accessors, transforms/hierarchies, or multi-primitive meshes; binary STL imports and re-exports as deterministic ASCII STL.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
