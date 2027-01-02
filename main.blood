@@ -1638,8 +1638,20 @@ fn run_wave(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
     let before = scene_to_json(s)
-    let outcome = wave_apply(move s, feature, action, name, data) catch {
+    let prepared = if feature == "paint" && action == "set" {
+        texture_load_scene(s, cli.dir) catch {
+            error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+        }
+    } else {
+        s
+    }
+    let outcome = wave_apply(move prepared, feature, action, name, data) catch {
         error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    if outcome.changed && feature == "paint" && action == "set" {
+        paint_write(cli.dir, outcome.scene.clone(), name) catch {
+            error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+        }
     }
     if outcome.changed && !commit_scene_ok(cli.dir, move before, outcome.scene.clone()) {
         return fail_with(.Io, "could not save scene", cli.json, "null")

@@ -267,7 +267,10 @@ pub fn wave_apply(move s: Scene, feature: str, action: str, name: str, data: std
         if feature == "retopo" {
             return retopo_set(move s, name, data)?
         }
-        fail wave_invalid("unknown wave feature '$feature'; expected fog, hair, ocean, geometry, shader, sculpt or retopo")
+        if feature == "paint" {
+            return paint_set(move s, name, data)?
+        }
+        fail wave_invalid("unknown wave feature '$feature'; expected fog, hair, ocean, geometry, shader, sculpt, retopo or paint")
     }
     if action == "delete" {
         let index = wave_find(s, feature, name) ?? {
@@ -443,8 +446,20 @@ pub fn wave_rpc(params: std.json.Value, dir: str, max_tris: u64) -> str needs { 
         _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
     }
     let before = scene_to_json(s)
-    let outcome = wave_apply(move s, feature, action, name, data) catch {
+    let prepared = if feature == "paint" && action == "set" {
+        texture_load_scene(s, dir) catch {
+            error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: texture_error_message(error) }, "null"),
+        }
+    } else {
+        s
+    }
+    let outcome = wave_apply(move prepared, feature, action, name, data) catch {
         error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null"),
+    }
+    if outcome.changed && feature == "paint" && action == "set" {
+        paint_write(dir, outcome.scene.clone(), name) catch {
+            error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null"),
+        }
     }
     if outcome.changed && !commit_scene_ok(dir, move before, outcome.scene.clone()) {
         return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene" }, "null")

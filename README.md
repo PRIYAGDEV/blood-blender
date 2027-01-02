@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 472 tests
+   blood test      # 479 tests
    blood build     # produces blender.exe
    ```
 
@@ -74,6 +74,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe wave fog set --name main --density 1.1 --start 0 --end 1.2 --anisotropy 0.35 --color '#8ea9c2' --dir . --json
 .\blender.exe wave hair set --name fur --target cube1 --count 96 --length 0.75 --radius 0.018 --bend 0.45 --segments 5 --sides 4 --seed 42 --dir . --json
 .\blender.exe wave ocean set --name ocean --size 12 --resolution 32 --amplitude 0.35 --choppiness 0.8 --wind_speed 1.4 --wind_direction 45 --seed 42 --dir . --json
+.\blender.exe wave paint set --name color --target cube1 --uv 0.5,0.5,0 --radius 0.25 --strength 0.8 --color '#ff6038' --brush circle --image cube1-paint.png --resolution 64 --dir . --json
 .\blender.exe physics body cube1 --mass 2 --velocity 0.8,-1.5,0 --angular_velocity 0,0,35 --gravity on --restitution 0.55 --dir . --json
 .\blender.exe physics cloth cube1 --pinned 0,1,2 --gravity on --damping 0.96 --stiffness 0.65 --dir . --json
 .\blender.exe physics bake cube1 --start 0 --end 48 --dir . --json
@@ -664,6 +665,26 @@ MCP uses `scene_wave` with `feature: "retopo"`. The source remains unchanged, wh
 
 This 640×420 SSAA 2 perspective ACES render places a decimated voxel sphere on the left beside its dense source on the right using persistent offset. Two fresh CLI/RPC workflows and a repeat render produced byte-identical compact scene JSON and PNG. PNG SHA-256: `b02fc68e3f439f4d117faead297b1ed344e032a10e96292cf4e1814fc6366924`; scene SHA-256: `aa67c239b492946e309e118e9f21729736cf7a0619020dc22b645720441246e5`. The reproducible input is [proof/milestone-16-retopo.scene.json](proof/milestone-16-retopo.scene.json). Blood checks pass with 472/472 tests; MCP unit tests pass 11/11, and the retopology MCP integration verifies a 224→72 triangle fixture, compact regeneration, deterministic renders and atomic errors.
 
+## Deterministic UV texture painting
+
+`wave paint set` applies one named stroke to the UV image on a target's named material. An explicit `material` can also assign a previously unassigned target. Controls are `target`, optional `material`, `uv` (`[u,v,0]`, with X/Y in 0..1), `radius` (greater than 0 and at most 2), `strength` (0..1), `color`, `brush` (`circle`, `box`, or `noise`), `seed`, relative PNG `image`, and `resolution` (4..256 when creating an image). Circle uses radial smooth falloff, box uses square falloff, and noise multiplies the same falloff by a fixed-seed per-texel hash. Every primitive's generated UVs can address the image.
+
+```powershell
+.\blender.exe wave paint set --name circle --target sphere --uv 0.5,0.55,0 --radius 0.38 --strength 0.9 --color '#ff6038' --brush circle --image sphere-paint.png --resolution 64 --dir . --json
+.\blender.exe wave paint set --name grain --target sphere --uv 0.5,0.55,0 --radius 0.28 --strength 0.65 --color '#44aaff' --brush noise --seed 42 --image sphere-paint.png --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"wave","params":{"feature":"paint","action":"set","name":"detail","data":{"target":"sphere","uv":[0.25,0.75,0],"radius":0.12,"strength":1,"color":"#ffe66d","brush":"box","image":"sphere-paint.png"}}}' | .\blender.exe serve --dir .
+```
+
+MCP uses `scene_wave` with `feature: "paint"`. A new image starts from the material's base color; existing PNG pixels are loaded before each new stroke, so named strokes accumulate only when explicitly requested. RGBA pixels stay out of scene.json. Successful sets write the image through a temporary file and rename before committing the scene. Duplicate names, missing targets/materials, invalid UVs/ranges/colors/brushes, unsafe paths, empty brush footprints, and PNG I/O failures return clean JSON errors; validation failures leave scene, history, and image bytes unchanged. Loading and rendering never reapply stroke records. Delete removes only the record and preserves the painted material and PNG.
+
+**Limit:** this is deterministic UV texel painting, not pressure/tilt input, projection painting, masks, or layer compositing. Deleting a record and scene undo/redo do not roll back already-written PNG pixels; use distinct image paths when earlier image bytes must be preserved.
+
+### Milestone 17 proof
+
+![Deterministic UV texture painting proof](proof/milestone-17-paint.png)
+
+This 640×420 SSAA 2 perspective ACES render compares circle, seeded-noise, and box strokes on the left sphere with an untouched right sphere. Two fresh CLI/RPC workflows and a repeat render produced byte-identical scene JSON, painted PNG, and render PNG. Render SHA-256: `21773970fb7d6a02427ce34538ddea8b92fa00f0b1ac871fa701d77407103311`; scene SHA-256: `28494fe17d85630095f7c13bd086724789025888840de0d8643268236fb83e8a`; painted texture SHA-256: `753824b9d6fe01b9d3ca316690384a122c14a7ac285693db7bc032d23cad67a0`. The reproducible input is [proof/milestone-17-paint.scene.json](proof/milestone-17-paint.scene.json), with its relative [painted texture](proof/milestone-17-paint-texture.png). Blood checks pass with 479/479 tests; MCP unit tests pass 11/11, and the paint MCP integration verifies two independent workflows, exact repeat bytes, reloadable pixels, atomic errors, and delete behavior.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -676,7 +697,7 @@ This 640×420 SSAA 2 perspective ACES render places a decimated voxel sphere on 
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
 | `physics body\|cloth\|bake <node>` | Configure fixed-step rigid bodies or pinned cloth, or bake a rigid body to linear transform keyframes |
-| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog`, `hair`/`fur`, `ocean`, `geometry`, `shader`, `sculpt`, and source-preserving `retopo` |
+| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog`, `hair`/`fur`, `ocean`, `geometry`, `shader`, `sculpt`, source-preserving `retopo`, and UV `paint` |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
@@ -758,6 +779,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Shader graphs bake fixed UV textures with constant PBR channels, not a dynamic per-ray shader VM or OSL.
 - Sculpt brushes edit existing vertices only, without dynamic topology or multiresolution masks.
 - Retopology is voxel extraction plus smoothing/decimation, not edge-flow quad layout; decimation is capped at 4096 input triangles.
+- Texture painting edits UV PNG texels only; stroke deletion and scene undo/redo do not restore earlier image bytes.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
