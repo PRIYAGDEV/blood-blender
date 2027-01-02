@@ -1,0 +1,242 @@
+namespace blender
+
+pub struct Keyframe {
+    pub frame: u64
+    pub transform: Transform
+}
+
+@derive(Copy, Show) pub enum Easing {
+    Linear
+    EaseIn
+    EaseOut
+    EaseInOut
+    Smoothstep
+}
+
+@derive(Copy, Show) pub enum LoopMode {
+    Once
+    Loop
+    Pingpong
+}
+
+pub fn parse_easing(text: str) -> Option<Easing> {
+    if text == "linear" {
+        return .Some(Easing.Linear)
+    }
+    if text == "ease_in" {
+        return .Some(Easing.EaseIn)
+    }
+    if text == "ease_out" {
+        return .Some(Easing.EaseOut)
+    }
+    if text == "ease_in_out" {
+        return .Some(Easing.EaseInOut)
+    }
+    if text == "smoothstep" {
+        return .Some(Easing.Smoothstep)
+    }
+    .None
+}
+
+pub fn parse_loop_mode(text: str) -> Option<LoopMode> {
+    if text == "once" {
+        return .Some(LoopMode.Once)
+    }
+    if text == "loop" {
+        return .Some(LoopMode.Loop)
+    }
+    if text == "pingpong" {
+        return .Some(LoopMode.Pingpong)
+    }
+    .None
+}
+
+fn ease_parsed(easing: Easing, t: f64) -> f64 {
+    match easing {
+        .Linear => t,
+        .EaseIn => t * t,
+        .EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+        .EaseInOut => if t < 0.5 {
+            2.0 * t * t
+        } else {
+            1.0 - 2.0 * (1.0 - t) * (1.0 - t)
+        },
+        .Smoothstep => t * t * (3.0 - 2.0 * t),
+    }
+}
+
+pub fn ease_value(easing: str, t: f64) -> Option<f64> {
+    let parsed = parse_easing(easing) ?? { return .None }
+    if !std.f64.is_finite(t) {
+        return .None
+    }
+    if t <= 0.0 {
+        return .Some(0.0)
+    }
+    if t >= 1.0 {
+        return .Some(1.0)
+    }
+    .Some(ease_parsed(parsed, t))
+}
+
+pub fn lerp_vec3(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    Vec3 {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t,
+    }
+}
+
+pub fn interpolate_transform(a: Transform, b: Transform, t: f64) -> Transform {
+    Transform {
+        pos: lerp_vec3(a.pos, b.pos, t),
+        rot_deg: lerp_vec3(a.rot_deg, b.rot_deg, t),
+        scale: lerp_vec3(a.scale, b.scale, t),
+    }
+}
+
+fn key_at_frame(keys: Vec<Keyframe>, frame: u64) -> Option<Keyframe> {
+    let found: Option<Keyframe> = .None
+    for i in 0..keys.len() {
+        if keys[i].frame == frame {
+            found = .Some(keys[i].clone())
+        }
+    }
+    found
+}
+
+fn keyframe_bounds(keys: Vec<Keyframe>) -> (u64, u64) {
+    let first = keys[0].frame
+    let last = keys[0].frame
+    for i in 1..keys.len() {
+        if keys[i].frame < first {
+            first = keys[i].frame
+        }
+        if keys[i].frame > last {
+            last = keys[i].frame
+        }
+    }
+    (first, last)
+}
+
+fn sample_parsed(keys: Vec<Keyframe>, frame: u64, easing: Easing) -> Option<Transform> {
+    if keys.is_empty() {
+        return .None
+    }
+    let bounds = keyframe_bounds(keys)
+    let first = bounds.0
+    let last = bounds.1
+    if key_at_frame(keys, frame) is .Some(exact) {
+        return .Some(exact.transform)
+    }
+    if frame < first {
+        let key = key_at_frame(keys, first) ?? { return .None }
+        return .Some(key.transform)
+    }
+    if frame > last {
+        let key = key_at_frame(keys, last) ?? { return .None }
+        return .Some(key.transform)
+    }
+    let before: Option<Keyframe> = .None
+    let after: Option<Keyframe> = .None
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if key.frame < frame {
+            if before is .Some(current) {
+                if key.frame >= current.frame {
+                    before = .Some(key.clone())
+                }
+            } else {
+                before = .Some(key.clone())
+            }
+        }
+        if key.frame > frame {
+            if after is .Some(current) {
+                if key.frame <= current.frame {
+                    after = .Some(key)
+                }
+            } else {
+                after = .Some(key)
+            }
+        }
+    }
+    let a = before ?? { return .None }
+    let b = after ?? { return .None }
+    let span = b.frame - a.frame
+    if span == 0 {
+        return .Some(b.transform)
+    }
+    let raw = (frame - a.frame).to_f64() / span.to_f64()
+    let t = ease_value(easing_name(easing), raw) ?? { return .None }
+    .Some(interpolate_transform(a.transform, b.transform, t))
+}
+
+fn easing_name(easing: Easing) -> str {
+    match easing {
+        .Linear => "linear",
+        .EaseIn => "ease_in",
+        .EaseOut => "ease_out",
+        .EaseInOut => "ease_in_out",
+        .Smoothstep => "smoothstep",
+    }
+}
+
+pub fn sample_keyframes(keys: Vec<Keyframe>, frame: u64, easing: str) -> Option<Transform> {
+    let parsed = parse_easing(easing) ?? { return .None }
+    sample_parsed(keys, frame, parsed)
+}
+
+fn pingpong_offset(first: u64, last: u64, offset: u64) -> u64 {
+    let period = last - first
+    let cycle = offset / period
+    let within = offset % period
+    if cycle % 2 == 0 {
+        first + within
+    } else {
+        last - within
+    }
+}
+
+pub fn looped_frame(frame: u64, first: u64, last: u64, mode: str) -> Option<u64> {
+    let parsed = parse_loop_mode(mode) ?? { return .None }
+    if first > last {
+        return .None
+    }
+    if first == last {
+        return .Some(first)
+    }
+    match parsed {
+        .Once => {
+            if frame < first {
+                .Some(first)
+            } else if frame > last {
+                .Some(last)
+            } else {
+                .Some(frame)
+            }
+        },
+        .Loop => {
+            let period = last - first
+            if frame >= first {
+                .Some(first + (frame - first) % period)
+            } else {
+                let distance = first - frame
+                let within = (period - distance % period) % period
+                .Some(first + within)
+            }
+        },
+        .Pingpong => {
+            let offset = if frame >= first { frame - first } else { first - frame }
+            .Some(pingpong_offset(first, last, offset))
+        },
+    }
+}
+
+pub fn sample_keyframes_looped(keys: Vec<Keyframe>, frame: u64, easing: str, mode: str) -> Option<Transform> {
+    if keys.is_empty() || parse_easing(easing).is_none() {
+        return .None
+    }
+    let bounds = keyframe_bounds(keys)
+    let mapped = looped_frame(frame, bounds.0, bounds.1, mode) ?? { return .None }
+    sample_keyframes(keys, mapped, easing)
+}

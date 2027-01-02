@@ -8,6 +8,9 @@ pub struct Node {
     pub transform: Transform
     pub mesh: IndexedMesh
     pub material: Option<str> = .None
+    pub keyframes: Vec<Keyframe> = []
+    pub easing: str = "linear"
+    pub loop_mode: str = "once"
 }
 
 pub struct Material {

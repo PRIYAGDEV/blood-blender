@@ -2,7 +2,7 @@
 
 A headless, deterministic 3D modelling and scene kernel written in [Blood](https://github.com/anomalyco/blood) 0.0.28. It is driven entirely by a command line interface and by newline-delimited JSON-RPC 2.0, so an AI agent can build, inspect, render and export scenes without a GUI.
 
-Everything is deterministic: the same commands produce byte-identical JSON, PNG and OBJ output. There is no GUI, no FFI and no GPU — rendering is a pure-CPU software rasterizer.
+Everything is deterministic: the same commands produce byte-identical JSON, PNG, OBJ, glTF and PLY output. There is no GUI, no FFI and no GPU — rendering is a pure-CPU software rasterizer.
 
 Blood itself is pre-alpha with no backward compatibility before 1.0. This project pins compiler version 0.0.28.
 
@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 218 tests
+   blood test      # 237 tests
    blood build     # produces blender.exe
    ```
 
@@ -63,6 +63,9 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe light --name key --direction=-0.5,-1,-0.25 --intensity 1.7 --color "#fff2df" --shadows on --dir . --json
 .\blender.exe inspect --dir . --json
 .\blender.exe render --view iso --out iso.png --ssaa 2 --shadows on --dir . --json
+.\blender.exe keyframe set cube1 0 --pos=0,0,0 --dir . --json
+.\blender.exe keyframe set cube1 24 --pos=3,0,0 --easing smoothstep --loop pingpong --dir . --json
+.\blender.exe render-frame 12 --out frame-12.png --ssaa 2 --dir . --json
 .\blender.exe import quad.obj --name quad --dir . --json
 .\blender.exe export --out out.obj --dir . --json
 .\blender.exe export --out scene.gltf --dir . --json
@@ -87,7 +90,7 @@ Each `result` is the same envelope the CLI prints. Errors use the standard codes
 
 ## Agent batch API (scene schema v2)
 
-Group A batch methods, Group B look controls, Group C geometry operations and Group D file formats are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
+Group A batch methods, Group B look controls, Group C geometry operations, Group D file formats and Group E motion controls are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
 
 ```powershell
 '{"jsonrpc":"2.0","id":1,"method":"create_scene","params":{"materials":[{"name":"red","base_color":"#ff0000","metallic":0.1,"roughness":0.4}],"lights":[{"name":"sun","kind":"directional","direction":[0,-1,0],"energy":2}],"camera":{"pos":[6,4,6],"target":[0,0,0],"fov_deg":45},"objects":[{"name":"box","kind":"cube","size":2,"material":"red","pos":[0,1,0]}]}}',
@@ -104,7 +107,7 @@ Group A batch methods, Group B look controls, Group C geometry operations and Gr
 | `undo` / `redo` | Restore exact prior scene bytes. New mutations clear the redo branch. |
 | `history` | Return current undo/redo counts. |
 
-Undo/redo covers batch calls and existing `new`, `add`, `op`, `light`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 2`; legacy v1 documents without that field still load with empty material/light lists and the default camera. Future schema versions are rejected with a JSON error.
+Undo/redo covers batch calls and existing `new`, `add`, `op`, `import`, `keyframe set`/`delete`, `light`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 2`; legacy v1 documents without that field still load with empty material/light lists and the default camera. Future schema versions are rejected with a JSON error.
 
 Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials persist `metallic`, `roughness`, `emission`, and `alpha`; lights persist kind/position/direction/color/energy, and the scene persists its camera. Scene schema remains version 2: legacy scene and light records still load, and a missing light `shadows` field defaults to `true`.
 
@@ -185,6 +188,35 @@ The parser supports `v`, `vt`, `vn` and `f`, including `v/vt/vn`, `v//vn`, polyg
 
 An explicit `--format` (`obj`, `gltf` or `ply`) always wins, even when it conflicts with the output extension. Without it, `.gltf` and `.ply` select those formats case-insensitively; `.obj`, unknown extensions and missing extensions default to OBJ for backward compatibility. Export responses include the resolved `format`. Repeating an export from the same scene produces byte-identical OBJ, glTF and PLY files.
 
+## Animation and frame rendering
+
+Animation tracks are optional per-node scene fields: `keyframes` contains `{frame, transform}` records, while `easing` and `loop_mode` configure the track. Missing fields default to `[]`, `linear`, and `once`, so legacy scene JSON loads unchanged and animation-free nodes keep their existing encoding. Scene schema remains version 2.
+
+Easing names are `linear`, `ease_in`, `ease_out`, `ease_in_out`, and `smoothstep`; inputs are clamped to `0..1` with pinned endpoints. Sampling holds the first/last key outside the track, and a later key wins when duplicate frames are supplied directly to the kernel. Loop modes are `once` (clamp), `loop` (wrap with period `last-first`), and `pingpong` (reflect at both ends).
+
+```powershell
+.\blender.exe keyframe set box 0 --pos=0,0,0 --dir . --json
+.\blender.exe keyframe set box 24 --pos=3,0,0 --rot=0,45,0 --easing smoothstep --loop pingpong --dir . --json
+.\blender.exe keyframe list box --dir . --json
+.\blender.exe keyframe delete box 24 --dir . --json
+.\blender.exe render-frame 12 --view iso --out frame-12.png --ssaa 2 --dir . --json
+```
+
+`set` stores keys in frame order and replaces an existing key at the same frame. Unspecified transform channels come from that key, or from the node's stored transform for a new key. `easing`/`loop_mode` are track-level settings and are preserved when omitted. Every successful set/delete is one undoable mutation. Unknown nodes, easing or loop names, invalid frames, malformed transforms, and missing delete frames return clean JSON errors without changing scene or history.
+
+RPC accepts `keyframe` with `action: set|list|delete`, or the explicit `keyframe_set`, `keyframe_list`, and `keyframe_delete` methods. Use `node` (or `target`) and `frame`; pass `pos`/`rot`/`scale` at the top level or inside `transform`, with vectors as arrays, objects, or `x,y,z` strings. `render_frame` (also `render-frame`) accepts the same view/output/SSAA/shadow options as `render`.
+
+A short agent workflow is one scene call, two keyframe calls, and one pose render:
+
+```powershell
+'{"jsonrpc":"2.0","id":1,"method":"create_scene","params":{"objects":[{"name":"box","kind":"cube","size":2}]}}',
+'{"jsonrpc":"2.0","id":2,"method":"keyframe_set","params":{"node":"box","frame":0,"pos":[0,0,0]}}',
+'{"jsonrpc":"2.0","id":3,"method":"keyframe_set","params":{"node":"box","frame":24,"pos":[3,0,0],"easing":"smoothstep","loop":"pingpong"}}',
+'{"jsonrpc":"2.0","id":4,"method":"render_frame","params":{"frame":12,"out":"frame-12.png"}}' | .\blender.exe serve --dir builds/motion
+```
+
+`render-frame` samples every track into a temporary posed copy and renders it without saving that pose or adding history. The stored scene and `.history.json` remain byte-identical, and repeating the same frame produces byte-identical responses and PNG files.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -197,7 +229,9 @@ An explicit `--format` (`obj`, `gltf` or `ply`) always wins, even when it confli
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
+| `keyframe set\|list\|delete <node> [frame]` | Set, list, or delete per-node transform keys with optional track easing and loop mode |
 | `render` | Software-render a view (`front`, `side`, `top`, `iso`) to PNG (`--view`, `--out`, `--width`, `--height`, `--ssaa`, `--shadows`; default 512×512, SSAA 2) |
+| `render-frame <frame>` | Sample all animation tracks and render that pose without mutating scene or history |
 | `export` | Write deterministic OBJ, embedded-buffer glTF 2.0 or ASCII PLY; explicit `--format` wins, then extension |
 | `serve` | JSON-RPC over stdin/stdout |
 
@@ -258,9 +292,15 @@ This 512×512 SSAA 2 render uses one `create_scene` call followed by two `render
 
 This 512×512 SSAA 2 render uses `create_scene`, one boolean `op`, a `scene_patch` that removes the original operand, and `render`. The final scene has four objects and 2,234 triangles: capsule 576, lathe 256, boolean union 1,400, and ground 2. Capsule, lathe and boolean results all inspect as watertight and manifold with zero boundary edges. PNG SHA-256 is `d06510e0b365e6cca3417df0855a3bb0db6cf2b367e50e833b1765d7093644ea`. Two fresh runs produced byte-identical responses, scene JSON, history, and PNG.
 
+## Group E render
+
+![Smoothstep-animated cube at frame 12 over a shadowed ground plane](artifacts/group-e-motion.png)
+
+This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with `smoothstep` easing and `pingpong` looping, then samples frame 12 through `render-frame`. PNG SHA-256 is `5f63cff17278ac7ee5ff5d4dc514485cd7568a19b9ebd0e662c8316d848cbecc`. Repeated native renders produced byte-identical responses, scene JSON, history, and PNG; the stored base pose remained unchanged.
+
 ## Known limitations
 
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
-- `blood lint` still reports 36 pre-existing `silent_catch` / `empty_catch_swallow` / `unwired_export` warnings and `large_copy_struct` advice. Group D adds no new findings and resolves one existing `run_export` `silent_catch` warning; Group C resolved one `boolean.apply` warning and Group A removed four existing `silent_catch` warnings.
+- `blood lint` still reports 36 pre-existing `silent_catch` / `empty_catch_swallow` / `unwired_export` warnings and `large_copy_struct` advice. Group E adds no new findings; Group D resolved one existing `run_export` `silent_catch` warning, Group C resolved one `boolean.apply` warning, and Group A removed four existing `silent_catch` warnings.

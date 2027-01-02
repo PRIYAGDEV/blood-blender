@@ -1,0 +1,152 @@
+namespace blender
+
+@derive(Show) pub enum MotionError {
+    Invalid { message: str },
+    NotFound { message: str },
+}
+
+fn motion_invalid(message: str) -> MotionError {
+    MotionError.Invalid { message: message.clone() }
+}
+
+fn motion_missing(message: str) -> MotionError {
+    MotionError.NotFound { message: message.clone() }
+}
+
+pub fn motion_error_envelope(error: MotionError) -> str {
+    match error {
+        .Invalid { message } => envelope_err(EnvelopeError { kind: .InvalidParams, message: message.clone() }, "null"),
+        .NotFound { message } => envelope_err(EnvelopeError { kind: .NotFound, message: message.clone() }, "null"),
+    }
+}
+
+fn motion_node(s: Scene, name: str) -> Option<u64> {
+    s.find(name)
+}
+
+pub fn motion_keyframe_at(node: Node, frame: u64) -> Option<Keyframe> {
+    let found: Option<Keyframe> = .None
+    for i in 0..node.keyframes.len() {
+        if node.keyframes[i].frame == frame {
+            found = .Some(node.keyframes[i].clone())
+        }
+    }
+    found
+}
+
+pub fn motion_set_base_transform(node: Node, frame: u64) -> Transform {
+    if motion_keyframe_at(node, frame) is .Some(key) {
+        return key.transform
+    }
+    node.transform
+}
+
+fn motion_valid_transform(transform: Transform) -> bool {
+    transform.pos.is_finite() && transform.rot_deg.is_finite() && transform.scale.is_finite()
+}
+
+pub fn motion_set_keyframe(
+    move s: Scene
+    name: str
+    frame: u64
+    transform: Transform
+    easing: Option<str>
+    loop_mode: Option<str>
+) -> Scene fails { MotionError } {
+    let index = motion_node(s, name) ?? {
+        fail motion_missing("no object named '$name'")
+    }
+    if !motion_valid_transform(transform) {
+        fail motion_invalid("keyframe transform must be finite")
+    }
+    let node = s.nodes[index]
+    let effective_easing = if easing is .Some(value) { value.clone() } else { node.easing.clone() }
+    if parse_easing(effective_easing).is_none() {
+        fail motion_invalid("unknown easing '$effective_easing'; expected linear, ease_in, ease_out, ease_in_out or smoothstep")
+    }
+    let effective_loop = if loop_mode is .Some(value) { value.clone() } else { node.loop_mode.clone() }
+    if parse_loop_mode(effective_loop).is_none() {
+        fail motion_invalid("unknown loop mode '$effective_loop'; expected once, loop or pingpong")
+    }
+    let keys = Vec.new<Keyframe>()
+    let inserted = false
+    for i in 0..node.keyframes.len() {
+        let current = node.keyframes[i].clone()
+        if current.frame == frame {
+            continue
+        }
+        if !inserted && current.frame > frame {
+            let _ = keys.push(move Keyframe { frame, transform })
+            inserted = true
+        }
+        let _ = keys.push(move current)
+    }
+    if !inserted {
+        let _ = keys.push(move Keyframe { frame, transform })
+    }
+    s.nodes[index].keyframes = keys
+    s.nodes[index].easing = effective_easing
+    s.nodes[index].loop_mode = effective_loop
+    s
+}
+
+pub fn motion_delete_keyframe(move s: Scene, name: str, frame: u64) -> Scene fails { MotionError } {
+    let index = motion_node(s, name) ?? {
+        fail motion_missing("no object named '$name'")
+    }
+    let node = s.nodes[index]
+    let keys = Vec.new<Keyframe>()
+    for i in 0..node.keyframes.len() {
+        if node.keyframes[i].frame != frame {
+            let _ = keys.push(move node.keyframes[i].clone())
+        }
+    }
+    if keys.len() == node.keyframes.len() {
+        fail motion_missing("no keyframe for object '$name' at frame $frame")
+    }
+    s.nodes[index].keyframes = keys
+    s
+}
+
+pub fn motion_track_json(s: Scene, name: str) -> str fails { MotionError } {
+    let index = motion_node(s, name) ?? {
+        fail motion_missing("no object named '$name'")
+    }
+    let node = s.nodes[index]
+    let escaped_name = json_escape(name)
+    let easing = json_escape(node.easing)
+    let loop_mode = json_escape(node.loop_mode)
+    let keys = keyframes_to_json(node.keyframes)
+    "{\"node\":\"$escaped_name\",\"easing\":\"$easing\",\"loop_mode\":\"$loop_mode\",\"keyframes\":$keys}"
+}
+
+pub fn motion_sample_scene(move s: Scene, frame: u64) -> Scene fails { MotionError } {
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].keyframes.is_empty() {
+            continue
+        }
+        let node = s.nodes[i]
+        let sampled = sample_keyframes_looped(
+            node.keyframes,
+            frame,
+            node.easing,
+            node.loop_mode
+        ) ?? {
+            fail motion_invalid("could not sample object '${node.name}' at frame $frame; check its easing and loop mode")
+        }
+        s.nodes[i].transform = sampled
+    }
+    s
+}
+
+pub fn motion_render_png(
+    move s: Scene
+    frame: u64
+    view: View
+    width: u32
+    height: u32
+    options: RenderOptions
+) -> Vec<u8> fails { MotionError, MeshError } {
+    let posed = motion_sample_scene(move s, frame)?
+    render_png_with_options(posed, view, width, height, options)?
+}

@@ -36,12 +36,21 @@ struct SnapshotTransform {
 }
 
 @derive(std.Json)
+struct SnapshotKeyframe {
+    frame: u64
+    transform: SnapshotTransform
+}
+
+@derive(std.Json)
 struct SnapshotNode {
     name: str
     parent: Option<str>
     transform: SnapshotTransform
     mesh: SnapshotMesh
     material: Option<str> = .None
+    keyframes: Vec<SnapshotKeyframe> = []
+    easing: str = "linear"
+    loop_mode: str = "once"
 }
 
 @derive(std.Json)
@@ -149,6 +158,25 @@ fn push_json_transform(move out: str, t: Transform) -> str {
     out
 }
 
+pub fn transform_to_json(transform: Transform) -> str {
+    push_json_transform("", transform)
+}
+
+pub fn keyframes_to_json(keys: Vec<Keyframe>) -> str {
+    let out = "["
+    for i in 0..keys.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let frame = keys[i].frame
+        out.push("{\"frame\":$frame,\"transform\":")
+        out.push(transform_to_json(keys[i].transform))
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
 fn push_json_material(move out: str, m: Material) -> str {
     out.push("{\"name\":")
     push_json_string(mut out, m.name)
@@ -219,6 +247,18 @@ pub fn node_to_json(node: Node) -> str {
     let out = push_json_transform(move out, node.transform)
     out.push(",\"mesh\":")
     let out = push_json_mesh(move out, node.mesh)
+    if !node.keyframes.is_empty() {
+        out.push(",\"keyframes\":")
+        out.push(keyframes_to_json(node.keyframes))
+    }
+    if node.easing != "linear" {
+        out.push(",\"easing\":")
+        push_json_string(mut out, node.easing)
+    }
+    if node.loop_mode != "once" {
+        out.push(",\"loop_mode\":")
+        push_json_string(mut out, node.loop_mode)
+    }
     out.push("}")
     out
 }
@@ -280,18 +320,35 @@ fn snapshot_mesh_from_json(move m: SnapshotMesh) -> IndexedMesh {
     out
 }
 
-fn snapshot_node_from_json(move n: SnapshotNode) -> Node {
-    let transform = Transform {
-        pos: snapshot_vec(n.transform.pos)
-        rot_deg: snapshot_vec(n.transform.rot_deg)
-        scale: snapshot_vec(n.transform.scale)
+fn snapshot_transform_from_json(move transform: SnapshotTransform) -> Transform {
+    Transform {
+        pos: snapshot_vec(transform.pos)
+        rot_deg: snapshot_vec(transform.rot_deg)
+        scale: snapshot_vec(transform.scale)
     }
+}
+
+fn snapshot_keyframes_from_json(move keys: Vec<SnapshotKeyframe>) -> Vec<Keyframe> {
+    let out = Vec.new<Keyframe>()
+    for key in move keys {
+        let _ = out.push(move Keyframe {
+            frame: key.frame
+            transform: snapshot_transform_from_json(key.transform)
+        })
+    }
+    out
+}
+
+fn snapshot_node_from_json(move n: SnapshotNode) -> Node {
     Node {
         name: n.name
         parent: n.parent
-        transform
+        transform: snapshot_transform_from_json(n.transform)
         mesh: snapshot_mesh_from_json(n.mesh)
         material: n.material
+        keyframes: snapshot_keyframes_from_json(n.keyframes)
+        easing: n.easing
+        loop_mode: n.loop_mode
     }
 }
 
@@ -327,6 +384,18 @@ fn snapshot_camera_from_json(camera: SnapshotCamera) -> SceneCamera {
     }
 }
 
+fn validate_snapshot_animation(node: Node) -> () fails { SceneError } {
+    if parse_easing(node.easing).is_none() || parse_loop_mode(node.loop_mode).is_none() {
+        fail malformed_snapshot()
+    }
+    for i in 0..node.keyframes.len() {
+        let transform = node.keyframes[i].transform
+        if !transform.pos.is_finite() || !transform.rot_deg.is_finite() || !transform.scale.is_finite() {
+            fail malformed_snapshot()
+        }
+    }
+}
+
 /// Parse one complete snapshot document. JSON and schema errors are reported as
 /// SceneError rather than leaking the standard library's distinct error types.
 pub fn scene_from_json(text: str) -> Scene fails { SceneError } {
@@ -346,7 +415,9 @@ pub fn scene_from_json(text: str) -> Scene fails { SceneError } {
         s.add_light(snapshot_light_from_json(light))?
     }
     for node in move doc.nodes {
-        s.add(snapshot_node_from_json(node))?
+        let converted = snapshot_node_from_json(node)
+        validate_snapshot_animation(converted)?
+        s.add(converted)?
     }
     s
 }
