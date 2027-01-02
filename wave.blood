@@ -270,7 +270,10 @@ pub fn wave_apply(move s: Scene, feature: str, action: str, name: str, data: std
         if feature == "paint" {
             return paint_set(move s, name, data)?
         }
-        fail wave_invalid("unknown wave feature '$feature'; expected fog, hair, ocean, geometry, shader, sculpt, retopo or paint")
+        if feature == "hdri" {
+            return hdri_set(move s, name, data)?
+        }
+        fail wave_invalid("unknown wave feature '$feature'; expected fog, hair, ocean, geometry, shader, sculpt, retopo, paint or hdri")
     }
     if action == "delete" {
         let index = wave_find(s, feature, name) ?? {
@@ -290,6 +293,9 @@ pub fn wave_apply(move s: Scene, feature: str, action: str, name: str, data: std
         }
         if feature == "retopo" {
             s = retopo_remove_node(move s, name.clone())?
+        }
+        if feature == "hdri" {
+            s = hdri_remove(move s, name.clone())?
         }
         let _ = s.extensions.remove(index) catch {
             _ => fail WaveError.NotFound { message: "no $feature extension named '$name'" }
@@ -458,6 +464,11 @@ pub fn wave_rpc(params: std.json.Value, dir: str, max_tris: u64) -> str needs { 
     }
     if outcome.changed && feature == "paint" && action == "set" {
         paint_write(dir, outcome.scene.clone(), name) catch {
+            error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null"),
+        }
+    }
+    if outcome.changed && feature == "hdri" && action == "set" {
+        let _ = hdri_render_options(outcome.scene, dir, default_render_options()) catch {
             error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null"),
         }
     }

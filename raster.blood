@@ -12,6 +12,12 @@ const BACKGROUND_B: u8 = 36u8
     uv: Vec3
 }
 
+@derive(Copy) pub struct EnvironmentOptions {
+    pub enabled: bool
+    pub intensity: f64
+    pub coefficients: [f64; 27]
+}
+
 @derive(Copy) pub struct RenderOptions {
     pub shadows: bool
     pub ssaa: u32
@@ -43,6 +49,11 @@ const BACKGROUND_B: u8 = 36u8
     pub motion_shutter: f64 = 0.5
     pub dof_aperture: f64 = 0.0
     pub dof_focus_distance: f64 = 5.0
+    pub environment: EnvironmentOptions = EnvironmentOptions {
+        enabled: false
+        intensity: 0.0
+        coefficients: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    }
 }
 
 /// Packed id of pure white: the base tag plus rgb 0xFFFFFF.
@@ -449,6 +460,16 @@ pub fn check_render_options(options: RenderOptions) -> () fails { ShadingError }
     }
     let _ = id_to_vec3(options.sky_color)
     let _ = id_to_vec3(options.ground_color)
+    if options.environment.enabled {
+        if !std.f64.is_finite(options.environment.intensity) || options.environment.intensity < 0.0 || options.environment.intensity > 16.0 {
+            fail .Invalid { message: "hdri intensity must be a number between 0 and 16" }
+        }
+        for i in 0..options.environment.coefficients.len() {
+            if !std.f64.is_finite(options.environment.coefficients[i]) {
+                fail .Invalid { message: "hdri environment coefficients must be finite" }
+            }
+        }
+    }
 }
 
 pub fn render_with_options(s: Scene, v: View, width: u32, height: u32, options: RenderOptions) -> image.Image fails { MeshError } {

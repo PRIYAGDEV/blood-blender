@@ -437,6 +437,9 @@ fn rpc_render_frame(params: std.json.Value, dir: str, max_tris: u64) -> str need
     let textured = texture_load_scene(s.clone(), dir) catch {
         error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: texture_error_message(error) }, "null")
     }
+    let options = hdri_render_options(textured, dir, options) catch {
+        error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: wave_error_message(error) }, "null")
+    }
     let png = motion_render_camera_png(textured, frame, request, width, height, options) catch {
         MotionError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
         MotionError.NotFound { message } => return envelope_err(EnvelopeError { kind: .NotFound, message }, "null"),
@@ -948,6 +951,9 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
         }
         let textured = texture_load_scene(s.clone(), dir) catch {
             error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: texture_error_message(error) }, "null")
+        }
+        let options = hdri_render_options(textured, dir, options) catch {
+            error => return envelope_err(EnvelopeError { kind: .InvalidScene, message: wave_error_message(error) }, "null")
         }
         let png = render_camera_png(textured, request, width, height, options) catch {
             CameraError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidMesh, message }, "null"),

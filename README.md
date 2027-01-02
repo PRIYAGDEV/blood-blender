@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 479 tests
+   blood test      # 486 tests
    blood build     # produces blender.exe
    ```
 
@@ -75,6 +75,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe wave hair set --name fur --target cube1 --count 96 --length 0.75 --radius 0.018 --bend 0.45 --segments 5 --sides 4 --seed 42 --dir . --json
 .\blender.exe wave ocean set --name ocean --size 12 --resolution 32 --amplitude 0.35 --choppiness 0.8 --wind_speed 1.4 --wind_direction 45 --seed 42 --dir . --json
 .\blender.exe wave paint set --name color --target cube1 --uv 0.5,0.5,0 --radius 0.25 --strength 0.8 --color '#ff6038' --brush circle --image cube1-paint.png --resolution 64 --dir . --json
+.\blender.exe wave hdri set --name studio --image studio.hdr --intensity 1.2 --rotation 25 --dir . --json
 .\blender.exe physics body cube1 --mass 2 --velocity 0.8,-1.5,0 --angular_velocity 0,0,35 --gravity on --restitution 0.55 --dir . --json
 .\blender.exe physics cloth cube1 --pinned 0,1,2 --gravity on --damping 0.96 --stiffness 0.65 --dir . --json
 .\blender.exe physics bake cube1 --start 0 --end 48 --dir . --json
@@ -685,6 +686,27 @@ MCP uses `scene_wave` with `feature: "paint"`. A new image starts from the mater
 
 This 640×420 SSAA 2 perspective ACES render compares circle, seeded-noise, and box strokes on the left sphere with an untouched right sphere. Two fresh CLI/RPC workflows and a repeat render produced byte-identical scene JSON, painted PNG, and render PNG. Render SHA-256: `21773970fb7d6a02427ce34538ddea8b92fa00f0b1ac871fa701d77407103311`; scene SHA-256: `28494fe17d85630095f7c13bd086724789025888840de0d8643268236fb83e8a`; painted texture SHA-256: `753824b9d6fe01b9d3ca316690384a122c14a7ac285693db7bc032d23cad67a0`. The reproducible input is [proof/milestone-17-paint.scene.json](proof/milestone-17-paint.scene.json), with its relative [painted texture](proof/milestone-17-paint-texture.png). Blood checks pass with 479/479 tests; MCP unit tests pass 11/11, and the paint MCP integration verifies two independent workflows, exact repeat bytes, reloadable pixels, atomic errors, and delete behavior.
 
+## HDRI environment lighting
+
+`wave hdri set` activates one image-based environment for diffuse ambient lighting, metallic/environment reflection, and path-traced miss rays. Controls are a relative `image` (`.hdr` or `.png`), `intensity` (0..16), and Y `rotation` (-360..360 degrees). The set operation loads and projects the actual image before committing scene.json, forces the non-legacy shading path, and records the previous setting; delete removes the extension and restores that setting. Only one HDRI extension can be active at a time.
+
+```powershell
+.\blender.exe wave hdri set --name studio --image studio.hdr --intensity 1.2 --rotation 25 --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"wave","params":{"feature":"hdri","action":"set","name":"studio","data":{"image":"studio.hdr","intensity":1.2,"rotation":25}}}' | .\blender.exe serve --dir .
+```
+
+MCP uses `scene_wave` with `feature: "hdri"`. Radiance input supports flat RGBE, old-style repeat runs, and new scanline RLE with `-Y height +X width` orientation and `FORMAT=32-bit_rle_rgbe`. PNG input is accepted as linear low-dynamic-range radiance (`channel / 255`). Files are capped at 64 MiB and 1,000,000 pixels; unsafe paths, unsupported orientations/formats, truncated RLE, missing files, and invalid controls return clean JSON errors without changing scene or history.
+
+The renderer projects radiance into nine real spherical-harmonic bands (27 RGB coefficients) using four fixed Gauss–Legendre latitudes and sixteen uniform longitudes. Diffusion uses the corresponding cosine-lobe convolution; reflections and path miss rays evaluate radiance in fixed direction order. Coefficients are runtime-only and never written to scene.json. Scenes without an `hdri` extension keep their previous options and bytes.
+
+**Limit:** this is deterministic low-frequency L2 environment lighting with 64 nearest-texel projection samples, not sharp mirror reflections, importance sampling, portal lights, or a full radiance cache. Raster background pixels remain the existing solid background; path-traced miss rays use the HDRI.
+
+### Milestone 18 proof
+
+![HDRI environment lighting proof](proof/milestone-18-hdri.png)
+
+This 640×420 SSAA 2 perspective ACES render lights matte and metallic spheres with a checked-in 64×32 Radiance map containing sky, ground, cool fill, and a bright sun. Two fresh CLI/RPC workflows and a repeat render produced byte-identical scene JSON, HDR input, and render PNG. Render SHA-256: `5e661179ae7b286f19bb3e8578216de87fd36a34ebac38a523ebb4f799ad2602`; scene SHA-256: `805b80de9ffda7c4bf5c8a99e33389e0b32502c28d20e67a4fa1ceecac5abdc1`; HDR SHA-256: `0cd444d65d7d503b0d62154389115142785fe200adf0b34da4004ba99d58f5d3`. The reproducible inputs are [proof/milestone-18-hdri.scene.json](proof/milestone-18-hdri.scene.json) and [proof/milestone-18-hdri.hdr](proof/milestone-18-hdri.hdr). Blood checks pass with 486/486 tests; MCP unit tests pass 11/11, and the HDRI MCP integration verifies independent workflows, repeat bytes, atomic errors, and legacy-state restoration.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -697,7 +719,7 @@ This 640×420 SSAA 2 perspective ACES render compares circle, seeded-noise, and 
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
 | `physics body\|cloth\|bake <node>` | Configure fixed-step rigid bodies or pinned cloth, or bake a rigid body to linear transform keyframes |
-| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog`, `hair`/`fur`, `ocean`, `geometry`, `shader`, `sculpt`, source-preserving `retopo`, and UV `paint` |
+| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog`, `hair`/`fur`, `ocean`, `geometry`, `shader`, `sculpt`, source-preserving `retopo`, UV `paint`, and image-based `hdri` lighting |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
@@ -780,6 +802,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Sculpt brushes edit existing vertices only, without dynamic topology or multiresolution masks.
 - Retopology is voxel extraction plus smoothing/decimation, not edge-flow quad layout; decimation is capped at 4096 input triangles.
 - Texture painting edits UV PNG texels only; stroke deletion and scene undo/redo do not restore earlier image bytes.
+- HDRI uses low-frequency L2 spherical harmonics and 64 projection samples; raster backgrounds stay solid and reflections are not sharp mirror lookups.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.

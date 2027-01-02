@@ -192,6 +192,9 @@ fn path_nearest(triangles: Vec<PathTriangle>, origin: Vec3, direction: Vec3, max
 }
 
 fn path_environment(direction: Vec3, options: RenderOptions) -> Vec3 {
+    if options.environment.enabled {
+        return hdri_radiance(direction, options)
+    }
     hemisphere_ambient_color(direction.normalized(), options).scale(options.ambient_intensity)
 }
 
@@ -273,7 +276,11 @@ fn path_trace(triangles: Vec<PathTriangle>, light: Light, initial: PathRay, opti
         let normal = if textured_normal.dot(ray.direction) > 0.0 { textured_normal.scale(-1.0).normalized() } else { textured_normal.normalized() }
         let emission = material.base.scale(std.f64.max(material.emission, 0.0))
         radiance = radiance.add(path_mul(throughput, emission))
-        let ambient = path_mul(material.base, hemisphere_ambient_color(normal, options)).scale(options.ambient_intensity * (1.0 - material.transmission))
+        let ambient = if options.environment.enabled {
+            path_mul(material.base, hdri_diffuse(normal, options)).scale(1.0 - material.transmission)
+        } else {
+            path_mul(material.base, hemisphere_ambient_color(normal, options)).scale(options.ambient_intensity * (1.0 - material.transmission))
+        }
         radiance = radiance.add(path_mul(throughput, ambient))
         let light_direction = light_vector(light)
         let ndl = std.f64.max(normal.dot(light_direction), 0.0)

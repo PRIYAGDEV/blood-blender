@@ -909,6 +909,9 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let textured = texture_load_scene(s.clone(), cli.dir) catch {
         error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
     }
+    let options = hdri_render_options(textured, cli.dir, options) catch {
+        error => return fail_with(.InvalidScene, wave_error_message(error), cli.json, "null"),
+    }
     let png = render_camera_png(textured, request, width, height, options) catch {
         CameraError.Invalid { message } => return fail_with(.InvalidScene, message, cli.json, "null"),
     }
@@ -1085,6 +1088,9 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let textured = texture_load_scene(s.clone(), cli.dir) catch {
         error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+    }
+    let options = hdri_render_options(textured, cli.dir, options) catch {
+        error => return fail_with(.InvalidScene, wave_error_message(error), cli.json, "null"),
     }
     let png = motion_render_camera_png(textured, frame, request, width, height, options) catch {
         MotionError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
@@ -1650,6 +1656,11 @@ fn run_wave(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     if outcome.changed && feature == "paint" && action == "set" {
         paint_write(cli.dir, outcome.scene.clone(), name) catch {
+            error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+        }
+    }
+    if outcome.changed && feature == "hdri" && action == "set" {
+        let _ = hdri_render_options(outcome.scene, cli.dir, default_render_options()) catch {
             error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
         }
     }

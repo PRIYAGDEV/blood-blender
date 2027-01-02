@@ -1,0 +1,403 @@
+namespace blender
+
+const HDRI_MAX_FILE: u64 = 67_108_864
+const HDRI_MAX_PIXELS: u64 = 1_000_000
+
+pub struct HdriAsset {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<f64>
+}
+
+pub struct HdriConfig {
+    pub image: str
+    pub intensity: f64
+    pub rotation: f64
+}
+
+fn hdri_line(bytes: Vec<u8>, cursor: u64) -> Option<(str, u64)> {
+    if cursor >= bytes.len() {
+        return .None
+    }
+    let end = cursor
+    while end < bytes.len() && bytes[end] != 10u8 && end - cursor < 1024u64 {
+        end += 1u64
+    }
+    if end >= bytes.len() || bytes[end] != 10u8 {
+        return .None
+    }
+    let line_end = end
+    if line_end > cursor && bytes[line_end - 1u64] == 13u8 {
+        line_end -= 1u64
+    }
+    let text = std.text.from_utf8_lossy(bytes[cursor..line_end].clone())
+    .Some((text, end + 1u64))
+}
+
+fn hdri_header(bytes: Vec<u8>) -> (u64, u64, u64) fails { WaveError } {
+    let first = hdri_line(bytes, 0u64) ?? {
+        fail wave_invalid("HDRI header is truncated")
+    }
+    if first.0 != "#?RADIANCE" && first.0 != "#?RGBE" {
+        fail wave_invalid("HDRI must start with #?RADIANCE or #?RGBE")
+    }
+    let cursor = first.1
+    let blank = false
+    for _ in 0..64u64 {
+        let line = hdri_line(bytes, cursor) ?? {
+            fail wave_invalid("HDRI header has no blank line or resolution")
+        }
+        cursor = line.1
+        if line.0.is_empty() {
+            blank = true
+            break
+        }
+        if line.0.starts_with("FORMAT=") && line.0 != "FORMAT=32-bit_rle_rgbe" {
+            fail wave_invalid("HDRI FORMAT must be 32-bit_rle_rgbe")
+        }
+    }
+    if !blank {
+        fail wave_invalid("HDRI header exceeds 64 lines")
+    }
+    let resolution = hdri_line(bytes, cursor) ?? {
+        fail wave_invalid("HDRI resolution line is missing")
+    }
+    let fields = std.text.split_whitespace(resolution.0)
+    if fields.len() != 4u64 || fields[0] != "-Y" || fields[2] != "+X" {
+        fail wave_invalid("HDRI resolution must use '-Y height +X width' orientation")
+    }
+    let height = std.num.parse_u64(fields[1]) ?? {
+        fail wave_invalid("HDRI height must be a positive integer")
+    }
+    let width = std.num.parse_u64(fields[3]) ?? {
+        fail wave_invalid("HDRI width must be a positive integer")
+    }
+    if width == 0u64 || height == 0u64 || width > HDRI_MAX_PIXELS || height > HDRI_MAX_PIXELS || width * height > HDRI_MAX_PIXELS {
+        fail wave_invalid("HDRI dimensions exceed the 1000000-pixel safety cap")
+    }
+    (width, height, resolution.1)
+}
+
+fn hdri_new_rle_marker(bytes: Vec<u8>, cursor: u64, width: u64) -> bool {
+    if cursor + 4u64 > bytes.len() || width < 8u64 || width >= 32768u64 {
+        return false
+    }
+    bytes[cursor] == 2u8 && bytes[cursor + 1u64] == 2u8 && (bytes[cursor + 2u64] & 128u8) == 0u8 && ((bytes[cursor + 2u64].to_u64() << 8u64) | bytes[cursor + 3u64].to_u64()) == width
+}
+
+fn hdri_decode_rgbe(bytes: Vec<u8>, width: u64, height: u64, mut cursor: u64) -> HdriAsset fails { WaveError } {
+    let count = width * height
+    let rgbe = Vec.filled<u8>(count * 4u64, 0u8)
+    for y in 0..height {
+        if hdri_new_rle_marker(bytes, cursor, width) {
+            cursor += 4u64
+            for channel in 0..4u64 {
+                let x = 0u64
+                while x < width {
+                    if cursor >= bytes.len() {
+                        fail wave_invalid("HDRI scanline RLE is truncated")
+                    }
+                    let code = bytes[cursor]
+                    cursor += 1u64
+                    if code > 128u8 {
+                        let run = code.to_u64() - 128u64
+                        if run == 0u64 || x + run > width || cursor >= bytes.len() {
+                            fail wave_invalid("HDRI scanline RLE has an invalid repeat run")
+                        }
+                        let value = bytes[cursor]
+                        cursor += 1u64
+                        for _ in 0..run {
+                            rgbe[(y * width + x) * 4u64 + channel] = value
+                            x += 1u64
+                        }
+                    } else {
+                        let run = code.to_u64()
+                        if run == 0u64 || x + run > width || cursor + run > bytes.len() {
+                            fail wave_invalid("HDRI scanline RLE has an invalid literal run")
+                        }
+                        for _ in 0..run {
+                            rgbe[(y * width + x) * 4u64 + channel] = bytes[cursor]
+                            cursor += 1u64
+                            x += 1u64
+                        }
+                    }
+                }
+            }
+        } else {
+            let x = 0u64
+            let shift = 0u64
+            let previous: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+            while x < width {
+                if cursor + 4u64 > bytes.len() {
+                    fail wave_invalid("HDRI flat pixel data is truncated")
+                }
+                let r = bytes[cursor]
+                let g = bytes[cursor + 1u64]
+                let b = bytes[cursor + 2u64]
+                let e = bytes[cursor + 3u64]
+                cursor += 4u64
+                if r == 1u8 && g == 1u8 && b == 1u8 {
+                    if x == 0u64 || shift > 24u64 {
+                        fail wave_invalid("HDRI old-style RLE has an invalid repeat")
+                    }
+                    let run = e.to_u64() << shift
+                    if run == 0u64 || x + run > width {
+                        fail wave_invalid("HDRI old-style RLE repeat exceeds the scanline")
+                    }
+                    for _ in 0..run {
+                        for channel in 0..4u64 {
+                            rgbe[(y * width + x) * 4u64 + channel] = previous[channel]
+                        }
+                        x += 1u64
+                    }
+                    shift += 8u64
+                } else {
+                    previous = [r, g, b, e]
+                    for channel in 0..4u64 {
+                        rgbe[(y * width + x) * 4u64 + channel] = previous[channel]
+                    }
+                    x += 1u64
+                    shift = 0u64
+                }
+            }
+        }
+    }
+    let pixels = Vec.filled<f64>(count * 3u64, 0.0)
+    for i in 0..count {
+        let exponent = rgbe[i * 4u64 + 3u64]
+        if exponent != 0u8 {
+            let scale = std.f64.pow(2.0, exponent.to_f64() - 136.0)
+            for channel in 0..3u64 {
+                let value = rgbe[i * 4u64 + channel].to_f64() * scale
+                if !std.f64.is_finite(value) {
+                    fail wave_invalid("HDRI RGBE pixel is non-finite")
+                }
+                pixels[i * 3u64 + channel] = value
+            }
+        }
+    }
+    HdriAsset { width, height, pixels }
+}
+
+fn hdri_png_signature(bytes: Vec<u8>) -> bool {
+    bytes.len() >= 8u64 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8 && bytes[4] == 13u8 && bytes[5] == 10u8 && bytes[6] == 26u8 && bytes[7] == 10u8
+}
+
+fn hdri_decode_png(bytes: Vec<u8>) -> HdriAsset fails { WaveError } {
+    if !hdri_png_signature(bytes) {
+        fail wave_invalid("HDRI PNG has an invalid signature")
+    }
+    let decoded = image.decode(bytes, image.Caps { max_pixels: HDRI_MAX_PIXELS }) catch {
+        _ => fail wave_invalid("HDRI PNG is malformed or unsupported")
+    }
+    let width = decoded.w.to_u64()
+    let height = decoded.h.to_u64()
+    if width == 0u64 || height == 0u64 || width * height > HDRI_MAX_PIXELS || decoded.pixels.len() != width * height * 4u64 {
+        fail wave_invalid("HDRI PNG dimensions are invalid")
+    }
+    let pixels = Vec.filled<f64>(width * height * 3u64, 0.0)
+    for i in 0..width * height {
+        for channel in 0..3u64 {
+            pixels[i * 3u64 + channel] = decoded.pixels[i * 4u64 + channel].to_f64() / 255.0
+        }
+    }
+    HdriAsset { width, height, pixels }
+}
+
+fn hdri_validate_path(path: str) -> () fails { WaveError } {
+    if path.is_empty() {
+        fail wave_invalid("hdri image is required")
+    }
+    if path.starts_with("/") || path.starts_with("\\") || path.contains("..") || (path.len() > 1u64 && path.byte(1) == 58u8) {
+        fail wave_invalid("hdri image must be a relative path without '..'")
+    }
+}
+
+pub fn hdri_load_asset(dir: str, path: str) -> HdriAsset needs { std.sys.Fs } fails { WaveError } {
+    hdri_validate_path(path)?
+    let lower = std.text.ascii_lower_str(path)
+    if !lower.ends_with(".hdr") && !lower.ends_with(".png") {
+        fail wave_invalid("hdri image must use .hdr or .png")
+    }
+    let full_path = std.path.join(dir, path)
+    let bytes = std.sys.Fs.read(full_path) catch {
+        _ => fail wave_invalid("could not read hdri image '$path'")
+    }
+    if bytes.len() > HDRI_MAX_FILE {
+        fail wave_invalid("hdri image exceeds the 67108864-byte safety cap")
+    }
+    if lower.ends_with(".png") {
+        return hdri_decode_png(bytes)?
+    }
+    let header = hdri_header(bytes.clone())?
+    let cursor = header.2
+    hdri_decode_rgbe(bytes, header.0, header.1, mut cursor)?
+}
+
+pub fn hdri_config(data: std.json.Value) -> HdriConfig fails { WaveError } {
+    if !data.is_object() {
+        fail wave_invalid("hdri data must be an object")
+    }
+    let image = wave_string(data, "image", "")?
+    let intensity = wave_number(data, "intensity", 1.0)?
+    let rotation = wave_number(data, "rotation", 0.0)?
+    hdri_validate_path(image)?
+    if intensity < 0.0 || intensity > 16.0 {
+        fail wave_invalid("hdri intensity must be between 0 and 16")
+    }
+    if rotation < -360.0 || rotation > 360.0 {
+        fail wave_invalid("hdri rotation must be between -360 and 360 degrees")
+    }
+    HdriConfig { image, intensity, rotation }
+}
+
+pub fn hdri_set(move s: Scene, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
+    wave_validate_name(name)?
+    let config = hdri_config(data)?
+    let existing = wave_find(s, "hdri", name)
+    let previous = s.settings.legacy_lighting
+    if existing is .Some(index) {
+        previous = wave_bool(s.extensions[index].data, "previous_legacy_lighting", previous)?
+    } else {
+        for i in 0..s.extensions.len() {
+            if s.extensions[i].feature == "hdri" {
+                fail wave_invalid("only one hdri environment can be active; delete '${s.extensions[i].name}' first")
+            }
+        }
+    }
+    let image = json_escape(config.image)
+    let intensity = format_f64(config.intensity)
+    let rotation = format_f64(config.rotation)
+    let previous_text = inspect_bool(previous)
+    let canonical = wave_json_value("{\"image\":\"$image\",\"intensity\":$intensity,\"rotation\":$rotation,\"previous_legacy_lighting\":$previous_text}")?
+    s.settings.legacy_lighting = false
+    let extension = WaveExtension { feature: "hdri", name: name.clone(), data: canonical }
+    let updated = wave_upsert(move s, extension.clone())?
+    WaveOutcome { scene: updated, result: std.json.encode(extension), changed: true }
+}
+
+pub fn hdri_remove(move s: Scene, name: str) -> Scene fails { WaveError } {
+    let index = wave_find(s, "hdri", name) ?? {
+        fail WaveError.NotFound { message: "no hdri extension named '$name'" }
+    }
+    s.settings.legacy_lighting = wave_bool(s.extensions[index].data, "previous_legacy_lighting", true)?
+    s
+}
+
+pub fn hdri_basis(direction: Vec3) -> [f64; 9] {
+    let d = direction.normalized()
+    [
+        0.282095,
+        0.488603 * d.y,
+        0.488603 * d.z,
+        0.488603 * d.x,
+        1.092548 * d.x * d.y,
+        1.092548 * d.y * d.z,
+        0.315392 * (3.0 * d.y * d.y - 1.0),
+        1.092548 * d.x * d.z,
+        0.546274 * (d.x * d.x - d.z * d.z),
+    ]
+}
+
+fn hdri_sample(asset: HdriAsset, direction: Vec3, rotation: f64) -> Vec3 {
+    let phi = std.f64.atan2(direction.z, direction.x)
+    let rotation_radians = rotation * std.f64.PI / 180.0
+    let u = phi / (2.0 * std.f64.PI) + 0.5 - rotation_radians / (2.0 * std.f64.PI)
+    let wrapped = u - std.f64.floor(u)
+    let v = std.f64.acos(std.f64.clamp(direction.y, -1.0, 1.0)) / std.f64.PI
+    let x = std.f64.floor(wrapped * asset.width.to_f64()).to_u64()
+    let y = std.f64.floor(v * asset.height.to_f64()).to_u64()
+    if x >= asset.width {
+        x = asset.width - 1u64
+    }
+    if y >= asset.height {
+        y = asset.height - 1u64
+    }
+    let pixel = (y * asset.width + x) * 3u64
+    Vec3 { x: asset.pixels[pixel], y: asset.pixels[pixel + 1u64], z: asset.pixels[pixel + 2u64] }
+}
+
+pub fn hdri_project(asset: HdriAsset, rotation: f64) -> [f64; 27] {
+    let coefficients: [f64; 27] = [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    if asset.width == 0u64 || asset.height == 0u64 || asset.pixels.len() != asset.width * asset.height * 3u64 {
+        return coefficients
+    }
+    let nodes: [f64; 4] = [-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526]
+    let weights: [f64; 4] = [0.3478548451374538, 0.6521451548625461, 0.6521451548625461, 0.3478548451374538]
+    let weight_sum = 0.0
+    for latitude in 0..4u64 {
+        let y = nodes[latitude]
+        let sin_theta = std.f64.sqrt(std.f64.max(0.0, 1.0 - y * y))
+        for longitude in 0..16u64 {
+            let phi = longitude.to_f64() * 2.0 * std.f64.PI / 16.0 - std.f64.PI
+            let direction = Vec3 { x: sin_theta * std.f64.cos(phi), y, z: sin_theta * std.f64.sin(phi) }
+            let basis = hdri_basis(direction)
+            let radiance = hdri_sample(asset, direction, rotation)
+            let weight = weights[latitude] * 2.0 * std.f64.PI / 16.0
+            weight_sum += weight
+            let channels: [f64; 3] = [radiance.x, radiance.y, radiance.z]
+            for band in 0..9u64 {
+                for channel in 0..3u64 {
+                    let index = band * 3u64 + channel
+                    coefficients[index] += channels[channel] * basis[band] * weight
+                }
+            }
+        }
+    }
+    let normalizer = 4.0 * std.f64.PI / weight_sum
+    for i in 0..27u64 {
+        coefficients[i] *= normalizer
+    }
+    coefficients
+}
+
+fn hdri_evaluate(direction: Vec3, options: RenderOptions, diffuse: bool) -> Vec3 {
+    let basis = hdri_basis(direction)
+    let factors: [f64; 9] = [1.0, 2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 0.25, 0.25, 0.25, 0.25, 0.25]
+    let values: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    for band in 0..9u64 {
+        let factor = if diffuse { factors[band] } else { 1.0 }
+        for channel in 0..3u64 {
+            values[channel] += options.environment.coefficients[band * 3u64 + channel] * basis[band] * factor
+        }
+    }
+    Vec3 {
+        x: std.f64.max(0.0, values[0] * options.environment.intensity),
+        y: std.f64.max(0.0, values[1] * options.environment.intensity),
+        z: std.f64.max(0.0, values[2] * options.environment.intensity),
+    }
+}
+
+pub fn hdri_radiance(direction: Vec3, options: RenderOptions) -> Vec3 {
+    hdri_evaluate(direction, options, false)
+}
+
+pub fn hdri_diffuse(normal: Vec3, options: RenderOptions) -> Vec3 {
+    hdri_evaluate(normal, options, true)
+}
+
+pub fn hdri_render_options(s: Scene, dir: str, base: RenderOptions) -> RenderOptions needs { std.sys.Fs } fails { WaveError } {
+    let found: Option<u64> = .None
+    for i in 0..s.extensions.len() {
+        if s.extensions[i].feature == "hdri" {
+            if found.is_some() {
+                fail wave_invalid("only one hdri environment can be active")
+            }
+            found = .Some(i)
+        }
+    }
+    if found is .None {
+        return base
+    }
+    let index = found ?? { return base }
+    let config = hdri_config(s.extensions[index].data)?
+    let asset = hdri_load_asset(dir, config.image)?
+    let updated = base
+    updated.legacy_lighting = false
+    updated.environment = EnvironmentOptions {
+        enabled: true
+        intensity: config.intensity
+        coefficients: hdri_project(asset, config.rotation)
+    }
+    updated
+}
