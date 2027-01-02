@@ -1,0 +1,426 @@
+namespace blender
+
+const GREASE_MAX_FRAMES: u64 = 240
+const GREASE_MAX_PIXELS: u64 = 4_000_000
+const GREASE_MAX_STROKES: u64 = 16
+
+pub struct GreaseKey {
+    pub frame: u64
+    pub points: Vec<Vec3>
+    pub opacity: f64
+}
+
+pub struct GreaseStroke {
+    pub name: str
+    pub color: u32
+    pub width: f64
+    pub opacity: f64
+    pub easing: str
+    pub keys: Vec<GreaseKey>
+}
+
+pub struct GreaseConfig {
+    pub width: u32
+    pub height: u32
+    pub start: u64
+    pub end: u64
+    pub background: Option<u32>
+    pub scene: bool
+    pub strokes: Vec<GreaseStroke>
+}
+
+pub struct GreaseFrame {
+    pub frame: u64
+    pub path: str
+    pub png: Vec<u8>
+    pub pixels: Vec<u8>
+}
+
+pub struct GreaseResult {
+    pub frames: Vec<GreaseFrame>
+    pub manifest_path: str
+    pub manifest: str
+}
+
+fn grease_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        let alpha = byte >= 65u8 && byte <= 90u8 || byte >= 97u8 && byte <= 122u8
+        let digit = byte >= 48u8 && byte <= 57u8
+        if !alpha && !digit && byte != 45u8 && byte != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn grease_point(value: std.json.Value) -> Vec3 fails { WaveError } {
+    if !value.is_array() || value.len() < 2u64 || value.len() > 3u64 {
+        fail wave_invalid("grease points must be [x,y] or [x,y,z]")
+    }
+    let x = value.at_view(0) ?? { fail wave_invalid("grease point is missing x") }
+    let y = value.at_view(1) ?? { fail wave_invalid("grease point is missing y") }
+    let x_value = x.as_f64() ?? { fail wave_invalid("grease point x must be a number") }
+    let y_value = y.as_f64() ?? { fail wave_invalid("grease point y must be a number") }
+    if !std.f64.is_finite(x_value) || !std.f64.is_finite(y_value) || x_value < 0.0 || x_value > 1.0 || y_value < 0.0 || y_value > 1.0 {
+        fail wave_invalid("grease point coordinates must be finite and between 0 and 1")
+    }
+    Vec3 { x: x_value, y: y_value, z: 0.0 }
+}
+
+fn grease_points(value: std.json.Value) -> Vec<Vec3> fails { WaveError } {
+    if !value.is_array() || value.len() < 2u64 || value.len() > 256u64 {
+        fail wave_invalid("grease keys need between 2 and 256 points")
+    }
+    let points = Vec.new<Vec3>()
+    for i in 0..value.len() {
+        let point = value.at_view(i) ?? {
+            fail wave_invalid("grease point is missing")
+        }
+        let _ = points.push(grease_point(point)?)
+    }
+    points
+}
+
+pub fn grease_parse(data: std.json.Value) -> GreaseConfig fails { WaveError } {
+    if !data.is_object() {
+        fail wave_invalid("grease data must be an object")
+    }
+    let width = wave_u64(data, "width", 256u64)?
+    let height = wave_u64(data, "height", 192u64)?
+    let start = wave_u64(data, "start", 0u64)?
+    let end = wave_u64(data, "end", 23u64)?
+    if width == 0u64 || height == 0u64 || width > 512u64 || height > 512u64 {
+        fail wave_invalid("grease dimensions must be between 1 and 512")
+    }
+    if end < start || end - start >= GREASE_MAX_FRAMES || width * height * (end - start + 1u64) > GREASE_MAX_PIXELS {
+        fail wave_invalid("grease timeline exceeds 240 frames or 4000000 total pixels")
+    }
+    let background: Option<u32> = .None
+    if data.get_view("background") is .Some(value) && !value.is_null() {
+        let text = value.as_str() ?? {
+            fail wave_invalid("grease background must be #rrggbb or null")
+        }
+        let id = color_to_id(text) catch {
+            _ => fail wave_invalid("grease background must use #rrggbb")
+        }
+        background = .Some(id)
+    }
+    let scene = wave_bool(data, "scene", false)?
+    if scene && background is .Some(_) {
+        fail wave_invalid("grease background applies only when scene is false; use the scene's own background for scene renders")
+    }
+    let raw_strokes = data.get_view("strokes") ?? {
+        fail wave_invalid("grease requires a strokes array")
+    }
+    if !raw_strokes.is_array() || raw_strokes.len() == 0u64 || raw_strokes.len() > GREASE_MAX_STROKES {
+        fail wave_invalid("grease strokes must contain between 1 and 16 entries")
+    }
+    let strokes = Vec.new<GreaseStroke>()
+    for i in 0..raw_strokes.len() {
+        let raw = raw_strokes.at_view(i) ?? {
+            fail wave_invalid("grease stroke is missing")
+        }
+        if !raw.is_object() {
+            fail wave_invalid("each grease stroke must be an object")
+        }
+        let name = wave_string(raw, "name", "")?
+        if !grease_name(name) {
+            fail wave_invalid("grease stroke names must be 1..64 letters, digits, '_' or '-'")
+        }
+        for existing in strokes {
+            if existing.name == name {
+                fail wave_invalid("duplicate grease stroke name '$name'")
+            }
+        }
+        let color_text = wave_string(raw, "color", "#ffffff")?
+        let color = color_to_id(color_text) catch {
+            _ => fail wave_invalid("grease stroke color must use #rrggbb")
+        }
+        let width = wave_number(raw, "width", 2.0)?
+        let opacity = wave_number(raw, "opacity", 1.0)?
+        let easing = wave_string(raw, "easing", "linear")?
+        if width <= 0.0 || width > 64.0 {
+            fail wave_invalid("grease stroke width must be greater than 0 and at most 64 pixels")
+        }
+        if opacity < 0.0 || opacity > 1.0 {
+            fail wave_invalid("grease stroke opacity must be between 0 and 1")
+        }
+        if easing != "linear" && easing != "smoothstep" {
+            fail wave_invalid("grease easing must be linear or smoothstep")
+        }
+        let raw_keys = raw.get_view("keys") ?? {
+            fail wave_invalid("grease stroke '$name' requires a keys array")
+        }
+        if !raw_keys.is_array() || raw_keys.len() == 0u64 || raw_keys.len() > 64u64 {
+            fail wave_invalid("grease stroke '$name' needs between 1 and 64 keys")
+        }
+        let keys = Vec.new<GreaseKey>()
+        let point_count = 0u64
+        let previous_frame = 0u64
+        for key_index in 0..raw_keys.len() {
+            let raw_key = raw_keys.at_view(key_index) ?? {
+                fail wave_invalid("grease key is missing")
+            }
+            if !raw_key.is_object() {
+                fail wave_invalid("each grease key must be an object")
+            }
+            let frame = wave_u64(raw_key, "frame", start)?
+            if frame < start || frame > end || (key_index > 0u64 && frame <= previous_frame) {
+                fail wave_invalid("grease key frames must be unique, increasing, and inside the timeline")
+            }
+            previous_frame = frame
+            let points = grease_points(raw_key.get_view("points") ?? std.json.Value.Null)?
+            if key_index == 0u64 {
+                point_count = points.len()
+            } else if points.len() != point_count {
+                fail wave_invalid("grease stroke '$name' must keep the same point count across keys")
+            }
+            let key_opacity = wave_number(raw_key, "opacity", 1.0)?
+            if key_opacity < 0.0 || key_opacity > 1.0 {
+                fail wave_invalid("grease key opacity must be between 0 and 1")
+            }
+            let _ = keys.push(GreaseKey { frame, points, opacity: key_opacity })
+        }
+        let _ = strokes.push(GreaseStroke { name, color, width, opacity, easing, keys })
+    }
+    GreaseConfig { width: width.to_u32(), height: height.to_u32(), start, end, background, scene, strokes }
+}
+
+pub fn grease_sample(stroke: GreaseStroke, frame: u64) -> (Vec<Vec3>, f64) {
+    if frame <= stroke.keys[0].frame {
+        return (stroke.keys[0].points.clone(), stroke.keys[0].opacity)
+    }
+    let last = stroke.keys.len() - 1u64
+    if frame >= stroke.keys[last].frame {
+        return (stroke.keys[last].points.clone(), stroke.keys[last].opacity)
+    }
+    for i in 0..last {
+        let a = stroke.keys[i]
+        let b = stroke.keys[i + 1u64]
+        if frame >= a.frame && frame <= b.frame {
+            let t = (frame - a.frame).to_f64() / (b.frame - a.frame).to_f64()
+            let eased = if stroke.easing == "smoothstep" { t * t * (3.0 - 2.0 * t) } else { t }
+            let points = Vec.with_capacity<Vec3>(a.points.len())
+            for point_index in 0..a.points.len() {
+                let pa = a.points[point_index]
+                let pb = b.points[point_index]
+                let _ = points.push(Vec3 {
+                    x: pa.x + (pb.x - pa.x) * eased,
+                    y: pa.y + (pb.y - pa.y) * eased,
+                    z: 0.0,
+                })
+            }
+            return (points, a.opacity + (b.opacity - a.opacity) * eased)
+        }
+    }
+    (stroke.keys[last].points.clone(), stroke.keys[last].opacity)
+}
+
+fn grease_blend(mut pixels: Vec<u8>, index: u64, color: Vec3, weight: u64) -> () {
+    if weight == 0u64 {
+        return
+    }
+    let source_alpha = (255u64 * weight + 512u64) / 1024u64
+    let destination_alpha = pixels[index + 3u64].to_u64()
+    let alpha = source_alpha * 255u64 + destination_alpha * (255u64 - source_alpha)
+    if alpha == 0u64 {
+        return
+    }
+    let source: [u8; 3] = [
+        (std.f64.clamp(color.x, 0.0, 1.0) * 255.0 + 0.5).to_u8(),
+        (std.f64.clamp(color.y, 0.0, 1.0) * 255.0 + 0.5).to_u8(),
+        (std.f64.clamp(color.z, 0.0, 1.0) * 255.0 + 0.5).to_u8(),
+    ]
+    for channel in 0..3u64 {
+        let numerator = source[channel].to_u64() * source_alpha * 255u64 + pixels[index + channel].to_u64() * destination_alpha * (255u64 - source_alpha)
+        pixels[index + channel] = ((numerator + alpha / 2u64) / alpha).to_u8()
+    }
+    pixels[index + 3u64] = ((alpha + 127u64) / 255u64).to_u8()
+}
+
+fn grease_coverage(stroke: GreaseStroke, points: Vec<Vec3>, width: u32, height: u32) -> Vec<u64> {
+    let coverage = Vec.filled<u64>(width.to_u64() * height.to_u64(), 0u64)
+    let radius = stroke.width * 0.5
+    for i in 0..points.len() - 1u64 {
+        let a = points[i]
+        let b = points[i + 1u64]
+        let ax = a.x * (width - 1u32).to_f64()
+        let ay = a.y * (height - 1u32).to_f64()
+        let bx = b.x * (width - 1u32).to_f64()
+        let by = b.y * (height - 1u32).to_f64()
+        let dx = bx - ax
+        let dy = by - ay
+        let length2 = dx * dx + dy * dy
+        let min_x = std.f64.max(0.0, std.f64.floor(std.f64.min(ax, bx) - radius - 1.0))
+        let max_x = std.f64.min((width - 1u32).to_f64(), std.f64.ceil(std.f64.max(ax, bx) + radius + 1.0))
+        let min_y = std.f64.max(0.0, std.f64.floor(std.f64.min(ay, by) - radius - 1.0))
+        let max_y = std.f64.min((height - 1u32).to_f64(), std.f64.ceil(std.f64.max(ay, by) + radius + 1.0))
+        let x = min_x
+        while x <= max_x {
+            let y = min_y
+            while y <= max_y {
+                let projection = if length2 > 0.0 { std.f64.clamp(((x - ax) * dx + (y - ay) * dy) / length2, 0.0, 1.0) } else { 0.0 }
+                let px = ax + dx * projection
+                let py = ay + dy * projection
+                let distance = std.f64.sqrt((x - px) * (x - px) + (y - py) * (y - py))
+                let value = std.f64.clamp(radius + 0.5 - distance, 0.0, 1.0)
+                let fixed = (value * 1024.0 + 0.5).to_u64()
+                let index = y.to_u64() * width.to_u64() + x.to_u64()
+                if fixed > coverage[index] {
+                    coverage[index] = fixed
+                }
+                y += 1.0
+            }
+            x += 1.0
+        }
+    }
+    coverage
+}
+
+fn grease_frame_path(prefix: str, frame: u64) -> str {
+    let number = ""
+    std.text.push_u64_pad_start(mut number, frame, 6u64, std.text.Char(48u32))
+    "${prefix}-${number}.png"
+}
+
+fn grease_manifest(config: GreaseConfig, frames: [GreaseFrame], manifest_path: str, dir: str) -> str {
+    let out = "{\"start\":${config.start},\"end\":${config.end},\"width\":${config.width},\"height\":${config.height},\"frame_count\":${frames.len()},\"strokes\":["
+    for i in 0..config.strokes.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let name = json_escape(config.strokes[i].name)
+        out.push("\"$name\"")
+    }
+    out.push("],\"frames\":[")
+    for i in 0..frames.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let path = json_escape(std.path.relative(dir, frames[i].path))
+        out.push("{\"frame\":${frames[i].frame},\"path\":\"$path\"}")
+    }
+    out.push("],\"manifest\":\"${json_escape(manifest_path)}\"}")
+    out
+}
+
+pub fn grease_render(s: Scene, config: GreaseConfig, request: CameraRequest, options: RenderOptions, dir: str, prefix: str) -> GreaseResult fails { WaveError } {
+    if prefix.is_empty() {
+        fail wave_invalid("grease out prefix must not be empty")
+    }
+    if config.scene && s.nodes.len() == 0u64 {
+        fail wave_invalid("grease scene background requires at least one object; add an object or set scene to false")
+    }
+    let scene = s.clone()
+    if config.scene {
+        for i in 0..scene.materials.len() {
+            scene.materials[i].transmission = 0.0
+        }
+    }
+    let scene_options = options
+    scene_options.path_tracing = false
+    scene_options.denoise = false
+    scene_options.motion_blur = false
+    scene_options.dof_aperture = 0.0
+    scene_options.bloom_intensity = 0.0
+    scene_options.transparent_background = false
+    let frames = Vec.new<GreaseFrame>()
+    let frame = config.start
+    let running = true
+    while running {
+        let pixels = if config.scene {
+            let bounds = scene_bounds(scene) catch {
+                _ => fail wave_invalid("could not compute grease scene bounds")
+            }
+            let posed = motion_sample_scene(scene.clone(), frame) catch {
+                _ => fail wave_invalid("could not sample grease scene at frame $frame")
+            }
+            let prepared = wave_prepare_scene(posed, frame) catch {
+                error => fail wave_invalid("could not prepare grease scene at frame $frame: ${wave_error_message(error)}")
+            }
+            let expanded = particle_render_scene(prepared, frame) catch {
+                error => fail wave_invalid("could not expand grease particles at frame $frame: ${particle_error_message(error)}")
+            }
+            for i in 0..expanded.materials.len() {
+                expanded.materials[i].transmission = 0.0
+            }
+            let png = match request.projection {
+                .Orthographic => {
+                    let camera = Camera.new(request.view, config.width, config.height, bounds)
+                    render_png_with_camera(expanded, camera, bounds, config.width, config.height, scene_options) catch {
+                        _ => fail wave_invalid("could not render grease scene at frame $frame")
+                    }
+                }
+                .Perspective => {
+                    render_perspective_png_bounded(expanded, request.camera, bounds, config.width, config.height, scene_options) catch {
+                        _ => fail wave_invalid("could not render grease scene at frame $frame")
+                    }
+                }
+            }
+            let decoded = image.decode(png, image.Caps { max_pixels: config.width.to_u64() * config.height.to_u64() }) catch {
+                _ => fail wave_invalid("could not decode grease scene at frame $frame")
+            }
+            decoded.pixels
+        } else {
+            Vec.filled<u8>(config.width.to_u64() * config.height.to_u64() * 4u64, 0u8)
+        }
+        if !config.scene && config.background is .Some(id) {
+            let color = color_to_vec3(id_to_color(id)) catch {
+                _ => fail wave_invalid("grease background color is invalid")
+            }
+            for i in 0..config.width.to_u64() * config.height.to_u64() {
+                pixels[i * 4u64] = (std.f64.clamp(color.x, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                pixels[i * 4u64 + 1u64] = (std.f64.clamp(color.y, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                pixels[i * 4u64 + 2u64] = (std.f64.clamp(color.z, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                pixels[i * 4u64 + 3u64] = 255u8
+            }
+        }
+        for stroke in config.strokes {
+            let sampled = grease_sample(stroke, frame)
+            let coverage = grease_coverage(stroke, sampled.0, config.width, config.height)
+            let opacity = (stroke.opacity * sampled.1 * 1024.0 + 0.5).to_u64()
+            let color = color_to_vec3(id_to_color(stroke.color)) catch {
+                _ => fail wave_invalid("grease stroke '${stroke.name}' color is invalid")
+            }
+            for i in 0..coverage.len() {
+                let weight = opacity * coverage[i] / 1024u64
+                grease_blend(mut pixels, i * 4u64, color, weight)
+            }
+        }
+        let path = grease_frame_path(prefix, frame)
+        let png = image.png.encode(image.Image { w: config.width, h: config.height, pixels: pixels.clone() }) catch {
+            _ => fail wave_invalid("could not encode grease frame $frame")
+        }
+        let _ = frames.push(GreaseFrame { frame, path, png, pixels })
+        if frame == config.end {
+            running = false
+        } else {
+            frame += 1u64
+        }
+    }
+    let manifest_path = "${prefix}.json"
+    let manifest_relative = std.path.relative(dir, manifest_path)
+    let manifest = grease_manifest(config, frames, manifest_relative, dir)
+    GreaseResult { frames, manifest_path, manifest }
+}
+
+pub fn grease_write(result: GreaseResult) -> () needs { std.sys.Fs } fails { WaveError } {
+    for frame in result.frames {
+        make_parent_dirs(frame.path) catch {
+            _ => fail wave_invalid("could not create parent directory for '${frame.path}'")
+        }
+        std.sys.Fs.write(frame.path, frame.png) catch {
+            _ => fail wave_invalid("could not write '${frame.path}'")
+        }
+    }
+    make_parent_dirs(result.manifest_path) catch {
+        _ => fail wave_invalid("could not create parent directory for '${result.manifest_path}'")
+    }
+    std.sys.write_text(result.manifest_path, result.manifest) catch {
+        _ => fail wave_invalid("could not write '${result.manifest_path}'")
+    }
+}

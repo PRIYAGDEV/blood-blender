@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 496 tests
+   blood test      # 501 tests
    blood build     # produces blender.exe
    ```
 
@@ -78,6 +78,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe wave hdri set --name studio --image studio.hdr --intensity 1.2 --rotation 25 --dir . --json
 .\blender.exe render-layers --data '{"layers":[{"name":"hero","objects":["cube1"],"passes":["combined","depth","normal","mask"]}],"composite":[{"layer":"hero"}],"background":"#101820"}' --out layers --dir . --json
 .\blender.exe sequence-render --data '{"fps":24,"start":0,"end":23,"width":256,"height":192,"clips":[{"name":"scene","kind":"scene","start":0,"end":23},{"name":"fade","kind":"color","color":"#ff6038","start":0,"end":23,"opacity":0.2,"fade_in":6,"fade_out":6}]}' --out sequence --dir . --json
+.\blender.exe grease-render --data '{"start":0,"end":23,"width":256,"height":192,"scene":true,"strokes":[{"name":"orbit","color":"#00e5ff","width":2.4,"easing":"smoothstep","keys":[{"frame":0,"points":[[0.1,0.5],[0.5,0.2],[0.9,0.5]]},{"frame":23,"points":[[0.1,0.5],[0.5,0.8],[0.9,0.5]]}]}]}' --out grease --dir . --json
 .\blender.exe physics body cube1 --mass 2 --velocity 0.8,-1.5,0 --angular_velocity 0,0,35 --gravity on --restitution 0.55 --dir . --json
 .\blender.exe physics cloth cube1 --pinned 0,1,2 --gravity on --damping 0.96 --stiffness 0.65 --dir . --json
 .\blender.exe physics bake cube1 --start 0 --end 48 --dir . --json
@@ -753,6 +754,27 @@ Scene strips sample keyframes, rig/physics poses, wave features, and particles a
 
 This 256×192, 24 fps, 24-frame sequence moves and rotates a cube from left to right with a warm fade and short blue flash. [First](proof/milestone-20-first.png) and [last](proof/milestone-20-last.png) frames are included alongside the [uncompressed AVI](proof/milestone-20-sequence.avi), which `file` identifies as RIFF AVI at 256×192 and approximately 24 fps. Two fresh CLI workflows and a repeat render produced byte-identical frames, AVI, manifest, and scene JSON. Mid-frame SHA-256: `a8957c03121b5991eb03d71067e9ebdba4e537a3eebd7908447cd8bcab48b24c`; AVI SHA-256: `f17c62ebd0f8a4461a34c655c1cbfe71cf657edecb6b11a94b5ec2ce39dddebb`; scene SHA-256: `d7822596176d1fc9b784a4122c21b8d29030da441934d54193ab100fb80200ab`; timeline SHA-256: `d22fc71e34dc83b68237e856524c77f01c820abea83fc95278523a98f0f1c7d3`. Reproduce with [proof/milestone-20-sequence.scene.json](proof/milestone-20-sequence.scene.json) and [proof/milestone-20-timeline.json](proof/milestone-20-timeline.json). Blood checks pass with 496/496 tests, including exact fades, PNG scaling, AVI binary layout, and animated scene strips; MCP unit tests pass 11/11, and the sequencer MCP integration verifies independent frames, AVI, and portable manifest bytes.
 
+## Grease-pencil-style 2D animation
+
+`grease-render` evaluates normalized 2D stroke keyframes in one call and writes numbered PNG frames plus a JSON manifest without mutating scene.json or history. The JSON `data` object accepts inclusive `start`/`end`, `width`/`height` (1..512), and 1..16 `strokes`. Each stroke has a unique filename-safe `name`, `#rrggbb` `color`, pixel `width` (>0..64), `opacity` (0..1), `linear` or `smoothstep` easing, and 1..64 increasing keys. Keys contain 2..256 `[x,y]` points in the 0..1 range and optional opacity; every key in a stroke keeps the same point count.
+
+```powershell
+.\blender.exe grease-render --data $greaseJson --out grease --ssaa 1 --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"grease_render","params":{"out":"grease","data":{"start":0,"end":23,"width":256,"height":192,"background":"#101820","strokes":[{"name":"line","color":"#00e5ff","width":2,"keys":[{"frame":0,"points":[[0.1,0.5],[0.9,0.5]]},{"frame":23,"points":[[0.1,0.8],[0.9,0.8]]}]}]}}}' | .\blender.exe serve --dir .
+```
+
+MCP uses `scene_grease_render` with the same `data`, output prefix, view/projection, SSAA, and shadow controls. Outputs are `<prefix>-000000.png` (six-digit frame number) and `<prefix>.json`; manifest media paths are relative to the scene directory. With no `scene` flag, the background is transparent by default or a solid `background` color, and no 3D scene is required. With `scene: true`, the current animated scene is the background and at least one object is required; `background` and `scene` are mutually exclusive.
+
+Strokes use fixed-order capsule coverage with round caps. Maximum coverage across each stroke's segments is applied before one straight-alpha blend, preventing dark self-overlap joints. Scene backgrounds reuse fixed base-scene camera/bounds while sampling animation, wave features, rig/physics poses, and particles. All frames complete in memory before outputs are written, so validation and render failures return clean JSON errors without partial frame sets.
+
+**Limit:** this is a deterministic normalized-polyline 2D renderer, not pressure-sensitive brushes, fills, or Blender's complete grease-pencil stack. Scene backgrounds are CPU raster only and disable refraction, bloom, path tracing, and temporal blur. Work is capped at 240 frames and 4,000,000 total pixels.
+
+### Milestone 21 proof
+
+![Grease-pencil animation proof](proof/milestone-21-grease.png)
+
+This 256×192, 24-frame scene-backed animation moves and rotates a cube while a cyan smoothstep orbit bends, a yellow underline fades, and a magenta spark travels and pulses. [First](proof/milestone-21-first.png) and [last](proof/milestone-21-last.png) frames are included. Two fresh CLI workflows and a repeat render produced byte-identical scene JSON, input, manifest, and all 24 PNGs. Mid-frame SHA-256: `840841bf663fdb8f66fb5ecef9999472306cc83d2b218a1598ba5c45623f8846`; first-frame SHA-256: `0b1014a8a244389dd429b5619a6c9cabcae607c1d2cbd4559e15fa04e4a5d7fd`; last-frame SHA-256: `dbd90d085f7c4305bcf2d56bff64a84e985a2d1abd6bdddd0fb82352d8bac3ef`; manifest SHA-256: `81bfd65da554e87a1bd3106765243a6211ee05e716d0ffd45ec8ed52501558ef`; scene SHA-256: `233b37adbae4b55c1beb5a32db25082ef9bfe97708b4c41c4cfbc6c24f2c2d7b`; input SHA-256: `d09d717da685b688e062756bf75c3af7a0a4d3b2003ced4b05419df8f68faab9`. Reproduce with [proof/milestone-21-grease.scene.json](proof/milestone-21-grease.scene.json), [proof/milestone-21-grease.json](proof/milestone-21-grease.json), and [proof/milestone-21-grease-manifest.json](proof/milestone-21-grease-manifest.json). Blood checks pass with 501/501 tests, including exact capsule/alpha pixels, easing, self-overlap, portable manifests, animated backgrounds, and RPC atomicity; MCP unit tests pass 11/11, and the grease MCP integration verifies two independent workflows, repeat bytes, and atomic errors.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -773,6 +795,7 @@ This 256×192, 24 fps, 24-frame sequence moves and rotates a cube from left to r
 | `render` | Software-render a view to PNG with camera, SSAA, shadows, tone mapping, deterministic bloom, or opt-in fixed-seed path tracing with denoising and depth of field; default 512×512, SSAA 2 |
 | `render-layers` | Render named object layers to combined/depth/normal/emission/mask PNGs and an ordered over/add composite from one `--data` call |
 | `sequence-render` | Render scene/color/PNG timeline clips with opacity and fades to numbered PNGs, deterministic raw AVI, and a portable JSON manifest |
+| `grease-render` | Render keyframed 2D strokes with linear/smoothstep easing, round caps, opacity, and transparent/color/current-scene backgrounds to numbered PNGs and a portable JSON manifest |
 | `render-frame <frame>` | Sample animation tracks, rig poses, physics, and particle ages, then render without mutating scene or history; path mode also supports five-tap motion blur |
 | `export` | Write deterministic OBJ, embedded-buffer glTF 2.0, ASCII PLY/STL/FBX/USDA; explicit `--format` wins, then extension |
 | `serve` | JSON-RPC over stdin/stdout |
@@ -853,6 +876,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - HDRI uses low-frequency L2 spherical harmonics and 64 projection samples; raster backgrounds stay solid and reflections are not sharp mirror lookups.
 - Render layers are raster-only, disable refraction/bloom/fog in pass outputs, and cap total work at 16M samples; compositing is ordered over/add rather than a full node graph.
 - The sequencer is raster-only, stretches PNG clips, and writes uncompressed silent AVI with 240-frame/4M-pixel/24MB caps rather than compressed audio-video codecs.
+- Grease pencil supports normalized polyline strokes with round caps and linear/smoothstep keys, not pressure-sensitive brushes, fills, or Blender's full 2D animation stack; scene backgrounds are raster-only and total work is capped at 240 frames/4M pixels.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.

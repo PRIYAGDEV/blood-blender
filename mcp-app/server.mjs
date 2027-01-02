@@ -938,6 +938,36 @@ server.registerTool(
 );
 
 server.registerTool(
+  "scene_grease_render",
+  {
+    title: "Render Grease Pencil Animation",
+    description: "Render deterministic 2D stroke keyframes with linear or smoothstep interpolation, round caps, opacity, and transparent, solid-color, or current-scene backgrounds to numbered PNGs and a JSON manifest.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ start, end, width, height, background?: '#rrggbb'|null, scene?: boolean, strokes: [{ name, color?, width?, opacity?, easing?: linear|smoothstep, keys: [{ frame, points: [[x,y],...], opacity? }] }] }"),
+      view: viewSchema,
+      out: z.string().optional().describe("Output prefix for numbered PNGs and <prefix>.json"),
+      ssaa: z.union([z.literal(1), z.literal(2), z.literal(4)]).optional(),
+      shadows: z.boolean().optional(),
+      projection: z.enum(["orthographic", "perspective"]).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, view, out, ssaa, shadows, projection, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = { data, view: view || lastView };
+    if (ssaa !== undefined) params.ssaa = ssaa;
+    if (shadows !== undefined) params.shadows = shadows;
+    if (projection !== undefined) params.projection = projection;
+    params.out = toPosixPath(resolve(targetDir, out || "grease"));
+    const res = await client.call(targetDir, "grease_render", params);
+    recordActivity("grease_render", res?.ok ? "Rendered grease pencil animation" : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { view, lastAction: res?.ok ? "Rendered grease pencil" : "Grease pencil render failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
   "scene_render_layers",
   {
     title: "Render Layers and Passes",
