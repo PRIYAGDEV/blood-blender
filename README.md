@@ -190,25 +190,28 @@ The parser supports `v`, `vt`, `vn` and `f`, including `v/vt/vn`, `v//vn`, polyg
 
 An explicit `--format` (`obj`, `gltf`, `ply` or `stl`) always wins, even when it conflicts with the output extension. Without it, `.gltf`, `.ply` and `.stl` select those formats case-insensitively; `.obj`, unknown extensions and missing extensions default to OBJ for backward compatibility. Export responses include the resolved `format`. Repeating an export from the same scene produces byte-identical OBJ, glTF, PLY and STL files.
 
-Animation kernel (`animation.blood`): `sample_keyframes(keys, frame, easing)` samples a keyframe track deterministically — end keys hold outside the track, progress between keys passes through `linear`, `ease_in`, `ease_out`, `ease_in_out` or `smoothstep`, and unknown easings or empty tracks return `.None` instead of guessing. Playback loop modes (`once` clamp, `loop` wrap with period last-first, `pingpong` reflect) map any absolute frame into the track via `looped_frame` / `sample_keyframes_looped`; unknown modes are `.None` too. Pure functions only: no clock or randomness, so any frame renders byte-identically on repeat. Group E persists tracks in scene.json and exposes CLI/RPC keyframe commands plus render-frame on top of this kernel.
+Animation kernel (`animation.blood`): `sample_keyframes(keys, frame, easing)` samples a keyframe track deterministically — end keys hold outside the track, progress between keys passes through `linear`, `ease_in`, `ease_out`, `ease_in_out` or `smoothstep`, and unknown easings or empty tracks return `.None` instead of guessing. Playback loop modes (`once` clamp, `loop` wrap with period last-first, `pingpong` reflect) map any absolute frame into the track via `looped_frame` / `sample_keyframes_looped`; unknown modes are `.None` too. `sample_material_channels(keys, frame, easing, mode)` samples the optional `metallic`/`roughness`/`alpha` keyframe channels with the same easing and loop mapping, returning `.None` per channel that no key carries. Pure functions only: no clock or randomness, so any frame renders byte-identically on repeat. Group E persists tracks in scene.json and exposes CLI/RPC keyframe commands plus render-frame on top of this kernel.
 
 ## Animation and frame rendering
 
 Animation tracks are optional per-node scene fields: `keyframes` contains `{frame, transform}` records, while `easing` and `loop_mode` configure the track. Missing fields default to `[]`, `linear`, and `once`, so legacy scene JSON loads unchanged and animation-free nodes keep their existing encoding. Scene schema remains version 2.
+
+A keyframe may also carry optional `metallic`, `roughness` and `alpha` values (each 0..1) alongside `transform` and the `emission` multiplier. A channel a key does not carry leaves the material's authored value in force, so scenes without material keys render byte-identically to before. Sampling interpolates each channel across the keys that carry it, with the track easing and the same `once`/`loop`/`pingpong` frame mapping as transform sampling (`sample_material_channels`); a channel no key carries samples as absent. Posed overrides are per-node and never edit the shared material. Metallic and roughness feed the existing shading path; alpha is carried through to the resolved material for the renderer (pixel-level transparency blending is separate future work).
 
 Easing names are `linear`, `ease_in`, `ease_out`, `ease_in_out`, and `smoothstep`; inputs are clamped to `0..1` with pinned endpoints. Sampling holds the first/last key outside the track, and a later key wins when duplicate frames are supplied directly to the kernel. Loop modes are `once` (clamp), `loop` (wrap with period `last-first`), and `pingpong` (reflect at both ends).
 
 ```powershell
 .\blender.exe keyframe set box 0 --pos=0,0,0 --dir . --json
 .\blender.exe keyframe set box 24 --pos=3,0,0 --rot=0,45,0 --easing smoothstep --loop pingpong --dir . --json
+.\blender.exe keyframe set box 24 --metallic 0.9 --roughness 0.2 --alpha 0.5 --dir . --json
 .\blender.exe keyframe list box --dir . --json
 .\blender.exe keyframe delete box 24 --dir . --json
 .\blender.exe render-frame 12 --view iso --out frame-12.png --ssaa 2 --dir . --json
 ```
 
-`set` stores keys in frame order and replaces an existing key at the same frame. Unspecified transform channels come from that key, or from the node's stored transform for a new key. `easing`/`loop_mode` are track-level settings and are preserved when omitted. Every successful set/delete is one undoable mutation. Unknown nodes, easing or loop names, invalid frames, malformed transforms, and missing delete frames return clean JSON errors without changing scene or history.
+`set` stores keys in frame order and replaces an existing key at the same frame. Unspecified transform channels come from that key, or from the node's stored transform for a new key. `--metallic`, `--roughness` and `--alpha` patch the key's material channels the same way: a passed value wins, an omitted flag keeps what the key already carried (or leaves the channel absent on a new key). `easing`/`loop_mode` are track-level settings and are preserved when omitted. Every successful set/delete is one undoable mutation. Unknown nodes, easing or loop names, invalid frames, malformed transforms, out-of-range or non-finite material channels, and missing delete frames return clean JSON errors without changing scene or history.
 
-RPC accepts `keyframe` with `action: set|list|delete`, or the explicit `keyframe_set`, `keyframe_list`, and `keyframe_delete` methods. Use `node` (or `target`) and `frame`; pass `pos`/`rot`/`scale` at the top level or inside `transform`, with vectors as arrays, objects, or `x,y,z` strings. `render_frame` (also `render-frame`) accepts the same view/output/SSAA/shadow options as `render`.
+RPC accepts `keyframe` with `action: set|list|delete`, or the explicit `keyframe_set`, `keyframe_list`, and `keyframe_delete` methods. Use `node` (or `target`) and `frame`; pass `pos`/`rot`/`scale` at the top level or inside `transform`, with vectors as arrays, objects, or `x,y,z` strings. `keyframe_set` also accepts `metallic`, `roughness` and `alpha` numbers (0..1; absent or `null` keeps the channel as carried). `render_frame` (also `render-frame`) accepts the same view/output/SSAA/shadow options as `render`.
 
 A short agent workflow is one scene call, two keyframe calls, and one pose render:
 
@@ -233,7 +236,7 @@ A short agent workflow is one scene call, two keyframe calls, and one pose rende
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
-| `keyframe set\|list\|delete <node> [frame]` | Set, list, or delete per-node transform keys with optional track easing and loop mode |
+| `keyframe set\|list\|delete <node> [frame]` | Set, list, or delete per-node transform keys with optional track easing and loop mode; `set` also patches `--metallic`/`--roughness`/`--alpha` material channels (0..1) |
 | `render` | Software-render a view (`front`, `side`, `top`, `iso`) to PNG (`--view`, `--out`, `--width`, `--height`, `--ssaa`, `--shadows`; default 512×512, SSAA 2) |
 | `render-frame <frame>` | Sample all animation tracks and render that pose without mutating scene or history |
 | `export` | Write deterministic OBJ, embedded-buffer glTF 2.0, ASCII PLY or ASCII STL; explicit `--format` wins, then extension |

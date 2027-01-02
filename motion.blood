@@ -50,6 +50,30 @@ fn motion_valid_transform(transform: Transform) -> bool {
     transform.pos.is_finite() && transform.rot_deg.is_finite() && transform.scale.is_finite()
 }
 
+/// Material keyframe channels are absolute values in [0, 1]. A present value
+/// that is non-finite or out of range is a clean invalid-params failure, never
+/// a clamped surprise.
+fn motion_validate_channel(value: Option<f64>, key: str) -> () fails { MotionError } {
+    if value is .Some(number) {
+        if !std.f64.is_finite(number) || number < 0.0 || number > 1.0 {
+            fail motion_invalid("keyframe $key must be a finite number between 0 and 1")
+        }
+    }
+}
+
+/// Merge one channel into a re-set keyframe: a newly passed value wins, an
+/// absent one keeps what the key already carried (or stays absent on a new
+/// key), so `keyframe set` patches channels the way it patches transforms.
+fn motion_merge_channel(passed: Option<f64>, existing: Option<Keyframe>, channel: str) -> Option<f64> {
+    if passed is .Some(value) {
+        return .Some(value)
+    }
+    if existing is .Some(key) {
+        return keyframe_channel(key, channel)
+    }
+    .None
+}
+
 pub fn motion_set_keyframe(
     move s: Scene
     name: str
@@ -57,6 +81,9 @@ pub fn motion_set_keyframe(
     transform: Transform
     easing: Option<str>
     loop_mode: Option<str>
+    metallic: Option<f64> = .None
+    roughness: Option<f64> = .None
+    alpha: Option<f64> = .None
 ) -> Scene fails { MotionError } {
     let index = motion_node(s, name) ?? {
         fail motion_missing("no object named '$name'")
@@ -64,6 +91,9 @@ pub fn motion_set_keyframe(
     if !motion_valid_transform(transform) {
         fail motion_invalid("keyframe transform must be finite")
     }
+    motion_validate_channel(metallic, "metallic")?
+    motion_validate_channel(roughness, "roughness")?
+    motion_validate_channel(alpha, "alpha")?
     let node = s.nodes[index]
     let effective_easing = if easing is .Some(value) { value.clone() } else { node.easing.clone() }
     if parse_easing(effective_easing).is_none() {
@@ -73,6 +103,10 @@ pub fn motion_set_keyframe(
     if parse_loop_mode(effective_loop).is_none() {
         fail motion_invalid("unknown loop mode '$effective_loop'; expected once, loop or pingpong")
     }
+    let existing = motion_keyframe_at(node, frame)
+    let merged_metallic = motion_merge_channel(metallic, existing, "metallic")
+    let merged_roughness = motion_merge_channel(roughness, existing, "roughness")
+    let merged_alpha = motion_merge_channel(alpha, existing, "alpha")
     let keys = Vec.new<Keyframe>()
     let inserted = false
     for i in 0..node.keyframes.len() {
@@ -81,13 +115,13 @@ pub fn motion_set_keyframe(
             continue
         }
         if !inserted && current.frame > frame {
-            let _ = keys.push(move Keyframe { frame, transform })
+            let _ = keys.push(move Keyframe { frame, transform, metallic: merged_metallic, roughness: merged_roughness, alpha: merged_alpha })
             inserted = true
         }
         let _ = keys.push(move current)
     }
     if !inserted {
-        let _ = keys.push(move Keyframe { frame, transform })
+        let _ = keys.push(move Keyframe { frame, transform, metallic: merged_metallic, roughness: merged_roughness, alpha: merged_alpha })
     }
     s.nodes[index].keyframes = keys
     s.nodes[index].easing = effective_easing
@@ -143,9 +177,24 @@ pub fn motion_sample_scene(move s: Scene, frame: u64) -> Scene fails { MotionErr
         // an emission multiplier stays at 1.0, so existing animations are
         // unchanged. Sampled before the node is mutated so the borrow ends here.
         let emission = sample_emission(s.nodes[i].keyframes, frame, s.nodes[i].easing)
+        // Material channels ride along too, mapped through the same loop mode
+        // as the transform. A channel no key carries stays .None and leaves the
+        // material's authored value in force.
+        let channels = sample_material_channels(s.nodes[i].keyframes, frame, s.nodes[i].easing, s.nodes[i].loop_mode)
         s.nodes[i].transform = sampled
         if emission is .Some(scale) {
             s.nodes[i].emission_scale = scale
+        }
+        if channels is .Some(sampled_channels) {
+            if sampled_channels.metallic is .Some(value) {
+                s.nodes[i].metallic_override = .Some(value)
+            }
+            if sampled_channels.roughness is .Some(value) {
+                s.nodes[i].roughness_override = .Some(value)
+            }
+            if sampled_channels.alpha is .Some(value) {
+                s.nodes[i].alpha_override = .Some(value)
+            }
         }
     }
     s
