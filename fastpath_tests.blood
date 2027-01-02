@@ -1,0 +1,147 @@
+namespace blender
+
+// Regression tests for the legacy fast path in `render_png_with_options`.
+//
+// Background: that function used to short-circuit to the legacy `render_png`
+// whenever `shadows` and `ssaa` alone matched the defaults, silently discarding
+// `shadow_radius`, `ambient_intensity`, `sky_color`, `ground_color`, `exposure`,
+// `tone_map`, `shadow_bias` and `legacy_lighting`. The visible symptom was that
+// `--quality on` at the default `--ssaa 2` emitted a PNG byte-identical to the
+// legacy render while `--json` truthfully reported `tone_map: aces`,
+// `ambient_intensity: 0.22`, `legacy_lighting: false`.
+//
+// The tests below deliberately use `quality_render_options()`, which keeps
+// `shadows: true` and `ssaa: 2` (the defaults) while changing the shading knobs.
+// That is the exact combination the old fast path swallowed, so a test built on
+// `quality_options(...)` would NOT catch a regression: that helper is an alias
+// for `legacy_options` and returns legacy knobs.
+
+/// Two scenes that differ only in material, so shading differences are visible.
+fn fastpath_scene() -> Scene fails { SceneError, MeshError, LightError } {
+    let s = Scene.new(200)
+    s.add(Node {
+        name: "ground"
+        parent: .None
+        transform: raster_transform(0.0, 0.0, 0.0)
+        mesh: plane(8.0, 1u32)?
+    })?
+    s.add(Node {
+        name: "cube"
+        parent: .None
+        transform: raster_transform(0.0, 1.0, 0.0)
+        mesh: cube(1.0)?
+    })?
+    set_directional_light(mut s, .None, Vec3 { x: -0.5, y: -1.0, z: -0.25 }, 1.2, "#ffffff", true)?
+    s
+}
+
+/// The quality option set with `ssaa` pinned to the default 2 and `shadows` on:
+/// the precise combination the removed fast path used to drop.
+fn fastpath_quality_options() -> RenderOptions {
+    let preset = quality_render_options()
+    RenderOptions {
+        shadows: true
+        ssaa: 2u32
+        shadow_radius: preset.shadow_radius
+        ambient_intensity: preset.ambient_intensity
+        sky_color: preset.sky_color
+        ground_color: preset.ground_color
+        exposure: 2.0
+        tone_map: .Aces
+        shadow_bias: preset.shadow_bias
+        legacy_lighting: false
+    }
+}
+
+test "rendering with quality options is never discarded by a fast path" {
+    let s = fastpath_scene()?
+    // Legacy: the plain defaults, which is what the old fast path emitted.
+    let legacy = render_png_with_options(s, .Iso, 256u32, 256u32, default_render_options())?
+    // Quality at the SAME shadows/ssaa, only the shading knobs changed. Under
+    // the old short-circuit this returned `legacy` byte for byte.
+    let quality = render_png_with_options(s, .Iso, 256u32, 256u32, fastpath_quality_options())?
+    assert !same_bytes(legacy, quality)
+    // Same options twice must still be deterministic.
+    let repeated = render_png_with_options(s, .Iso, 256u32, 256u32, fastpath_quality_options())?
+    assert same_bytes(quality, repeated)
+    // The legacy path itself is unchanged and still reproducible.
+    let legacy_again = render_png_with_options(s, .Iso, 256u32, 256u32, default_render_options())?
+    assert same_bytes(legacy, legacy_again)
+}
+
+test "quality options reach the pixels at every ssaa level" {
+    let s = fastpath_scene()?
+    for ssaa in [1u32, 2u32, 4u32] {
+        let legacy = render_png_with_options(s, .Iso, 96u32, 96u32, baseline_options(true, ssaa))?
+        let preset = fastpath_quality_options()
+        let quality = with_ssaa(preset, ssaa)
+        let rendered = render_png_with_options(s, .Iso, 96u32, 96u32, quality)?
+        // Every ssaa level must show a difference; the old bug only showed at 1 and 4.
+        assert !same_bytes(legacy, rendered)
+    }
+}
+
+/// The legacy defaults with only `shadows` and `ssaa` chosen.
+fn baseline_options(shadows: bool, ssaa: u32) -> RenderOptions {
+    let defaults = default_render_options()
+    RenderOptions {
+        shadows
+        ssaa
+        shadow_radius: defaults.shadow_radius
+        ambient_intensity: defaults.ambient_intensity
+        sky_color: defaults.sky_color
+        ground_color: defaults.ground_color
+        exposure: defaults.exposure
+        tone_map: defaults.tone_map
+        shadow_bias: defaults.shadow_bias
+        legacy_lighting: defaults.legacy_lighting
+    }
+}
+
+fn with_ssaa(base: RenderOptions, ssaa: u32) -> RenderOptions {
+    RenderOptions {
+        shadows: base.shadows
+        ssaa
+        shadow_radius: base.shadow_radius
+        ambient_intensity: base.ambient_intensity
+        sky_color: base.sky_color
+        ground_color: base.ground_color
+        exposure: base.exposure
+        tone_map: base.tone_map
+        shadow_bias: base.shadow_bias
+        legacy_lighting: base.legacy_lighting
+    }
+}
+
+test "each individual quality knob changes the image on its own" {
+    let s = fastpath_scene()?
+    let legacy = render_png_with_options(s, .Iso, 128u32, 128u32, default_render_options())?
+    // Turn on only the modern shading path, leaving every numeric knob alone.
+    let shaded = RenderOptions {
+        shadows: true
+        ssaa: 2u32
+        shadow_radius: SHADOW_DEFAULT_RADIUS
+        ambient_intensity: 0.18
+        sky_color: WHITE_COLOR_ID
+        ground_color: 0u32
+        exposure: 1.0
+        tone_map: .Fiction
+        shadow_bias: SHADOW_DEFAULT_BIAS_TEXELS
+        legacy_lighting: false
+    }
+    assert !same_bytes(legacy, render_png_with_options(s, .Iso, 128u32, 128u32, shaded)?)
+    // A wider PCF radius alone must also be observable.
+    let soft = RenderOptions {
+        shadows: true
+        ssaa: 2u32
+        shadow_radius: 6.0
+        ambient_intensity: 0.18
+        sky_color: WHITE_COLOR_ID
+        ground_color: 0u32
+        exposure: 1.0
+        tone_map: .Fiction
+        shadow_bias: SHADOW_DEFAULT_BIAS_TEXELS
+        legacy_lighting: true
+    }
+    assert !same_bytes(legacy, render_png_with_options(s, .Iso, 128u32, 128u32, soft)?)
+}

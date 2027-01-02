@@ -394,10 +394,23 @@ fn encode_rendered(rendered: image.Image) -> Vec<u8> fails { MeshError } {
 }
 
 pub fn render_png_with_options(s: Scene, v: View, width: u32, height: u32, options: RenderOptions) -> Vec<u8> fails { MeshError } {
-    let defaults = default_render_options()
-    if options.shadows == defaults.shadows && options.ssaa == defaults.ssaa {
-        return render_png(s, v, width, height)?
-    }
+    // No legacy short-circuit.
+    //
+    // There used to be a fast path that called `render_png` whenever `shadows`
+    // and `ssaa` matched the defaults. That silently discarded every other
+    // quality field, so `--quality on --ssaa 2` rendered the LEGACY image while
+    // `--json` reported `tone_map: aces, ambient: 0.22, legacy_lighting: false`
+    // -- an envelope that lied about its own pixels.
+    //
+    // Removing it costs nothing: `render_png` is defined as
+    // `encode(render_with_options(..., default_render_options()))`, so the
+    // default path does exactly this work anyway. Deleting the branch removes a
+    // whole class of "options silently ignored" bugs instead of patching one
+    // condition.
+    //
+    // Regression test: "rendering with quality options is never discarded by a
+    // fast path" (fastpath_tests.blood) asserts a genuinely-quality option set at
+    // the default ssaa produces a PNG digest DIFFERENT from the legacy one.
     encode_rendered(render_with_options(s, v, width, height, options)?)?
 }
 
