@@ -243,7 +243,7 @@ function makeToolResult(summaryText, structuredContent, isError = false) {
 
 const server = new McpServer({
   name: "blood-blender",
-  version: "0.1.0",
+  version: "0.2.0",
 });
 
 // UI resource served to Antigravity (and any MCP Apps host).
@@ -338,36 +338,303 @@ server.registerTool(
 );
 
 server.registerTool(
+  "scene_create",
+  {
+    title: "Create Scene (Atomic Batch)",
+    description: "Create an entire Blood Blender scene (objects, named materials, lights, camera) in one atomic validated call.",
+    inputSchema: {
+      objects: z.array(z.record(z.any())).optional(),
+      nodes: z.array(z.record(z.any())).optional(),
+      materials: z.array(z.record(z.any())).optional(),
+      lights: z.array(z.record(z.any())).optional(),
+      camera: z.record(z.any()).optional(),
+      units: z.string().optional(),
+      max_tris: z.number().int().positive().optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ objects, nodes, materials, lights, camera, units, max_tris, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = {};
+    if (objects !== undefined) params.objects = objects;
+    if (nodes !== undefined) params.nodes = nodes;
+    if (materials !== undefined) params.materials = materials;
+    if (lights !== undefined) params.lights = lights;
+    if (camera !== undefined) params.camera = camera;
+    if (units !== undefined) params.units = units;
+    if (max_tris !== undefined) params.max_tris = max_tris;
+    const res = await client.call(targetDir, "create_scene", params);
+    const count = res?.scene_summary?.objects ?? 0;
+    recordActivity("create_scene", res?.ok ? `Created scene (${count} objects)` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Created ${count} objects` : "create_scene failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_patch",
+  {
+    title: "Patch Scene",
+    description: "Upsert partial objects/materials/lights or remove named items without replacing the whole scene.",
+    inputSchema: {
+      objects: z.array(z.record(z.any())).optional(),
+      materials: z.array(z.record(z.any())).optional(),
+      lights: z.array(z.record(z.any())).optional(),
+      remove_objects: z.array(z.string()).optional(),
+      remove_materials: z.array(z.string()).optional(),
+      remove_lights: z.array(z.string()).optional(),
+      camera: z.record(z.any()).optional(),
+      units: z.string().optional(),
+      max_tris: z.number().int().positive().optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "scene_patch", rest);
+    recordActivity("patch", res?.ok ? "Patched scene" : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? "Patched scene" : "Patch failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_diff",
+  {
+    title: "Diff Scene",
+    description: "Compare the current scene against another scene document, or compare explicit before/after documents.",
+    inputSchema: {
+      scene: z.record(z.any()).optional(),
+      other: z.record(z.any()).optional(),
+      before: z.record(z.any()).optional(),
+      after: z.record(z.any()).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "scene_diff", rest);
+    return makeToolResult(JSON.stringify(res), undefined, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_auto_layout",
+  {
+    title: "Auto-Layout Objects",
+    description: "Arrange root objects deterministically using grid, align, or snap_to_ground.",
+    inputSchema: {
+      mode: z.enum(["grid", "align", "snap_to_ground"]),
+      columns: z.number().int().min(0).optional(),
+      gap: z.number().min(0).optional(),
+      ground: z.number().optional(),
+      axis: z.enum(["x", "y", "z"]).optional(),
+      align: z.enum(["min", "center", "max"]).optional(),
+      at: z.number().optional(),
+      objects: z.array(z.string()).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "auto_layout", rest);
+    recordActivity("layout", res?.ok ? `Auto-layout: ${rest.mode}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Layout: ${rest.mode}` : "Layout failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_light",
+  {
+    title: "Set Directional Light",
+    description: "Configure the active directional light (direction, intensity/energy, color, shadows).",
+    inputSchema: {
+      name: z.string().optional(),
+      direction: z.union([z.string(), z.array(z.number()).length(3)]).optional(),
+      intensity: z.number().positive().optional(),
+      energy: z.number().positive().optional(),
+      color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
+      shadows: z.boolean().optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "light", rest);
+    recordActivity("light", res?.ok ? "Updated directional light" : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? "Updated light" : "Light failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_undo",
+  {
+    title: "Undo Last Mutation",
+    description: "Restore the previous scene state from persistent history (.history.json).",
+    inputSchema: { dir: dirSchema },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "undo", {});
+    recordActivity("undo", res?.ok ? "Undid last change" : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? "Undid last change" : "Nothing to undo" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_redo",
+  {
+    title: "Redo Mutation",
+    description: "Re-apply a previously undone scene mutation from persistent history.",
+    inputSchema: { dir: dirSchema },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "redo", {});
+    recordActivity("redo", res?.ok ? "Redid change" : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? "Redid change" : "Nothing to redo" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_history",
+  {
+    title: "History Status",
+    description: "Return persistent undo/redo stack counts.",
+    inputSchema: { dir: dirSchema },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "history", {});
+    return makeToolResult(JSON.stringify(res), undefined, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_import",
+  {
+    title: "Import OBJ Mesh",
+    description: "Import a Wavefront OBJ file into the current scene as a named object.",
+    inputSchema: {
+      path: z.string(),
+      name: z.string().optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ path, name, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = { path: toPosixPath(resolve(targetDir, path)) };
+    if (name) params.name = name;
+    const res = await client.call(targetDir, "import", params);
+    recordActivity("import", res?.ok ? `Imported ${name || path}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Imported ${name || path}` : "Import failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_keyframe",
+  {
+    title: "Animation Keyframes",
+    description: "Set, list, or delete deterministic animation keyframes (pos/rot/scale with easing & loop modes).",
+    inputSchema: {
+      action: z.enum(["set", "list", "delete"]),
+      target: z.string().optional(),
+      frame: z.number().int().min(0).optional(),
+      pos: z.union([z.string(), z.array(z.number()).length(3)]).optional(),
+      rot: z.union([z.string(), z.array(z.number()).length(3)]).optional(),
+      scale: z.union([z.string(), z.array(z.number()).length(3)]).optional(),
+      easing: z.enum(["linear", "smoothstep", "ease_in", "ease_out", "step"]).optional(),
+      loop: z.enum(["once", "clamp", "loop", "pingpong"]).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ action, dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const method = action === "set" ? "keyframe_set" : action === "list" ? "keyframe_list" : "keyframe_delete";
+    const res = await client.call(targetDir, method, rest);
+    recordActivity("keyframe", res?.ok ? `keyframe ${action}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Keyframe ${action}` : "Keyframe failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_render_frame",
+  {
+    title: "Render Animation Frame",
+    description: "Render deterministic frame N of the scene animation to PNG.",
+    inputSchema: {
+      frame: z.number().int().min(0),
+      view: viewSchema,
+      out: z.string().optional(),
+      width: z.number().int().min(64).max(2048).optional(),
+      height: z.number().int().min(64).max(2048).optional(),
+      ssaa: z.union([z.literal(1), z.literal(2), z.literal(4)]).optional(),
+      shadows: z.boolean().optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ dir, out, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = { ...rest };
+    if (out) params.out = toPosixPath(resolve(targetDir, out));
+    const res = await client.call(targetDir, "render_frame", params);
+    recordActivity("render_frame", res?.ok ? `Rendered frame ${rest.frame}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { view: rest.view, lastAction: res?.ok ? `Frame ${rest.frame}` : "Frame render failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
   "scene_add",
   {
     title: "Add 3D Primitive",
-    description: "Add a cube, sphere, cylinder, cone, pyramid, or plane (with optional #rrggbb color) to the Blood Blender scene and update the live viewport.",
+    description: "Add a cube, sphere, cylinder, cone, pyramid, plane, capsule, lathe, or torus (with TRS & PBR material options).",
     inputSchema: {
-      kind: z.enum(["cube", "sphere", "cylinder", "cone", "pyramid", "plane"]),
+      kind: z.enum(["cube", "sphere", "cylinder", "cone", "pyramid", "plane", "capsule", "lathe", "torus"]),
       name: z.string().optional(),
       size: z.number().positive().optional(),
       radius: z.number().positive().optional(),
       height: z.number().positive().optional(),
+      major_radius: z.number().positive().optional(),
+      minor_radius: z.number().positive().optional(),
+      profile: z.string().optional().describe('Lathe profile as "r,y;r,y;..."'),
       segments: z.number().int().min(3).optional(),
+      rings: z.number().int().min(2).optional(),
+      pos: z.string().optional().describe('Translation as "x,y,z"'),
+      rot: z.string().optional().describe('Euler rotation in degrees as "x,y,z"'),
+      scale: z.string().optional().describe('Scale as "x,y,z"'),
       color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional().describe('Hex color as "#rrggbb"'),
+      metallic: z.number().min(0).max(1).optional(),
+      roughness: z.number().min(0).max(1).optional(),
+      emission: z.number().min(0).optional(),
+      alpha: z.number().min(0).max(1).optional(),
       material_id: z.number().int().min(0).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
   },
-  async ({ kind, name, size, radius, height, segments, color, material_id, dir }) => {
+  async ({ dir, ...rest }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
-    const params = { kind };
-    if (name) params.name = name;
-    if (size !== undefined) params.size = size;
-    if (radius !== undefined) params.radius = radius;
-    if (height !== undefined) params.height = height;
-    if (segments !== undefined) params.segments = segments;
-    if (color !== undefined) params.color = color;
-    if (material_id !== undefined) params.material_id = material_id;
-    const res = await client.call(targetDir, "add", params);
-    const label = name || kind;
-    recordActivity("add", res?.ok ? `Added ${kind} "${label}"` : res?.error?.message || "failed", Boolean(res?.ok));
+    const res = await client.call(targetDir, "add", rest);
+    const label = rest.name || rest.kind;
+    recordActivity("add", res?.ok ? `Added ${rest.kind} "${label}"` : res?.error?.message || "failed", Boolean(res?.ok));
     const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Added ${label}` : `Add failed: ${label}` });
     return makeToolResult(JSON.stringify(res), state, !res?.ok);
   },
@@ -377,37 +644,34 @@ server.registerTool(
   "scene_op",
   {
     title: "Apply Mesh Operation",
-    description: "Apply transform (pos/rot/scale), extrude, subdivide, bevel, or material/color to a named object and update the live viewport.",
+    description: "Apply transform, extrude, subdivide, bevel, material, color, or boolean to a named object.",
     inputSchema: {
       target: z.string(),
-      op: z.enum(["transform", "extrude", "subdivide", "bevel", "material", "color"]),
+      op: z.enum(["transform", "extrude", "subdivide", "bevel", "material", "color", "boolean"]),
       pos: z.string().optional().describe('Translation as "x,y,z"'),
-      rot: z.string().optional().describe('Euler rotation in radians as "x,y,z"'),
+      rot: z.string().optional().describe('Euler rotation in degrees as "x,y,z"'),
       scale: z.string().optional().describe('Scale as "x,y,z"'),
       color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional().describe('Hex color as "#rrggbb"'),
+      metallic: z.number().min(0).max(1).optional(),
+      roughness: z.number().min(0).max(1).optional(),
+      emission: z.number().min(0).optional(),
+      alpha: z.number().min(0).max(1).optional(),
       material_id: z.number().int().min(0).optional(),
       levels: z.number().int().min(0).max(16).optional(),
       distance: z.number().optional(),
       amount: z.number().optional(),
+      other: z.string().optional().describe("Second object name for boolean op"),
+      mode: z.enum(["union", "difference", "intersection"]).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
   },
-  async ({ target, op, pos, rot, scale, color, material_id, levels, distance, amount, dir }) => {
+  async ({ dir, ...rest }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
-    const params = { target, op };
-    if (pos !== undefined) params.pos = pos;
-    if (rot !== undefined) params.rot = rot;
-    if (scale !== undefined) params.scale = scale;
-    if (color !== undefined) params.color = color;
-    if (material_id !== undefined) params.material_id = material_id;
-    if (levels !== undefined) params.levels = levels;
-    if (distance !== undefined) params.distance = distance;
-    if (amount !== undefined) params.amount = amount;
-    const res = await client.call(targetDir, "op", params);
-    const detail = res?.ok ? `${op} on "${target}"` : res?.error?.message || "failed";
+    const res = await client.call(targetDir, "op", rest);
+    const detail = res?.ok ? `${rest.op} on "${rest.target}"` : res?.error?.message || "failed";
     recordActivity("op", detail, Boolean(res?.ok));
-    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `${op} ${target}` : `Op failed: ${target}` });
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `${rest.op} ${rest.target}` : `Op failed: ${rest.target}` });
     return makeToolResult(JSON.stringify(res), state, !res?.ok);
   },
 );
@@ -432,24 +696,29 @@ server.registerTool(
   "scene_render",
   {
     title: "Render Scene View",
-    description: "Render front, side, top, or iso view to PNG and show it in the live viewport.",
+    description: "Render front, side, top, or iso view to PNG with optional SSAA (1, 2, 4) and shadows.",
     inputSchema: {
       view: viewSchema,
       out: z.string().optional(),
-      width: z.number().int().min(64).max(1024).optional(),
-      height: z.number().int().min(64).max(1024).optional(),
+      width: z.number().int().min(64).max(2048).optional(),
+      height: z.number().int().min(64).max(2048).optional(),
+      ssaa: z.union([z.literal(1), z.literal(2), z.literal(4)]).optional(),
+      shadows: z.boolean().optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
   },
-  async ({ view, out, width, height, dir }) => {
+  async ({ view, out, width, height, ssaa, shadows, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
     const v = view || lastView;
     const w = width || DEFAULT_SIZE;
     const h = height || DEFAULT_SIZE;
     if (out) {
       const outPath = toPosixPath(resolve(targetDir, out));
-      const res = await client.call(targetDir, "render", { view: v, out: outPath, width: w, height: h });
+      const params = { view: v, out: outPath, width: w, height: h };
+      if (ssaa !== undefined) params.ssaa = ssaa;
+      if (shadows !== undefined) params.shadows = shadows;
+      const res = await client.call(targetDir, "render", params);
       recordActivity("render", res?.ok ? `Rendered ${v} -> ${out}` : res?.error?.message || "failed", Boolean(res?.ok));
       const state = await buildUiState(targetDir, { view: v, size: Math.min(w, h), lastAction: `Rendered ${v}` });
       return makeToolResult(JSON.stringify(res), state, !res?.ok);
@@ -507,19 +776,22 @@ server.registerTool(
 server.registerTool(
   "scene_export",
   {
-    title: "Export OBJ",
-    description: "Export the current scene as Wavefront OBJ (f a/t/n 1-based faces).",
+    title: "Export Scene",
+    description: "Export the current scene as OBJ, glTF, PLY, or STL.",
     inputSchema: {
       out: z.string().optional(),
+      format: z.enum(["obj", "gltf", "ply", "stl"]).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
   },
-  async ({ out, dir }) => {
+  async ({ out, format, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
     const outFile = out || "out.obj";
     const outPath = toPosixPath(resolve(targetDir, outFile));
-    const res = await client.call(targetDir, "export", { out: outPath });
+    const params = { out: outPath };
+    if (format) params.format = format;
+    const res = await client.call(targetDir, "export", params);
     recordActivity("export", res?.ok ? `Exported ${outFile}` : res?.error?.message || "failed", Boolean(res?.ok));
     const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Exported ${outFile}` : "Export failed" });
     return makeToolResult(JSON.stringify(res), state, !res?.ok);

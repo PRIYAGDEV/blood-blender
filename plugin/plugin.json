@@ -1,4 +1,5 @@
 {
   "name": "blood-blender",
-  "description": "Live side-pane 3D studio viewport, /blood-blender command, and MCP tools for blood-blender."
+  "version": "0.2.0",
+  "description": "Live side-pane 3D studio viewport, /blood-blender command, and full deterministic MCP tools (batch create_scene, PBR materials, lights/shadows, SSAA, booleans, glTF/PLY/STL/OBJ, animation, undo/redo) for blood-blender."
 }

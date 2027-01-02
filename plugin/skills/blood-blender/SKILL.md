@@ -1,27 +1,44 @@
 ---
 name: blood-blender
-description: Open the live Blood Blender 3D Studio side-pane viewport and build, inspect, transform, render, snapshot, rollback, or export deterministic 3D scenes via the blood-blender_studio MCP server. Use when the user invokes /blood-blender or asks to model/preview/inspect 3D scenes in Blood Blender.
+description: Open the live Blood Blender 3D Studio side-pane viewport and build, inspect, light, animate, import, export, or render deterministic 3D scenes via the blood-blender_studio MCP server. Use when the user invokes /blood-blender or asks to model/preview/inspect 3D scenes in Blood Blender.
 ---
 
-# Blood Blender Studio
+# Blood Blender Studio (v0.2.0)
 
-When invoked (for example via `/blood-blender`), drive the live 3D scene through the `blood-blender_studio` MCP server so the user can watch every edit in the side pane.
+Drive deterministic headless 3D scenes through the `blood-blender_studio` MCP server. Only `open_viewport` opens the side-pane tab — all other scene tools update state quietly without opening extra tabs.
 
 ## First step
-Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_viewport"`, `Arguments: {}`) early so the **Blood Blender** Studio UI opens in the side pane.
+Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_viewport"`, `Arguments: {}`) once when you want the live **Blood Blender** Studio side pane visible.
 
 ## Available tools (`ServerName: "blood-blender_studio"`)
-- `open_viewport` — open/refresh the side-pane studio (`{ dir?, view?, size? }`)
-- `scene_new` — create or reset `scene.json` (`{ dir? }`)
-- `scene_add` — add a primitive (`{ kind: "cube"|"sphere"|"cylinder"|"plane", name?, size?, radius?, height?, segments?, dir? }`)
-- `scene_op` — modify a named object (`{ target, op: "transform"|"extrude"|"subdivide"|"bevel", pos?: "x,y,z", levels?, distance?, amount?, dir? }`)
-- `scene_inspect` — return AABBs, world AABBs, topology flags (`watertight`/`oriented`/`manifold`), and pairwise overlap warnings
-- `scene_render` — render `front`/`side`/`top`/`iso` PNG (`{ view?, out?, width?, height?, dir? }`)
-- `scene_snapshot` / `scene_rollback` — save/list/restore named snapshots (`{ name, dir? }`)
-- `scene_export` — export Wavefront OBJ with `f a/t/n` 1-based faces (`{ out?, dir? }`)
 
-## Workflow
-1. Open the viewport (`open_viewport`).
-2. Perform requested edits (`scene_add`, `scene_op`, `scene_snapshot`, etc.). Every tool call automatically updates the live side pane.
-3. Run `scene_inspect` when verifying placement, triangle budget (`total_tris / max_tris`), watertightness, or overlap warnings.
-4. Keep changes concise and summarize the final object list, triangle count, any overlap warnings, and rendered/exported paths.
+### Scene & Batch (Schema v2)
+- `open_viewport` — open/refresh the single side-pane studio (`{ dir?, view?, size? }`)
+- `scene_new` — create or reset `scene.json` (`{ dir? }`)
+- `scene_create` — **1-call atomic scene build** (`{ objects?, materials?, lights?, camera?, units?, max_tris?, dir? }`)
+- `scene_patch` — incremental upsert/remove (`{ objects?, materials?, lights?, camera?, remove_objects?, remove_materials?, remove_lights?, dir? }`)
+- `scene_diff` — diff current scene or explicit `{ before, after }`
+- `scene_auto_layout` — `grid`, `align`, or `snap_to_ground` (`{ mode, columns?, gap?, axis?, align?, at?, ground?, objects?, dir? }`)
+- `scene_undo` / `scene_redo` / `scene_history` — persistent undo/redo across calls (`.history.json`)
+
+### Modeling, Materials & Lighting
+- `scene_add` — add any primitive: `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus` with TRS (`pos`/`rot`/`scale`) & PBR (`color`, `metallic`, `roughness`, `emission`, `alpha`)
+- `scene_op` — `transform`, `extrude`, `subdivide`, `bevel`, `material`, `color`, `boolean` (`union`/`difference`/`intersection`)
+- `scene_light` — set active directional light (`direction`, `intensity`/`energy`, `color`, `shadows`)
+
+### Inspection, Rendering & Animation
+- `scene_inspect` — AABBs, world AABBs, topology flags (`watertight`/`oriented`/`manifold`), and pairwise AABB overlap warnings
+- `scene_render` — render `front`/`side`/`top`/`iso` PNG with `ssaa` (`1|2|4`) and `shadows` (`true|false`)
+- `scene_keyframe` — `set`, `list`, or `delete` animation keyframes with easing & loop modes
+- `scene_render_frame` — render deterministic frame `N` of the scene animation (`{ frame, out?, view?, width?, height?, ssaa?, shadows?, dir? }`)
+
+### Files & Snapshots
+- `scene_import` — import Wavefront `.obj` into the scene (`{ path, name?, dir? }`)
+- `scene_export` — export `obj`, `gltf`, `ply`, or `stl` (`{ out?, format?, dir? }`)
+- `scene_snapshot` / `scene_rollback` — save/list/restore named snapshots
+
+## Best-practice workflow
+1. For multi-object scenes, prefer **`scene_create`** (1 atomic call) over dozens of `scene_add` calls.
+2. Call `open_viewport` once to let the user inspect the live result.
+3. Run `scene_inspect` to verify triangle budget, watertightness, and overlap warnings.
+4. Use `scene_render` with `ssaa: 2` and `shadows: true` for crisp final previews.
