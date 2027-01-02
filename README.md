@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 575 tests
+   blood test      # 580 tests
    blood build     # produces blender.exe
    ```
 
@@ -961,6 +961,12 @@ This 512×384 fixed-seed path-traced render shows copy-location, limit-distance,
 ![Nested collection visibility proof](proof/milestone-32-collections.png)
 
 This 512×384 fixed-seed path-traced proof compares the hidden result above with the [all-visible render](proof/milestone-32-collections-visible.png). The orange object belongs to `root`, the blue object to its nested `child`, and the green object to `other`; hiding `root` inherits through `child` and leaves only the green cube visible. Membership moves remove objects from their previous collection, and rendering never rewrites stored visibility or transforms. Two fresh CLI workflows produced byte-identical scene, history, [OBJ](proof/milestone-32-collections.obj), visible PNG, hidden PNG, and repeat PNG artifacts. Hidden render SHA-256: `ac5974971a48b6406f76720601845854ce328e4da6602f097575b261235f6c07`; visible render SHA-256: `cdc146d84a5945637ebf5c9471ad36428fe39559b5bc99904838f53ea28554a9`; scene SHA-256: `1f4545ea9bc4b43d2abee0b5aff7fe89da94a7426dd436b0a0851a68be283104`. The reproducible input is [proof/milestone-32-collections.scene.json](proof/milestone-32-collections.scene.json), with comparisons in [the verification manifest](proof/milestone-32-verification.json). Blood checks pass with 575/575 tests, and the collection MCP integration verifies two independent workflows, nesting, moves, inherited raster/path visibility, and atomic errors.
+
+### Milestone 33 proof
+
+![Procedural shader channels and Fresnel proof](proof/milestone-33-shader-graph.png)
+
+This 384×288 fixed-seed path-traced render shows a checker/noise procedural cube with linked metallic, roughness, emission, alpha, and transmission maps, alongside matched plain and view-dependent Schlick-Fresnel spheres. The right sphere has a clearly brighter grazing-angle rim. A [raster comparison](proof/milestone-33-shader-graph-raster.png) is also included. Two fresh CLI workflows produced byte-identical scene, history, [OBJ](proof/milestone-33-shader-graph.obj), path PNG, raster PNG, and repeat artifacts. Path render SHA-256: `afa3febcebdb5cc6608997313184747f061d515704c9c49498452de2e511906d`; raster SHA-256: `b9aa7f8a86632b51ee3d2f08ce488113f52075236144b455af442224f934cf30`; scene SHA-256: `0b665505970ef0e643ce5ed14ee70d998c0d8a64e8b1c9eac39009dd767c7279`. The reproducible input is [proof/milestone-33-shader-graph.scene.json](proof/milestone-33-shader-graph.scene.json), with comparisons in [the verification manifest](proof/milestone-33-verification.json). Blood checks pass with 580/580 tests, and the shader MCP integration verifies two independent workflows, exact raster/path bytes, reloadable channel maps, and atomic errors. Graph texture nodes are procedural; PNG image textures remain available through the existing material texture mapping.
 
 ## Verbs
 

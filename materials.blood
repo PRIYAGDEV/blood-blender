@@ -36,6 +36,9 @@ pub struct MaterialPatch {
     pub transmission: f64 = 0.0
     pub ior: f64 = DEFAULT_IOR
     pub thickness: f64 = DEFAULT_THICKNESS
+    pub fresnel_ior: f64 = 0.0
+    pub fresnel_strength: f64 = 0.0
+    pub fresnel_color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
 }
 
 fn material_invalid(message: str) -> MaterialError {
@@ -364,6 +367,9 @@ pub fn resolved_material(s: Scene, node_index: u64) -> ResolvedMaterial {
                 transmission: material.transmission
                 ior: material.ior
                 thickness: material.thickness
+                fresnel_ior: material.fresnel_ior
+                fresnel_strength: material.fresnel_strength
+                fresnel_color: color_to_vec3(material.fresnel_color) catch { _ => Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
             }
         }
     }

@@ -47,6 +47,11 @@ pub struct TextureMapping {
     pub base_asset: TextureAsset
     pub normal_asset: TextureAsset
     pub bump_asset: TextureAsset
+    pub metallic_asset: TextureAsset
+    pub roughness_asset: TextureAsset
+    pub emission_asset: TextureAsset
+    pub alpha_asset: TextureAsset
+    pub transmission_asset: TextureAsset
 }
 
 pub struct Material {
@@ -60,6 +65,9 @@ pub struct Material {
     pub ior: f64 = DEFAULT_IOR
     pub thickness: f64 = DEFAULT_THICKNESS
     pub texture: Option<TextureMapping> = .None
+    pub fresnel_ior: f64 = 0.0
+    pub fresnel_strength: f64 = 0.0
+    pub fresnel_color: str = "#ffffff"
 }
 
 pub struct ParticleEmitter {

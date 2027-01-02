@@ -76,8 +76,7 @@ fn perspective_triangle(
                         // here or the specular term and the hemisphere fill invert.
                         let view = Vec3 { x: -basis.forward.x, y: -basis.forward.y, z: -basis.forward.z }
                         let normal = texture_fragment_normal(face, TextureVertex { world: a.world, uv: a.uv }, TextureVertex { world: b.world, uv: b.uv }, TextureVertex { world: c.world, uv: c.uv }, texture, uv)
-                        let textured = material
-                        textured.base = texture_base_color(material.base, texture, uv)
+                        let textured = shader_fragment_material(material, texture, uv, normal, view)
                         let refracted_view = basis.eye.sub(world).normalized()
                         records[index] = refraction_pixel(normal, refracted_view, basis.right, basis.up, textured, basis_focal_pixels(basis) / depth)
                         // Extra point/spot/ambient lights use the multi-light
@@ -87,11 +86,11 @@ fn perspective_triangle(
                         } else {
                             shade_surface_with_options(normal, view, basis.depth_fraction(depth), light, textured, shadowed, options)
                         }
-                        if material.alpha >= 0.999 {
+                        if textured.alpha >= 0.999 {
                             depths[index] = depth
                             pixels = write_pixel(move pixels, index * 4, color)
-                        } else if material.alpha > 0.001 {
-                            pixels = blend_pixel(move pixels, index * 4, color, material.alpha)
+                        } else if textured.alpha > 0.001 {
+                            pixels = blend_pixel(move pixels, index * 4, color, textured.alpha)
                         }
                     }
                 }

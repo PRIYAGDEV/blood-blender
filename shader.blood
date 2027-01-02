@@ -146,7 +146,7 @@ pub fn shader_parse(name: str, data: std.json.Value) -> ShaderGraph fails { Wave
         edges[j] = current
         i += 1
     }
-    ShaderGraph {
+    let graph = ShaderGraph {
         nodes
         edges
         output
@@ -155,6 +155,8 @@ pub fn shader_parse(name: str, data: std.json.Value) -> ShaderGraph fails { Wave
         material: "${name}__material"
         previous_material
     }
+    shader_validate_fresnel(graph.clone())?
+    graph
 }
 
 pub fn shader_canonical(graph: ShaderGraph) -> std.json.Value fails { WaveError } {
@@ -197,6 +199,13 @@ fn shader_color(data: std.json.Value, key: str, fallback: Vec3) -> Vec3 fails { 
         }
     }
     wave_vec3(data, key, fallback)?
+}
+
+fn shader_color_hex(color: Vec3) -> str {
+    let r = (std.f64.clamp(color.x, 0.0, 1.0) * 255.0 + 0.5).to_u64()
+    let g = (std.f64.clamp(color.y, 0.0, 1.0) * 255.0 + 0.5).to_u64()
+    let b = (std.f64.clamp(color.z, 0.0, 1.0) * 255.0 + 0.5).to_u64()
+    id_to_color(16777216u32 + (r * 65536u64 + g * 256u64 + b).to_u32())
 }
 
 @overflow(wrap)
@@ -257,7 +266,7 @@ fn shader_input_value(graph: ShaderGraph, edges: Vec<ShaderEdge>, values: Vec<Ve
     .None
 }
 
-fn shader_eval_node(graph: ShaderGraph, current: u64, values: Vec<Vec3>, uv: Vec3) -> Vec3 fails { WaveError } {
+fn shader_eval_node_channel(graph: ShaderGraph, current: u64, values: Vec<Vec3>, uv: Vec3, channel: str) -> Vec3 fails { WaveError } {
     let node = graph.nodes[current].clone()
     let edges = shader_input_edges(graph, current)
     let data = node.inputs.clone()
@@ -283,30 +292,93 @@ fn shader_eval_node(graph: ShaderGraph, current: u64, values: Vec<Vec3>, uv: Vec
         return uv
     }
     if op == "noise" {
-        if !edges.is_empty() {
-            fail shader_invalid("shader noise '$id' cannot have input edges")
+        for i in 0..edges.len() {
+            if edges[i].input != "vector" {
+                fail shader_invalid("shader noise '$id' only accepts a vector input")
+            }
+        }
+        if edges.len() > 1u64 {
+            fail shader_invalid("shader noise '$id' accepts at most one vector edge")
         }
         let scale = wave_number(data, "scale", 4.0)?
         if scale <= 0.0 || scale > 1024.0 {
             fail shader_invalid("shader noise scale must be greater than 0 and at most 1024")
         }
-        let value = shader_noise(uv, scale, wave_u64(data, "seed", 0)?)
+        let vector = shader_input_value(graph.clone(), edges.clone(), values.clone(), "vector") ?? uv
+        let value = shader_noise(vector, scale, wave_u64(data, "seed", 0)?)
         return Vec3 { x: value, y: value, z: value }
+    }
+    if op == "texture" {
+        for i in 0..edges.len() {
+            if edges[i].input != "vector" {
+                fail shader_invalid("shader texture '$id' only accepts a vector input")
+            }
+        }
+        if edges.len() > 1u64 {
+            fail shader_invalid("shader texture '$id' accepts at most one vector edge")
+        }
+        let vector = shader_input_value(graph.clone(), edges.clone(), values.clone(), "vector") ?? uv
+        let scale = wave_number(data, "scale", 4.0)?
+        if scale <= 0.0 || scale > 1024.0 {
+            fail shader_invalid("shader texture scale must be greater than 0 and at most 1024")
+        }
+        let repeat = wave_vec3(data, "repeat", Vec3 { x: 1.0, y: 1.0, z: 1.0 })?
+        let offset = wave_vec3(data, "offset", Vec3 { x: 0.0, y: 0.0, z: 0.0 })?
+        if !repeat.is_finite() || !offset.is_finite() || repeat.x == 0.0 || repeat.y == 0.0 {
+            fail shader_invalid("shader texture repeat/offset must be finite and repeat x/y non-zero")
+        }
+        let u = vector.x * scale * repeat.x + offset.x
+        let v = vector.y * scale * repeat.y + offset.y
+        let a = shader_color(data, "color_a", Vec3 { x: 0.0, y: 0.0, z: 0.0 })?
+        let b = shader_color(data, "color_b", Vec3 { x: 1.0, y: 1.0, z: 1.0 })?
+        let kind = wave_string(data, "kind", "checker")?
+        let factor = if kind == "checker" {
+            let cells = std.f64.floor(u) + std.f64.floor(v)
+            cells - std.f64.floor(cells * 0.5) * 2.0
+        } else if kind == "gradient" {
+            u - std.f64.floor(u)
+        } else if kind == "noise" {
+            shader_noise(Vec3 { x: u, y: v, z: vector.z }, 1.0, wave_u64(data, "seed", 0)?)
+        } else {
+            fail shader_invalid("shader texture kind must be checker, gradient or noise")
+        }
+        let amount = std.f64.clamp(factor, 0.0, 1.0)
+        return a.scale(1.0 - amount).add(b.scale(amount))
+    }
+    if op == "fresnel" {
+        if !edges.is_empty() {
+            fail shader_invalid("shader fresnel '$id' uses constant inputs and cannot have input edges")
+        }
+        let base = shader_color(data, "base_color", Vec3 { x: 1.0, y: 1.0, z: 1.0 })?
+        let tint = shader_color(data, "color", Vec3 { x: 1.0, y: 1.0, z: 1.0 })?
+        let ior = wave_number(data, "ior", 1.45)?
+        let strength = wave_number(data, "strength", 1.0)?
+        if ior <= 1.0 || ior > 10.0 || strength < 0.0 || strength > 1.0 {
+            fail shader_invalid("shader fresnel requires 1 < ior <= 10 and strength between 0 and 1")
+        }
+        let facing = std.f64.clamp(uv.z, 0.0, 1.0)
+        let ratio = (ior - 1.0) / (ior + 1.0)
+        let f0 = ratio * ratio
+        let amount = std.f64.clamp((f0 + (1.0 - f0) * std.f64.pow(1.0 - facing, 5.0)) * strength, 0.0, 1.0)
+        return base.scale(1.0 - amount).add(tint.scale(amount))
     }
     if op == "principled" {
         for i in 0..edges.len() {
-            if edges[i].input != "base_color" {
-                fail shader_invalid("shader principled '$id' only accepts a linked base_color; PBR channels are constants")
+            let input = edges[i].input
+            if input != "base_color" && input != "metallic" && input != "roughness" && input != "emission" && input != "alpha" && input != "transmission" {
+                fail shader_invalid("shader principled '$id' has unsupported linked input '$input'")
             }
         }
-        if edges.len() > 1 {
-            fail shader_invalid("shader principled '$id' accepts at most one base_color edge")
+        let linked = shader_input_value(graph.clone(), edges.clone(), values.clone(), channel)
+        if linked is .Some(value) {
+            return value
         }
-        let linked = shader_input_value(graph, edges, values, "base_color")
-        if linked is .Some(color) {
-            return color
+        if channel == "base_color" {
+            return shader_color(data, "base_color", Vec3 { x: 1.0, y: 1.0, z: 1.0 })?
         }
-        return shader_color(data, "base_color", Vec3 { x: 1.0, y: 1.0, z: 1.0 })?
+        let fallback = if channel == "roughness" { 0.5 } else if channel == "alpha" { 1.0 } else { 0.0 }
+        let value = wave_number(data, channel, fallback)?
+        return Vec3 { x: value, y: value, z: value }
     }
     let a = shader_input_value(graph, edges.clone(), values.clone(), "a") ?? {
         fail shader_invalid("shader node '$id' op '$op' needs input a")
@@ -338,7 +410,7 @@ fn shader_eval_node(graph: ShaderGraph, current: u64, values: Vec<Vec3>, uv: Vec
         }
         return result
     }
-    fail shader_invalid("unknown shader op '$op' at node '$id'; expected rgb, value, texcoord, noise, mix, math or principled")
+    fail shader_invalid("unknown shader op '$op' at node '$id'; expected rgb, value, texcoord, texture, noise, fresnel, mix, math or principled")
 }
 
 fn shader_math_channel(operation: str, a: f64, b: f64) -> f64 fails { WaveError } {
@@ -363,7 +435,7 @@ fn shader_math_channel(operation: str, a: f64, b: f64) -> f64 fails { WaveError 
     fail shader_invalid("shader math operation must be add, subtract, multiply, divide or power")
 }
 
-pub fn shader_eval_color(graph: ShaderGraph, uv: Vec3) -> Vec3 fails { WaveError } {
+pub fn shader_eval_channel(graph: ShaderGraph, uv: Vec3, channel: str) -> Vec3 fails { WaveError } {
     let count = graph.nodes.len()
     let indegree = Vec.filled<u64>(count, 0u64)
     for i in 0..graph.edges.len() {
@@ -383,7 +455,7 @@ pub fn shader_eval_color(graph: ShaderGraph, uv: Vec3) -> Vec3 fails { WaveError
         if current == count {
             fail shader_invalid("shader graph contains a cycle")
         }
-        values[current] = shader_eval_node(graph.clone(), current, values.clone(), uv)?
+        values[current] = shader_eval_node_channel(graph.clone(), current, values.clone(), uv, channel)?
         states[current] = 1
         let id = graph.nodes[current].id.clone()
         for i in 0..graph.edges.len() {
@@ -399,7 +471,48 @@ pub fn shader_eval_color(graph: ShaderGraph, uv: Vec3) -> Vec3 fails { WaveError
     values[output]
 }
 
-pub fn shader_bake(graph: ShaderGraph) -> TextureAsset fails { WaveError } {
+pub fn shader_eval_color(graph: ShaderGraph, uv: Vec3) -> Vec3 fails { WaveError } {
+    shader_eval_channel(graph, uv, "base_color")?
+}
+
+fn shader_output_edge(graph: ShaderGraph, input: str) -> Option<ShaderEdge> {
+    for i in 0..graph.edges.len() {
+        if graph.edges[i].to == graph.output && graph.edges[i].input == input {
+            return .Some(graph.edges[i].clone())
+        }
+    }
+    .None
+}
+
+fn shader_direct_fresnel(graph: ShaderGraph) -> Option<ShaderNode> {
+    let edge = shader_output_edge(graph, "base_color") ?? { return .None }
+    let index = shader_node_index(graph.nodes, edge.from) ?? { return .None }
+    if graph.nodes[index].op != "fresnel" {
+        return .None
+    }
+    .Some(graph.nodes[index].clone())
+}
+
+fn shader_validate_fresnel(graph: ShaderGraph) -> () fails { WaveError } {
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].op == "fresnel" {
+            let id = graph.nodes[i].id.clone()
+            let direct = shader_output_edge(graph, "base_color") ?? {
+                fail shader_invalid("shader fresnel '$id' must link directly to the output principled base_color")
+            }
+            if direct.from != id {
+                fail shader_invalid("shader fresnel '$id' must link directly to the output principled base_color")
+            }
+            for j in 0..graph.edges.len() {
+                if graph.edges[j].from == id && (graph.edges[j].to != graph.output || graph.edges[j].input != "base_color") {
+                    fail shader_invalid("shader fresnel '$id' only supports one direct output base_color edge")
+                }
+            }
+        }
+    }
+}
+
+pub fn shader_bake_channel(graph: ShaderGraph, channel: str) -> TextureAsset fails { WaveError } {
     let width = graph.resolution.to_u32()
     let height = graph.resolution.to_u32()
     let pixels = Vec.filled<u8>(graph.resolution * graph.resolution * 4u64, 255u8)
@@ -407,18 +520,62 @@ pub fn shader_bake(graph: ShaderGraph) -> TextureAsset fails { WaveError } {
     for y in 0..graph.resolution {
         for x in 0..graph.resolution {
             let uv = Vec3 { x: x.to_f64() / denominator, y: 1.0 - y.to_f64() / denominator, z: 0.0 }
-            let color = shader_eval_color(graph.clone(), uv)?
+            let color = shader_eval_channel(graph.clone(), uv, channel)?
             if !color.is_finite() {
                 fail shader_invalid("shader graph produced a non-finite color")
             }
             let index = (y * graph.resolution + x) * 4u64
-            pixels[index] = (std.f64.clamp(color.x, 0.0, 1.0) * 255.0 + 0.5).to_u8()
-            pixels[index + 1] = (std.f64.clamp(color.y, 0.0, 1.0) * 255.0 + 0.5).to_u8()
-            pixels[index + 2] = (std.f64.clamp(color.z, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            if channel == "base_color" {
+                pixels[index] = (std.f64.clamp(color.x, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                pixels[index + 1] = (std.f64.clamp(color.y, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                pixels[index + 2] = (std.f64.clamp(color.z, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            } else {
+                let maximum = if channel == "emission" { 4.0 } else { 1.0 }
+                if !std.f64.is_finite(color.x) || color.x < 0.0 || color.x > maximum {
+                    fail shader_invalid("shader linked $channel value must be between 0 and $maximum")
+                }
+                let encoded = (color.x / maximum * 255.0 + 0.5).to_u8()
+                pixels[index] = encoded
+                pixels[index + 1] = encoded
+                pixels[index + 2] = encoded
+            }
             pixels[index + 3] = 255u8
         }
     }
     TextureAsset { width, height, pixels }
+}
+
+fn shader_solid_asset(resolution: u64, color: Vec3) -> TextureAsset {
+    let width = resolution.to_u32()
+    let pixels = Vec.filled<u8>(resolution * resolution * 4u64, 255u8)
+    for i in 0..resolution * resolution {
+        let index = i * 4u64
+        pixels[index] = (std.f64.clamp(color.x, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        pixels[index + 1] = (std.f64.clamp(color.y, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        pixels[index + 2] = (std.f64.clamp(color.z, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+    }
+    TextureAsset { width, height: width, pixels }
+}
+
+pub fn shader_bake(graph: ShaderGraph) -> TextureAsset fails { WaveError } {
+    if shader_direct_fresnel(graph.clone()) is .Some(node) {
+        let base = shader_color(node.inputs, "base_color", Vec3 { x: 1.0, y: 1.0, z: 1.0 })?
+        return shader_solid_asset(graph.resolution, base)
+    }
+    shader_bake_channel(graph, "base_color")?
+}
+
+fn shader_asset_extreme(asset: TextureAsset, maximum: f64, find_maximum: bool) -> f64 {
+    let result = if find_maximum { 0.0 } else { maximum }
+    for i in 0..asset.pixels.len() / 4u64 {
+        let value = asset.pixels[i * 4u64].to_f64() / 255.0 * maximum
+        if find_maximum {
+            result = std.f64.max(result, value)
+        } else {
+            result = std.f64.min(result, value)
+        }
+    }
+    result
 }
 
 fn shader_material(graph: ShaderGraph, asset: TextureAsset) -> Material fails { WaveError } {
@@ -431,29 +588,68 @@ fn shader_material(graph: ShaderGraph, asset: TextureAsset) -> Material fails { 
     let emission = wave_number(data, "emission", 0.0)?
     let alpha = wave_number(data, "alpha", 1.0)?
     let transmission = wave_number(data, "transmission", 0.0)?
+    let ior = wave_number(data, "ior", 1.45)?
+    let thickness = wave_number(data, "thickness", 0.5)?
     if metallic < 0.0 || metallic > 1.0 || roughness < 0.0 || roughness > 1.0 || alpha < 0.0 || alpha > 1.0 || transmission < 0.0 || transmission > 1.0 {
         fail shader_invalid("shader metallic, roughness, alpha and transmission must be between 0 and 1")
     }
     if emission < 0.0 || emission > 4.0 {
         fail shader_invalid("shader emission must be between 0 and 4")
     }
-    refraction_validate_values(transmission, 1.45, 0.5) catch {
+    refraction_validate_values(transmission, ior, thickness) catch {
         _ => fail shader_invalid("shader transmission/IOR/thickness values are invalid"),
     }
     let mapping = default_texture_mapping()
     mapping.image = .Some("shader://${graph.material}")
     mapping.base_asset = asset.clone()
+    if shader_output_edge(graph.clone(), "metallic") is .Some(_) {
+        mapping.metallic_asset = shader_bake_channel(graph.clone(), "metallic")?
+    }
+    if shader_output_edge(graph.clone(), "roughness") is .Some(_) {
+        mapping.roughness_asset = shader_bake_channel(graph.clone(), "roughness")?
+    }
+    if shader_output_edge(graph.clone(), "emission") is .Some(_) {
+        mapping.emission_asset = shader_bake_channel(graph.clone(), "emission")?
+    }
+    let effective_alpha = alpha
+    if shader_output_edge(graph.clone(), "alpha") is .Some(_) {
+        mapping.alpha_asset = shader_bake_channel(graph.clone(), "alpha")?
+        effective_alpha = shader_asset_extreme(mapping.alpha_asset.clone(), 1.0, false)
+    }
+    let effective_transmission = transmission
+    if shader_output_edge(graph.clone(), "transmission") is .Some(_) {
+        mapping.transmission_asset = shader_bake_channel(graph.clone(), "transmission")?
+        effective_transmission = shader_asset_extreme(mapping.transmission_asset.clone(), 1.0, true)
+    }
+    let fresnel_ior = 0.0
+    let fresnel_strength = 0.0
+    let fresnel_color = "#ffffff"
+    if shader_direct_fresnel(graph.clone()) is .Some(node) {
+        fresnel_ior = wave_number(node.inputs, "ior", 1.45)?
+        fresnel_strength = wave_number(node.inputs, "strength", 1.0)?
+        let tint = shader_color(node.inputs, "color", Vec3 { x: 1.0, y: 1.0, z: 1.0 })?
+        if !tint.is_finite() {
+            fail shader_invalid("shader fresnel color must be finite")
+        }
+        if fresnel_ior <= 1.0 || fresnel_ior > 10.0 || fresnel_strength < 0.0 || fresnel_strength > 1.0 {
+            fail shader_invalid("shader fresnel requires 1 < ior <= 10 and strength between 0 and 1")
+        }
+        fresnel_color = shader_color_hex(tint)
+    }
     Material {
         name: graph.material.clone()
         base_color: "#ffffff"
         metallic
         roughness
         emission
-        alpha
-        transmission
-        ior: 1.45
-        thickness: 0.5
+        alpha: effective_alpha
+        transmission: effective_transmission
+        ior
+        thickness
         texture: .Some(mapping)
+        fresnel_ior
+        fresnel_strength
+        fresnel_color: fresnel_color.clone()
     }
 }
 

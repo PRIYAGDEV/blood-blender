@@ -471,8 +471,7 @@ fn path_trace(triangles: Vec<PathTriangle>, bvh: PathBvh, use_bvh: bool, light: 
             triangle.texture.clone(),
             uv,
         )
-        let material = triangle.material
-        material.base = texture_base_color(material.base, triangle.texture.clone(), uv)
+        let material = shader_fragment_material(triangle.material, triangle.texture.clone(), uv, textured_normal, ray.direction)
         let refraction = path_refract(ray.direction, geometric, material.ior)
         let normal = if textured_normal.dot(ray.direction) > 0.0 { textured_normal.scale(-1.0).normalized() } else { textured_normal.normalized() }
         let emission = material.base.scale(std.f64.max(material.emission, 0.0))

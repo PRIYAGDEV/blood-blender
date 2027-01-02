@@ -1230,7 +1230,7 @@ server.registerTool(
   "scene_wave",
   {
     title: "Deterministic Feature Wave",
-    description: "Set, list, or delete a versioned scene extension. Supports deterministic object constraints, nested collections, fog, hair/fur, ocean, geometry and shader graphs, sculpt strokes, voxel retopology, UV texture painting, and HDRI environment lighting; additional features use the same atomic CLI/RPC/MCP route.",
+    description: "Set, list, or delete a versioned scene extension. Supports deterministic object constraints, nested collections, fog, hair/fur, ocean, geometry graphs and linked-channel/Fresnel shader graphs, sculpt strokes, voxel retopology, UV texture painting, and HDRI environment lighting; additional features use the same atomic CLI/RPC/MCP route.",
     inputSchema: {
       feature: z.enum(["constraint", "collection", "fog", "hair", "ocean", "geometry", "shader", "sculpt", "retopo", "paint", "hdri"]),
       action: z.enum(["set", "list", "delete"]).default("list"),

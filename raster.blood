@@ -269,8 +269,7 @@ fn raster_triangle(
                     let uv = a.uv.scale(wa).add(b.uv.scale(wb)).add(c.uv.scale(wc))
                     let shadowed = shadows && light.shadows && shadow_pcf(shadow_map, world, face, shadow_sample.radius, shadow_sample.normal_offset)
                     let normal = texture_fragment_normal(face, TextureVertex { world: a.world, uv: a.uv }, TextureVertex { world: b.world, uv: b.uv }, TextureVertex { world: c.world, uv: c.uv }, texture, uv)
-                    let textured = material
-                    textured.base = texture_base_color(material.base, texture, uv)
+                    let textured = shader_fragment_material(material, texture, uv, normal, camera.forward)
                     records[index] = refraction_pixel(normal, camera.forward, camera.right, camera.up, textured, camera.scale)
                     // Extra point/spot/ambient lights use the multi-light path.
                     let color = if extra.len() > 0 {
@@ -278,11 +277,11 @@ fn raster_triangle(
                     } else {
                         shade_surface_with_options(normal, camera.forward, camera.depth_fraction(depth), light, textured, shadowed, options)
                     }
-                    if material.alpha >= 0.999 {
+                    if textured.alpha >= 0.999 {
                         depths[index] = depth
                         pixels = write_pixel(move pixels, index * 4, color)
-                    } else if material.alpha > 0.001 {
-                        pixels = blend_pixel(move pixels, index * 4, color, material.alpha)
+                    } else if textured.alpha > 0.001 {
+                        pixels = blend_pixel(move pixels, index * 4, color, textured.alpha)
                     }
                 }
             }

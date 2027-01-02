@@ -1,0 +1,34 @@
+{
+  "atomic_channel_range_error": true,
+  "fresnel": {
+    "ior": 1.5,
+    "model": "schlick",
+    "strength": 0.9,
+    "view_dependent": true
+  },
+  "independent_workflows": 2,
+  "linked_channels": [
+    "metallic",
+    "roughness",
+    "emission",
+    "alpha",
+    "transmission"
+  ],
+  "procedural_texture_kinds": [
+    "checker",
+    "gradient",
+    "noise"
+  ],
+  "repeat_path_render_equal": true,
+  "repeat_raster_render_equal": true,
+  "sha256": {
+    ".history.json": "67559bac6fc21c9da9f1b1d928ed87c9af871c41fcbb97759e38302cfb4dfbfb",
+    "path-repeat.png": "afa3febcebdb5cc6608997313184747f061d515704c9c49498452de2e511906d",
+    "path.png": "afa3febcebdb5cc6608997313184747f061d515704c9c49498452de2e511906d",
+    "raster-repeat.png": "b9aa7f8a86632b51ee3d2f08ce488113f52075236144b455af442224f934cf30",
+    "raster.png": "b9aa7f8a86632b51ee3d2f08ce488113f52075236144b455af442224f934cf30",
+    "scene.json": "0b665505970ef0e643ce5ed14ee70d998c0d8a64e8b1c9eac39009dd767c7279",
+    "scene.obj": "5ad24edc5870ac63b784b76331deffbbde3dcc37a8cfc7efbc33c1c369e62f2d"
+  },
+  "stored_scene_unchanged_by_render": true
+}
