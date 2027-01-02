@@ -457,6 +457,9 @@ fn agent_node(value: std.json.Value, base: Option<Node>, s: Scene) -> Node fails
         transform: agent_transform(value, existing.transform)?
         mesh
         material
+        keyframes: existing.keyframes.clone()
+        easing: existing.easing.clone()
+        loop_mode: existing.loop_mode.clone()
     }
 }
 

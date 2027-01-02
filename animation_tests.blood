@@ -1,5 +1,159 @@
 namespace blender
 
+fn animation_test_transform(x: f64) -> Transform {
+    Transform {
+        pos: Vec3 { x, y: x * 2.0, z: x * 3.0 }
+        rot_deg: Vec3 { x: x * 10.0, y: x * 20.0, z: x * 30.0 }
+        scale: Vec3 { x: 1.0 + x, y: 2.0 + x, z: 3.0 + x }
+    }
+}
+
+fn animation_test_key(frame: u64, x: f64) -> Keyframe {
+    Keyframe { frame, transform: animation_test_transform(x) }
+}
+
+fn animation_test_position(keys: Vec<Keyframe>, frame: u64, easing: str) -> f64 {
+    let sampled = sample_keyframes(keys, frame, easing) ?? {
+        assert false
+        return -1.0
+    }
+    sampled.pos.x
+}
+
+test "animation easing parses all names and rejects unknown names" {
+    assert parse_easing("linear") is .Some(Easing.Linear)
+    assert parse_easing("ease_in") is .Some(Easing.EaseIn)
+    assert parse_easing("ease_out") is .Some(Easing.EaseOut)
+    assert parse_easing("ease_in_out") is .Some(Easing.EaseInOut)
+    assert parse_easing("smoothstep") is .Some(Easing.Smoothstep)
+    assert parse_easing("Linear").is_none()
+    assert parse_easing("bounce").is_none()
+    assert ease_value("bounce", 0.5).is_none()
+    assert ease_value("linear", std.f64.NAN).is_none()
+}
+
+test "animation easing clamps inputs pins endpoints and has distinct shapes" {
+    let names = ["linear", "ease_in", "ease_out", "ease_in_out", "smoothstep"]
+    for i in 0..names.len() {
+        assert ease_value(names[i], -10.0) == .Some(0.0)
+        assert ease_value(names[i], 0.0) == .Some(0.0)
+        assert ease_value(names[i], 1.0) == .Some(1.0)
+        assert ease_value(names[i], 10.0) == .Some(1.0)
+    }
+    assert approx(ease_value("linear", 0.5) ?? -1.0, 0.5, 0.000000001)
+    assert approx(ease_value("ease_in", 0.5) ?? -1.0, 0.25, 0.000000001)
+    assert approx(ease_value("ease_out", 0.5) ?? -1.0, 0.75, 0.000000001)
+    assert approx(ease_value("ease_in_out", 0.5) ?? -1.0, 0.5, 0.000000001)
+    assert approx(ease_value("smoothstep", 0.5) ?? -1.0, 0.5, 0.000000001)
+    assert approx(ease_value("linear", 0.25) ?? -1.0, 0.25, 0.000000001)
+    assert approx(ease_value("ease_in", 0.25) ?? -1.0, 0.0625, 0.000000001)
+    assert approx(ease_value("ease_out", 0.25) ?? -1.0, 0.4375, 0.000000001)
+    assert approx(ease_value("ease_in_out", 0.25) ?? -1.0, 0.125, 0.000000001)
+    assert approx(ease_value("smoothstep", 0.25) ?? -1.0, 0.15625, 0.000000001)
+}
+
+test "animation lerp interpolates every transform channel" {
+    let a = animation_test_transform(0.0)
+    let b = animation_test_transform(10.0)
+    let mid = interpolate_transform(a, b, 0.5)
+    assert approx(mid.pos.x, 5.0, 0.000000001)
+    assert approx(mid.pos.y, 10.0, 0.000000001)
+    assert approx(mid.pos.z, 15.0, 0.000000001)
+    assert approx(mid.rot_deg.x, 50.0, 0.000000001)
+    assert approx(mid.rot_deg.y, 100.0, 0.000000001)
+    assert approx(mid.rot_deg.z, 150.0, 0.000000001)
+    assert approx(mid.scale.x, 6.0, 0.000000001)
+    assert approx(mid.scale.y, 7.0, 0.000000001)
+    assert approx(mid.scale.z, 8.0, 0.000000001)
+    let vector = lerp_vec3(Vec3 { x: 2.0, y: 4.0, z: 8.0 }, Vec3 { x: 4.0, y: 8.0, z: 16.0 }, 0.25)
+    assert approx(vector.x, 2.5, 0.000000001)
+    assert approx(vector.y, 5.0, 0.000000001)
+    assert approx(vector.z, 10.0, 0.000000001)
+}
+
+test "animation sampling holds ends interpolates and is deterministic" {
+    let keys = Vec.new<Keyframe>()
+    let _ = keys.push(move animation_test_key(10, 0.0))
+    let _ = keys.push(move animation_test_key(20, 10.0))
+    assert approx(animation_test_position(keys, 0, "linear"), 0.0, 0.000000001)
+    assert approx(animation_test_position(keys, 10, "linear"), 0.0, 0.000000001)
+    assert approx(animation_test_position(keys, 15, "linear"), 5.0, 0.000000001)
+    assert approx(animation_test_position(keys, 15, "ease_in"), 2.5, 0.000000001)
+    assert approx(animation_test_position(keys, 20, "linear"), 10.0, 0.000000001)
+    assert approx(animation_test_position(keys, 99, "linear"), 10.0, 0.000000001)
+    let first = sample_keyframes(keys, 15, "smoothstep") ?? animation_test_transform(-1.0)
+    let second = sample_keyframes(keys, 15, "smoothstep") ?? animation_test_transform(-2.0)
+    assert first.pos.x == second.pos.x
+    assert first.pos.y == second.pos.y
+    assert first.rot_deg.z == second.rot_deg.z
+    assert first.scale.x == second.scale.x
+}
+
+test "animation sampling handles unsorted keys and later duplicate frames win" {
+    let keys = Vec.new<Keyframe>()
+    let _ = keys.push(move animation_test_key(20, 10.0))
+    let _ = keys.push(move animation_test_key(10, 0.0))
+    let _ = keys.push(move animation_test_key(10, 2.0))
+    let _ = keys.push(move animation_test_key(20, 12.0))
+    assert approx(animation_test_position(keys, 10, "linear"), 2.0, 0.000000001)
+    assert approx(animation_test_position(keys, 15, "linear"), 7.0, 0.000000001)
+    assert approx(animation_test_position(keys, 20, "linear"), 12.0, 0.000000001)
+    assert approx(animation_test_position(keys, 30, "linear"), 12.0, 0.000000001)
+    assert approx(animation_test_position(keys, 0, "linear"), 2.0, 0.000000001)
+}
+
+test "animation sampling rejects empty tracks and unknown easing" {
+    let empty = Vec.new<Keyframe>()
+    assert sample_keyframes(empty, 0, "linear").is_none()
+    let keys = Vec.new<Keyframe>()
+    let _ = keys.push(move animation_test_key(0, 1.0))
+    assert sample_keyframes(keys, 0, "unknown").is_none()
+    assert sample_keyframes_looped(keys, 0, "unknown", "once").is_none()
+    assert sample_keyframes_looped(keys, 0, "linear", "unknown").is_none()
+    assert sample_keyframes_looped(Vec.new<Keyframe>(), 0, "linear", "loop").is_none()
+}
+
+test "animation loop modes clamp wrap and reflect including before the track" {
+    assert parse_loop_mode("once") is .Some(LoopMode.Once)
+    assert parse_loop_mode("loop") is .Some(LoopMode.Loop)
+    assert parse_loop_mode("pingpong") is .Some(LoopMode.Pingpong)
+    assert parse_loop_mode("repeat").is_none()
+    assert looped_frame(4, 10, 20, "unknown").is_none()
+    assert looped_frame(4, 20, 10, "loop").is_none()
+    assert looped_frame(4, 10, 20, "once") == .Some(10)
+    assert looped_frame(24, 10, 20, "once") == .Some(20)
+    assert looped_frame(10, 10, 20, "loop") == .Some(10)
+    assert looped_frame(19, 10, 20, "loop") == .Some(19)
+    assert looped_frame(20, 10, 20, "loop") == .Some(10)
+    assert looped_frame(25, 10, 20, "loop") == .Some(15)
+    assert looped_frame(9, 10, 20, "loop") == .Some(19)
+    assert looped_frame(0, 10, 20, "loop") == .Some(10)
+    assert looped_frame(10, 10, 20, "pingpong") == .Some(10)
+    assert looped_frame(20, 10, 20, "pingpong") == .Some(20)
+    assert looped_frame(21, 10, 20, "pingpong") == .Some(19)
+    assert looped_frame(30, 10, 20, "pingpong") == .Some(10)
+    assert looped_frame(31, 10, 20, "pingpong") == .Some(11)
+    assert looped_frame(9, 10, 20, "pingpong") == .Some(11)
+    assert looped_frame(0, 10, 20, "pingpong") == .Some(20)
+    assert looped_frame(999, 7, 7, "loop") == .Some(7)
+}
+
+test "animation looped sampling uses mapped frames and preserves end behavior" {
+    let keys = Vec.new<Keyframe>()
+    let _ = keys.push(move animation_test_key(10, 0.0))
+    let _ = keys.push(move animation_test_key(20, 10.0))
+    let once = sample_keyframes_looped(keys, 25, "linear", "once") ?? animation_test_transform(-1.0)
+    let looped = sample_keyframes_looped(keys, 25, "linear", "loop") ?? animation_test_transform(-1.0)
+    let pingpong = sample_keyframes_looped(keys, 25, "linear", "pingpong") ?? animation_test_transform(-1.0)
+    assert approx(once.pos.x, 10.0, 0.000000001)
+    assert approx(looped.pos.x, 5.0, 0.000000001)
+    assert approx(pingpong.pos.x, 5.0, 0.000000001)
+    let wrapped = sample_keyframes_looped(keys, 20, "linear", "loop") ?? animation_test_transform(-1.0)
+    assert approx(wrapped.pos.x, 0.0, 0.000000001)
+    let reflected = sample_keyframes_looped(keys, 30, "linear", "pingpong") ?? animation_test_transform(-1.0)
+    assert approx(reflected.pos.x, 0.0, 0.000000001)
+}
+
 fn anim_test_transform(x: f64, rot: f64, scale: f64) -> Transform {
     Transform {
         pos: Vec3 { x, y: 0.0, z: 0.0 }
@@ -17,9 +171,9 @@ fn anim_test_track() -> Vec<Keyframe> {
 }
 
 test "easing names parse and unknown names are rejected" {
-    assert parse_easing("linear") == .Some("linear")
-    assert parse_easing("ease_in_out") == .Some("ease_in_out")
-    assert parse_easing("bounce") == .None
+    assert parse_easing("linear") is .Some(Easing.Linear)
+    assert parse_easing("ease_in_out") is .Some(Easing.EaseInOut)
+    assert parse_easing("bounce").is_none()
     assert ease_value("bounce", 0.5) == .None
 }
 
@@ -74,31 +228,31 @@ test "a later key wins when two keys share a frame" {
 }
 
 test "loop modes parse and unknown modes are rejected" {
-    assert parse_loop_mode("once") == .Some("once")
-    assert parse_loop_mode("loop") == .Some("loop")
-    assert parse_loop_mode("pingpong") == .Some("pingpong")
-    assert parse_loop_mode("bounce") == .None
-    assert looped_frame(0, 20, 5, "bounce") == .None
+    assert parse_loop_mode("once") is .Some(LoopMode.Once)
+    assert parse_loop_mode("loop") is .Some(LoopMode.Loop)
+    assert parse_loop_mode("pingpong") is .Some(LoopMode.Pingpong)
+    assert parse_loop_mode("bounce").is_none()
+    assert looped_frame(5, 0, 20, "bounce") == .None
 }
 
 test "once clamps, loop wraps and pingpong reflects" {
-    assert looped_frame(0, 20, 99, "once") == .Some(20)
-    assert looped_frame(0, 20, 7, "once") == .Some(7)
-    assert looped_frame(0, 20, 20, "loop") == .Some(0)
-    assert looped_frame(0, 20, 25, "loop") == .Some(5)
-    assert looped_frame(0, 20, 40, "loop") == .Some(0)
-    assert looped_frame(0, 20, 20, "pingpong") == .Some(20)
-    assert looped_frame(0, 20, 25, "pingpong") == .Some(15)
-    assert looped_frame(0, 20, 40, "pingpong") == .Some(0)
-    assert looped_frame(0, 20, 45, "pingpong") == .Some(5)
+    assert looped_frame(99, 0, 20, "once") == .Some(20)
+    assert looped_frame(7, 0, 20, "once") == .Some(7)
+    assert looped_frame(20, 0, 20, "loop") == .Some(0)
+    assert looped_frame(25, 0, 20, "loop") == .Some(5)
+    assert looped_frame(40, 0, 20, "loop") == .Some(0)
+    assert looped_frame(20, 0, 20, "pingpong") == .Some(20)
+    assert looped_frame(25, 0, 20, "pingpong") == .Some(15)
+    assert looped_frame(40, 0, 20, "pingpong") == .Some(0)
+    assert looped_frame(45, 0, 20, "pingpong") == .Some(5)
 }
 
-test "looped sampling respects a nonzero first frame and holds before it" {
-    assert looped_frame(10, 30, 3, "loop") == .Some(10)
-    assert looped_frame(10, 30, 35, "loop") == .Some(15)
-    assert looped_frame(10, 30, 35, "pingpong") == .Some(25)
-    assert looped_frame(10, 10, 99, "loop") == .Some(10)
-    assert looped_frame(10, 10, 99, "pingpong") == .Some(10)
+test "looped sampling respects a nonzero first frame and wraps before it" {
+    assert looped_frame(3, 10, 30, "loop") == .Some(23)
+    assert looped_frame(35, 10, 30, "loop") == .Some(15)
+    assert looped_frame(35, 10, 30, "pingpong") == .Some(25)
+    assert looped_frame(99, 10, 10, "loop") == .Some(10)
+    assert looped_frame(99, 10, 10, "pingpong") == .Some(10)
 }
 
 test "looped keyframe sampling is deterministic and validates inputs" {
@@ -113,4 +267,13 @@ test "looped keyframe sampling is deterministic and validates inputs" {
     assert sample_keyframes_looped(keys, 5, "linear", "nope").is_none()
     assert sample_keyframes_looped(keys, 5, "nope", "loop").is_none()
     assert sample_keyframes_looped(Vec.new<Keyframe>(), 5, "linear", "loop").is_none()
+}
+
+test "eased interpolate applies easing and rejects unknown names" {
+    let a = anim_test_transform(0.0, 0.0, 1.0)
+    let b = anim_test_transform(10.0, 90.0, 2.0)
+    let mid = interpolate_transform_eased(a, b, 0.5, "ease_in") ?? anim_test_transform(-1.0, 0.0, 1.0)
+    assert mid.pos.x == 2.5
+    assert mid.rot_deg.y == 22.5
+    assert interpolate_transform_eased(a, b, 0.5, "bounce").is_none()
 }

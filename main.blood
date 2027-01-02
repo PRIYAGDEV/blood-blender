@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op import light inspect snapshot rollback render export serve"
+const VERBS: str = "new add op import light inspect snapshot rollback keyframe render render-frame export serve"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -546,6 +546,151 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with("{\"rendered\":\"$out\",\"view\":\"$view_text\",\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", cli.json, summary_json(s))
 }
 
+fn fail_motion_with(error: MotionError, json: bool) -> u8 needs { std.sys.Stdio } {
+    match error {
+        .Invalid { message } => fail_with(.InvalidParams, message, json, "null"),
+        .NotFound { message } => fail_with(.NotFound, message, json, "null"),
+    }
+}
+
+fn cli_motion_frame(cli: Cli, index: u64) -> Option<u64> {
+    let text = if cli.positional.len() > index {
+        cli.positional[index].clone()
+    } else {
+        cli.opts.get("frame") ?? ""
+    }
+    if text.is_empty() {
+        return .None
+    }
+    let frame = std.num.parse_u64(text.trim()) ?? { return .None }
+    .Some(frame)
+}
+
+fn cli_motion_transform(o: Options, base: Transform) -> Option<Transform> {
+    let pos = base.pos
+    let rot = base.rot_deg
+    let scale = base.scale
+    let pos = if o.get("pos") is .Some(text) {
+        parse_vec3(text) ?? { return .None }
+    } else {
+        pos
+    }
+    let rotation_text = o.get("rot") ?? o.get("rot_deg") ?? ""
+    let rot = if rotation_text.is_empty() {
+        rot
+    } else {
+        parse_vec3(rotation_text) ?? { return .None }
+    }
+    let scale = if o.get("scale") is .Some(text) {
+        parse_vec3(text) ?? { return .None }
+    } else {
+        scale
+    }
+    .Some(Transform { pos, rot_deg: rot, scale })
+}
+
+fn run_keyframe(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 2 {
+        return fail_with(.Usage, "keyframe needs set, list or delete", cli.json, "null")
+    }
+    let action = cli.positional[1].clone()
+    if action != "set" && action != "list" && action != "delete" {
+        return fail_with(.Usage, "unknown keyframe action '$action'; expected set, list or delete", cli.json, "null")
+    }
+    let name = if cli.positional.len() > 2 {
+        cli.positional[2].clone()
+    } else {
+        cli.opts.get("node") ?? cli.opts.get("target") ?? ""
+    }
+    if name.is_empty() {
+        return fail_with(.Usage, "keyframe $action needs a node name", cli.json, "null")
+    }
+    let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    if action == "list" {
+        let track = motion_track_json(s, name) catch {
+            error => return fail_motion_with(error, cli.json)
+        }
+        return ok_with(track, cli.json, summary_json(s))
+    }
+    let frame = cli_motion_frame(cli, 3) ?? {
+        return fail_with(.InvalidParams, "frame must be a non-negative integer", cli.json, "null")
+    }
+    if action == "delete" {
+        let before_text = scene_to_json(s)
+        let updated = motion_delete_keyframe(move s, name, frame) catch {
+            error => return fail_motion_with(error, cli.json)
+        }
+        let track = motion_track_json(updated, name) catch {
+            error => return fail_motion_with(error, cli.json)
+        }
+        if !commit_scene_ok(cli.dir, move before_text, updated) {
+            return fail_with(.Io, "could not save scene", cli.json, "null")
+        }
+        return ok_with("{\"deleted\":true,\"frame\":$frame,\"track\":$track}", cli.json, summary_json(updated))
+    }
+    let index = s.find(name) ?? {
+        return fail_with(.NotFound, "no object named '$name'", cli.json, "null")
+    }
+    let base = motion_set_base_transform(s.nodes[index], frame)
+    let transform = cli_motion_transform(cli.opts, base) ?? {
+        return fail_with(.InvalidParams, "keyframe pos, rot and scale must be finite x,y,z", cli.json, "null")
+    }
+    let loop_mode: Option<str> = if cli.opts.get("loop_mode") is .Some(value) {
+        .Some(value)
+    } else {
+        cli.opts.get("loop")
+    }
+    let before_text = scene_to_json(s)
+    let updated = motion_set_keyframe(move s, name, frame, transform, cli.opts.get("easing"), loop_mode) catch {
+        error => return fail_motion_with(error, cli.json)
+    }
+    let track = motion_track_json(updated, name) catch {
+        error => return fail_motion_with(error, cli.json)
+    }
+    if !commit_scene_ok(cli.dir, move before_text, updated) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    ok_with("{\"set\":true,\"frame\":$frame,\"track\":$track}", cli.json, summary_json(updated))
+}
+
+fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let frame = cli_motion_frame(cli, 1) ?? {
+        return fail_with(.InvalidParams, "frame must be a non-negative integer", cli.json, "null")
+    }
+    let view_text = cli.opts.get("view") ?? "iso"
+    let view = parse_view(view_text) ?? {
+        return fail_with(.Usage, "unknown view '$view_text'. expected front, side, top or iso", cli.json, "null")
+    }
+    let out = cli.opts.get("out") ?? "frame-$frame.png"
+    let width = cli.opts.uint("width", 512).to_u32()
+    let height = cli.opts.uint("height", 512).to_u32()
+    let options = cli_render_options(cli.opts) ?? {
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4", cli.json, "null")
+    }
+    let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let png = motion_render_png(s.clone(), frame, view, width, height, options) catch {
+        MotionError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+        MotionError.NotFound { message } => return fail_with(.NotFound, message, cli.json, "null"),
+        MeshError.IndexOutOfRange { .. } | MeshError.DegenerateTriangle { .. } | MeshError.NonFiniteVertex { .. } | MeshError.BudgetExceeded { .. } => return fail_with(.InvalidMesh, "could not render frame $frame", cli.json, "null"),
+    }
+    make_parent_dirs(out) catch {
+        error => return fail_with(.Io, "could not create parent directory for '$out': $error", cli.json, "null")
+    }
+    std.sys.Fs.write(out, png) catch {
+        std.sys.IoError { .. } => return fail_with(.Io, "could not write '$out'", cli.json, "null")
+    }
+    let ssaa = options.ssaa
+    let shadows = inspect_bool(options.shadows)
+    let light = light_state_json(active_directional_light(s))
+    let escaped_out = json_escape(out)
+    let escaped_view = json_escape(view_text)
+    ok_with("{\"rendered\":\"$escaped_out\",\"frame\":$frame,\"view\":\"$escaped_view\",\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", cli.json, summary_json(s))
+}
+
 fn parse_boolean_mode(text: str) -> Option<BoolOp> {
     if text == "union" {
         return .Some(BoolOp.Union)
@@ -616,6 +761,9 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         transform: node.transform
         mesh: updated
         material: node.material.clone()
+        keyframes: node.keyframes.clone()
+        easing: node.easing.clone()
+        loop_mode: node.loop_mode.clone()
     }
     s.nodes[index] = replaced
     s
@@ -735,6 +883,10 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_rollback(cli)
     } else if verb == "render" {
         run_render(cli)
+    } else if verb == "keyframe" {
+        run_keyframe(cli)
+    } else if verb == "render-frame" {
+        run_render_frame(cli)
     } else if verb == "serve" {
         serve(cli.dir, cli.max_tris)
     } else {

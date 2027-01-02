@@ -1,0 +1,276 @@
+namespace blender
+
+fn motion_test_node(name: str) -> Node fails { MeshError } {
+    Node {
+        name: name.clone()
+        parent: .None
+        transform: animation_test_transform(0.0)
+        mesh: cube(2.0)?
+    }
+}
+
+test "animation tracks round trip in scene JSON with deterministic bytes" {
+    let s = Scene.new(1000)
+    let node = motion_test_node("animated")?
+    node.easing = "smoothstep"
+    node.loop_mode = "pingpong"
+    let _ = node.keyframes.push(move animation_test_key(20, 10.0))
+    let _ = node.keyframes.push(move animation_test_key(0, 0.0))
+    s.add(node)?
+    let encoded = scene_to_json(s)
+    assert encoded.contains("\"keyframes\":[{\"frame\":20,\"transform\":")
+    assert encoded.contains("\"easing\":\"smoothstep\"")
+    assert encoded.contains("\"loop_mode\":\"pingpong\"")
+    let restored = scene_from_json(encoded)?
+    assert restored.nodes.len() == 1
+    assert restored.nodes[0].keyframes.len() == 2
+    assert restored.nodes[0].keyframes[0].frame == 20u64
+    assert restored.nodes[0].keyframes[1].frame == 0u64
+    assert restored.nodes[0].keyframes[1].transform.pos.x == 0.0
+    assert restored.nodes[0].easing == "smoothstep"
+    assert restored.nodes[0].loop_mode == "pingpong"
+    assert scene_to_json(restored) == encoded
+    assert scene_to_json(s) == encoded
+}
+
+test "animation-free legacy scenes keep defaults and omit track fields" {
+    let legacy = "{\"max_tris\":100,\"units\":\"m\",\"nodes\":[{\"name\":\"plain\",\"parent\":null,\"transform\":{\"pos\":{\"x\":0,\"y\":0,\"z\":0},\"rot_deg\":{\"x\":0,\"y\":0,\"z\":0},\"scale\":{\"x\":1,\"y\":1,\"z\":1}},\"mesh\":{\"positions\":[],\"normals\":[],\"uvs\":[],\"triangles\":[],\"material_id\":0}}]}"
+    let restored = scene_from_json(legacy)?
+    assert restored.nodes[0].keyframes.is_empty()
+    assert restored.nodes[0].easing == "linear"
+    assert restored.nodes[0].loop_mode == "once"
+    let encoded = scene_to_json(restored)
+    assert !encoded.contains("\"keyframes\"")
+    assert !encoded.contains("\"easing\"")
+    assert !encoded.contains("\"loop_mode\"")
+    assert scene_to_json(scene_from_json(encoded)?) == encoded
+}
+
+test "scene JSON rejects unknown animation easing and loop modes" {
+    let prefix = "{\"max_tris\":100,\"units\":\"m\",\"nodes\":[{\"name\":\"plain\",\"parent\":null,\"transform\":{\"pos\":{\"x\":0,\"y\":0,\"z\":0},\"rot_deg\":{\"x\":0,\"y\":0,\"z\":0},\"scale\":{\"x\":1,\"y\":1,\"z\":1}},\"mesh\":{\"positions\":[],\"normals\":[],\"uvs\":[],\"triangles\":[],\"material_id\":0}"
+    let bad_easing: Option<Scene> = try { scene_from_json("$prefix,\"easing\":\"unknown\"}]}")? }
+    assert bad_easing.is_none()
+    let bad_loop: Option<Scene> = try { scene_from_json("$prefix,\"loop_mode\":\"unknown\"}]}")? }
+    assert bad_loop.is_none()
+}
+
+fn motion_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(1000)
+    let node = motion_test_node("animated")?
+    node.transform = animation_test_transform(99.0)
+    s.add(node)?
+    s.add(motion_test_node("static")?)?
+    s
+}
+
+test "motion set sorts keys replaces duplicates and lists track JSON" {
+    let s = motion_test_scene()?
+    let with_late = motion_set_keyframe(s.clone(), "animated", 20, animation_test_transform(10.0), .None, .None)?
+    let with_early = motion_set_keyframe(with_late, "animated", 0, animation_test_transform(0.0), Option<str>.Some("smoothstep"), Option<str>.Some("pingpong"))?
+    let with_middle = motion_set_keyframe(with_early, "animated", 10, animation_test_transform(5.0), .None, .None)?
+    let replaced = motion_set_keyframe(with_middle, "animated", 10, animation_test_transform(7.0), .None, .None)?
+    let node = replaced.nodes[0]
+    assert node.keyframes.len() == 3
+    assert node.keyframes[0].frame == 0u64
+    assert node.keyframes[1].frame == 10u64
+    assert node.keyframes[2].frame == 20u64
+    assert node.keyframes[1].transform.pos.x == 7.0
+    assert node.easing == "smoothstep"
+    assert node.loop_mode == "pingpong"
+    let track = motion_track_json(replaced, "animated")?
+    assert track.contains("\"node\":\"animated\"")
+    assert track.contains("\"frame\":10")
+    assert track.contains("\"easing\":\"smoothstep\"")
+    let deleted = motion_delete_keyframe(replaced, "animated", 10)?
+    assert deleted.nodes[0].keyframes.len() == 2
+    assert motion_track_json(deleted, "animated")?.contains("\"frame\":20")
+}
+
+test "motion mutation errors leave scene bytes untouched" {
+    let s = motion_test_scene()?
+    let before = scene_to_json(s)
+    let missing: Option<Scene> = try { motion_set_keyframe(s.clone(), "ghost", 0, animation_test_transform(0.0), .None, .None)? }
+    assert missing.is_none()
+    let bad_easing: Option<Scene> = try { motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), Option<str>.Some("bounce"), .None)? }
+    assert bad_easing.is_none()
+    let bad_loop: Option<Scene> = try { motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, Option<str>.Some("repeat"))? }
+    assert bad_loop.is_none()
+    let bad_transform = animation_test_transform(0.0)
+    bad_transform.pos.x = std.f64.NAN
+    let nonfinite: Option<Scene> = try { motion_set_keyframe(s.clone(), "animated", 0, bad_transform, .None, .None)? }
+    assert nonfinite.is_none()
+    let missing_delete: Option<Scene> = try { motion_delete_keyframe(s.clone(), "animated", 0)? }
+    assert missing_delete.is_none()
+    assert scene_to_json(s) == before
+}
+
+test "motion pose sampling is deterministic and does not mutate the stored scene" {
+    let s = motion_test_scene()?
+    let with_start = motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None)?
+    let animated = motion_set_keyframe(with_start, "animated", 10, animation_test_transform(10.0), .None, .None)?
+    let stored_before = scene_to_json(animated)
+    let first = motion_sample_scene(animated.clone(), 5)?
+    let second = motion_sample_scene(animated.clone(), 5)?
+    assert first.nodes[0].transform.pos.x == 5.0
+    assert first.nodes[1].transform.pos.x == 0.0
+    assert scene_to_json(first) == scene_to_json(second)
+    assert scene_to_json(animated) == stored_before
+    let held = motion_sample_scene(animated.clone(), 99)?
+    assert held.nodes[0].transform.pos.x == 10.0
+    let looping = motion_set_keyframe(animated.clone(), "animated", 10, animation_test_transform(10.0), .None, Option<str>.Some("loop"))?
+    let wrapped = motion_sample_scene(looping, 10)?
+    assert wrapped.nodes[0].transform.pos.x == 0.0
+}
+
+test "motion frame rendering repeats byte-identical PNG without saving a pose" {
+    let s = motion_test_scene()?
+    let with_start = motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None)?
+    let animated = motion_set_keyframe(with_start, "animated", 10, animation_test_transform(10.0), .None, .None)?
+    let before = scene_to_json(animated)
+    let options = RenderOptions { shadows: false, ssaa: 1u32 }
+    let first = motion_render_png(animated.clone(), 5, .Iso, 32u32, 32u32, options)?
+    let second = motion_render_png(animated.clone(), 5, .Iso, 32u32, 32u32, options)?
+    assert first == second
+    assert first.len() > 8
+    assert scene_to_json(animated) == before
+}
+
+test "group-e CLI keyframes list delete and render-frame are deterministic" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let added = dispatch(parse_args(args_of(["add", "cube", "--name", "box", "--dir", "scene", "--json"])))
+        assert added == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        let first_set = dispatch(parse_args(args_of(["keyframe", "set", "box", "0", "--pos=0,0,0", "--dir", "scene", "--json"])))
+        assert first_set == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        let second_set = dispatch(parse_args(args_of(["keyframe", "set", "box", "10", "--pos=10,0,0", "--easing", "smoothstep", "--loop", "pingpong", "--dir", "scene", "--json"])))
+        assert second_set == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        let listed = dispatch(parse_args(args_of(["keyframe", "list", "box", "--dir", "scene", "--json"])))
+        assert listed == 0u8
+        let list_text = std.sys.Stdio.Capture.stdout_text()?
+        assert list_text.contains("\"ok\":true")
+        assert list_text.contains("\"frame\":0")
+        assert list_text.contains("\"frame\":10")
+        assert list_text.contains("\"easing\":\"smoothstep\"")
+        assert list_text.contains("\"loop_mode\":\"pingpong\"")
+        let scene_before = std.sys.Fs.read_text("scene/scene.json")?
+        let history_before = std.sys.Fs.read_text("scene/.history.json")?
+        std.sys.Stdio.Capture.clear_stdout()
+        let render_args = ["render-frame", "5", "--dir", "scene", "--out", "motion.png", "--width", "32", "--height", "32", "--ssaa", "1", "--shadows", "off", "--json"]
+        let first_code = dispatch(parse_args(args_of(render_args)))
+        assert first_code == 0u8
+        let first_response = std.sys.Stdio.Capture.stdout_text()?
+        let first_png = std.sys.Fs.read("motion.png")?
+        assert first_response.contains("\"frame\":5")
+        std.sys.Stdio.Capture.clear_stdout()
+        let second_code = dispatch(parse_args(args_of(render_args)))
+        assert second_code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == first_response
+        assert std.sys.Fs.read("motion.png")? == first_png
+        assert std.sys.Fs.read_text("scene/scene.json")? == scene_before
+        assert std.sys.Fs.read_text("scene/.history.json")? == history_before
+        std.sys.Stdio.Capture.clear_stdout()
+        let deleted = dispatch(parse_args(args_of(["keyframe", "delete", "box", "10", "--dir", "scene", "--json"])))
+        assert deleted == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"deleted\":true")
+        assert load_scene("scene", DEFAULT_MAX_TRIS)?.nodes[0].keyframes.len() == 1
+    }
+}
+
+test "group-e CLI errors are clean JSON and leave scene and history untouched" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"box\"}"), "scene", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("scene/scene.json")?
+        let history_before = std.sys.Fs.read_text("scene/.history.json")?
+        let missing = dispatch(parse_args(args_of(["keyframe", "set", "ghost", "0", "--dir", "scene", "--json"])))
+        assert missing == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("not_found")
+        std.sys.Stdio.Capture.clear_stdout()
+        let easing = dispatch(parse_args(args_of(["keyframe", "set", "box", "0", "--easing", "bounce", "--dir", "scene", "--json"])))
+        assert easing == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("invalid_params")
+        std.sys.Stdio.Capture.clear_stdout()
+        let frame = dispatch(parse_args(args_of(["keyframe", "set", "box", "-1", "--dir", "scene", "--json"])))
+        assert frame == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("frame must be a non-negative integer")
+        std.sys.Stdio.Capture.clear_stdout()
+        let transform = dispatch(parse_args(args_of(["keyframe", "set", "box", "0", "--pos=bad", "--dir", "scene", "--json"])))
+        assert transform == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("invalid_params")
+        std.sys.Stdio.Capture.clear_stdout()
+        let delete_missing = dispatch(parse_args(args_of(["keyframe", "delete", "box", "99", "--dir", "scene", "--json"])))
+        assert delete_missing == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("not_found")
+        std.sys.Stdio.Capture.clear_stdout()
+        let bad_render = dispatch(parse_args(args_of(["render-frame", "bad", "--dir", "scene", "--json"])))
+        assert bad_render == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("invalid_params")
+        assert std.sys.Fs.read_text("scene/scene.json")? == scene_before
+        assert std.sys.Fs.read_text("scene/.history.json")? == history_before
+    }
+}
+
+test "group-e RPC keyframes round trip undo redo and repeat render" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"box\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let first = handle_line(rpc_request("2", "keyframe_set", "{\"node\":\"box\",\"frame\":0,\"pos\":[0,0,0]}"), ".", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        let second = handle_line(rpc_request("3", "keyframe", "{\"action\":\"set\",\"node\":\"box\",\"frame\":10,\"transform\":{\"pos\":[10,0,0],\"rot\":[0,45,0]},\"easing\":\"smoothstep\",\"loop_mode\":\"pingpong\"}"), ".", DEFAULT_MAX_TRIS)
+        assert second.contains("\"ok\":true")
+        let listed = handle_line(rpc_request("4", "keyframe_list", "{\"node\":\"box\"}"), ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("\"frame\":10")
+        assert listed.contains("\"loop_mode\":\"pingpong\"")
+        let stored = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert stored.nodes[0].keyframes.len() == 2
+        assert scene_to_json(scene_from_json(scene_to_json(stored))?) == scene_to_json(stored)
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let undone = handle_line(rpc_request("5", "undo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert undone.contains("\"ok\":true")
+        assert load_scene(".", DEFAULT_MAX_TRIS)?.nodes[0].keyframes.len() == 1
+        let redone = handle_line(rpc_request("6", "redo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert redone.contains("\"ok\":true")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let request = rpc_request("7", "render_frame", "{\"frame\":5,\"out\":\"rpc-motion.png\",\"width\":32,\"height\":32,\"ssaa\":1,\"shadows\":false}")
+        let first_render = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert first_render.contains("\"ok\":true")
+        let first_png = std.sys.Fs.read("rpc-motion.png")?
+        let second_render = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert second_render == first_render
+        assert std.sys.Fs.read("rpc-motion.png")? == first_png
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+        let deleted = handle_line(rpc_request("8", "keyframe_delete", "{\"node\":\"box\",\"frame\":10}"), ".", DEFAULT_MAX_TRIS)
+        assert deleted.contains("\"deleted\":true")
+        assert load_scene(".", DEFAULT_MAX_TRIS)?.nodes[0].keyframes.len() == 1
+    }
+}
+
+test "group-e RPC animation errors leave scene and history byte-identical" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"box\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let cases = [
+            ("keyframe_set", "{\"node\":\"ghost\",\"frame\":0}", "not_found"),
+            ("keyframe_set", "{\"node\":\"box\",\"frame\":0,\"easing\":\"bounce\"}", "invalid_params"),
+            ("keyframe_set", "{\"node\":\"box\",\"frame\":0,\"loop\":\"repeat\"}", "invalid_params"),
+            ("keyframe_set", "{\"node\":\"box\",\"frame\":-1}", "invalid_params"),
+            ("keyframe_set", "{\"node\":\"box\",\"frame\":1.5}", "invalid_params"),
+            ("keyframe_set", "{\"node\":\"box\",\"frame\":0,\"pos\":\"bad\"}", "invalid_params"),
+            ("keyframe_delete", "{\"node\":\"box\",\"frame\":99}", "not_found"),
+            ("render_frame", "{\"frame\":\"bad\"}", "invalid_params")
+        ]
+        for i in 0..cases.len() {
+            let response = handle_line(rpc_request("2", cases[i].0, cases[i].1), ".", DEFAULT_MAX_TRIS)
+            assert response.contains("\"ok\":false")
+            assert response.contains(cases[i].2)
+            assert std.sys.Fs.read_text("scene.json")? == scene_before
+            assert std.sys.Fs.read_text(".history.json")? == history_before
+        }
+    }
+}
