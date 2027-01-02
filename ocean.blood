@@ -1,0 +1,262 @@
+namespace blender
+
+pub const OCEAN_MAX_RESOLUTION: u64 = 64
+pub const OCEAN_FPS: f64 = 24.0
+
+pub struct OceanSettings {
+    pub name: str
+    pub size: f64
+    pub resolution: u64
+    pub amplitude: f64
+    pub choppiness: f64
+    pub wind_speed: f64
+    pub wind_direction: f64
+    pub level: f64
+    pub seed: u64
+    pub color: str
+    pub metallic: f64
+    pub roughness: f64
+    pub emission: f64
+    pub transmission: f64
+    pub material: str
+}
+
+fn ocean_invalid(message: str) -> WaveError {
+    wave_invalid(message)
+}
+
+@overflow(wrap)
+fn ocean_random(state: u64) -> (u64, u64) {
+    let current = state
+    current ^= current >> 12
+    current ^= current << 25
+    current ^= current >> 27
+    let value = current * 2685821657736338717u64
+    (current, value)
+}
+
+fn ocean_unit(value: u64) -> f64 {
+    let next = ocean_random(value)
+    (next.1 >> 11).to_f64() / 9007199254740992.0
+}
+
+pub fn ocean_settings(name: str, data: std.json.Value) -> OceanSettings fails { WaveError } {
+    if !data.is_object() {
+        fail ocean_invalid("ocean data must be an object")
+    }
+    let size = wave_number(data, "size", 12.0)?
+    let resolution = wave_u64(data, "resolution", 24)?
+    let amplitude = wave_number(data, "amplitude", 0.35)?
+    let choppiness = wave_number(data, "choppiness", 0.6)?
+    let wind_speed = wave_number(data, "wind_speed", 1.0)?
+    let wind_direction = wave_number(data, "wind_direction", 45.0)?
+    let level = wave_number(data, "level", 0.0)?
+    let seed = wave_u64(data, "seed", 1)?
+    let color = wave_string(data, "color", "#1f6f8b")?
+    let metallic = wave_number(data, "metallic", 0.25)?
+    let roughness = wave_number(data, "roughness", 0.18)?
+    let emission = wave_number(data, "emission", 0.03)?
+    let transmission = wave_number(data, "transmission", 0.25)?
+    if size <= 0.0 || size > 100.0 {
+        fail ocean_invalid("ocean size must be greater than 0 and at most 100")
+    }
+    if resolution == 0 || resolution > OCEAN_MAX_RESOLUTION {
+        fail ocean_invalid("ocean resolution must be between 1 and $OCEAN_MAX_RESOLUTION")
+    }
+    if amplitude < 0.0 || amplitude > 5.0 {
+        fail ocean_invalid("ocean amplitude must be between 0 and 5")
+    }
+    if choppiness < 0.0 || choppiness > 2.0 {
+        fail ocean_invalid("ocean choppiness must be between 0 and 2")
+    }
+    if wind_speed < 0.0 || wind_speed > 20.0 {
+        fail ocean_invalid("ocean wind_speed must be between 0 and 20")
+    }
+    if wind_direction < 0.0 || wind_direction > 360.0 {
+        fail ocean_invalid("ocean wind_direction must be between 0 and 360 degrees")
+    }
+    if level < -10.0 || level > 10.0 {
+        fail ocean_invalid("ocean level must be between -10 and 10")
+    }
+    if metallic < 0.0 || metallic > 1.0 || roughness < 0.0 || roughness > 1.0 {
+        fail ocean_invalid("ocean metallic and roughness must be between 0 and 1")
+    }
+    if emission < 0.0 || emission > 4.0 {
+        fail ocean_invalid("ocean emission must be between 0 and 4")
+    }
+    if transmission < 0.0 || transmission > 1.0 {
+        fail ocean_invalid("ocean transmission must be between 0 and 1")
+    }
+    let color_id = color_to_id(color) catch {
+        _ => fail ocean_invalid("ocean color must use #rrggbb or rrggbb"),
+    }
+    let material = "${name}__material"
+    OceanSettings {
+        name: name.clone()
+        size
+        resolution
+        amplitude
+        choppiness
+        wind_speed
+        wind_direction
+        level
+        seed
+        color: id_to_color(color_id)
+        metallic
+        roughness
+        emission
+        transmission
+        material
+    }
+}
+
+fn ocean_canonical(settings: OceanSettings) -> std.json.Value fails { WaveError } {
+    let size = format_f64(settings.size)
+    let resolution = settings.resolution
+    let amplitude = format_f64(settings.amplitude)
+    let choppiness = format_f64(settings.choppiness)
+    let wind_speed = format_f64(settings.wind_speed)
+    let wind_direction = format_f64(settings.wind_direction)
+    let level = format_f64(settings.level)
+    let seed = settings.seed
+    let color = settings.color
+    let metallic = format_f64(settings.metallic)
+    let roughness = format_f64(settings.roughness)
+    let emission = format_f64(settings.emission)
+    let transmission = format_f64(settings.transmission)
+    wave_json_value("{\"size\":$size,\"resolution\":$resolution,\"amplitude\":$amplitude,\"choppiness\":$choppiness,\"wind_speed\":$wind_speed,\"wind_direction\":$wind_direction,\"level\":$level,\"seed\":$seed,\"color\":\"$color\",\"metallic\":$metallic,\"roughness\":$roughness,\"emission\":$emission,\"transmission\":$transmission}")?
+}
+
+fn ocean_material(settings: OceanSettings) -> Material {
+    Material {
+        name: settings.material.clone()
+        base_color: settings.color.clone()
+        metallic: settings.metallic
+        roughness: settings.roughness
+        emission: settings.emission
+        alpha: 1.0
+        transmission: settings.transmission
+        ior: 1.333
+        thickness: 0.5
+    }
+}
+
+fn ocean_install_node(move s: Scene, node: Node) -> Scene fails { WaveError } {
+    if s.find(node.name.clone()) is .Some(index) {
+        let previous = s.nodes[index].mesh.triangle_count()
+        let wanted = s.total_tris() - previous + node.mesh.triangle_count()
+        if wanted > s.max_tris {
+            fail WaveError.BudgetExceeded { wanted, cap: s.max_tris }
+        }
+        s.nodes[index] = node.clone()
+        return s
+    }
+    let wanted = s.total_tris() + node.mesh.triangle_count()
+    if wanted > s.max_tris {
+        fail WaveError.BudgetExceeded { wanted, cap: s.max_tris }
+    }
+    let _ = s.nodes.push(move node.clone())
+    s
+}
+
+pub fn ocean_build_node(s: Scene, settings: OceanSettings, frame: u64) -> Node fails { WaveError } {
+    let side = settings.resolution + 1u64
+    let projected = 2u64 * settings.resolution * settings.resolution
+    if projected > s.max_tris {
+        fail WaveError.BudgetExceeded { wanted: projected, cap: s.max_tris }
+    }
+    let mesh = IndexedMesh.empty()
+    let seconds = frame.to_f64() / OCEAN_FPS
+    let seed_phase = ocean_unit(settings.seed) * std.f64.TAU
+    let directions = [0.0f64, 1.1, 2.3, 3.7]
+    let frequencies = [0.55f64, 0.9, 1.4, 2.1]
+    for row in 0..side {
+        let v = row.to_f64() / settings.resolution.to_f64()
+        let base_z = (v - 0.5) * settings.size
+        for column in 0..side {
+            let u = column.to_f64() / settings.resolution.to_f64()
+            let base_x = (u - 0.5) * settings.size
+            let x = base_x
+            let z = base_z
+            let y = settings.level
+            for wave in 0..4u64 {
+                let angle = settings.wind_direction * std.f64.PI / 180.0 + directions[wave] + seed_phase
+                let dx = std.f64.cos(angle)
+                let dz = std.f64.sin(angle)
+                let frequency = frequencies[wave]
+                let phase = (base_x * dx + base_z * dz) * frequency + seconds * settings.wind_speed * frequency + seed_phase + wave.to_f64()
+                let wave_height = settings.amplitude * 0.25 * std.f64.sin(phase)
+                y += wave_height
+                x += dx * std.f64.cos(phase) * settings.choppiness * settings.amplitude * 0.02
+                z += dz * std.f64.cos(phase) * settings.choppiness * settings.amplitude * 0.02
+            }
+            let _ = mesh.positions.push(Vec3 { x, y, z })
+            let _ = mesh.normals.push(Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+            let _ = mesh.uvs.push(Vec3 { x: u, y: v, z: 0.0 })
+        }
+    }
+    for row in 0..settings.resolution {
+        for column in 0..settings.resolution {
+            let a = (row * side + column).to_u32()
+            let b = a + 1u32
+            let c = ((row + 1u64) * side + column).to_u32()
+            let d = c + 1u32
+            let _ = mesh.triangles.push(Triangle { a: a, b: c, c: b })
+            let _ = mesh.triangles.push(Triangle { a: b, b: c, c: d })
+        }
+    }
+    mesh.recompute_normals()
+    mesh.validate() catch {
+        _ => fail ocean_invalid("ocean generated an invalid wave grid")
+    }
+    Node {
+        name: settings.name.clone()
+        parent: .None
+        transform: Transform {
+            pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        }
+        mesh
+        material: .Some(settings.material.clone())
+        generated: true
+    }
+}
+
+pub fn ocean_regenerate(move s: Scene, name: str, data: std.json.Value, frame: u64) -> Scene fails { WaveError } {
+    let settings = ocean_settings(name, data)?
+    if s.find_material(settings.material).is_none() {
+        fail WaveError.NotFound { message: "ocean material '${settings.material}' was not found" }
+    }
+    let node = ocean_build_node(s, settings, frame)?
+    ocean_install_node(move s, node)?
+}
+
+pub fn ocean_set(move s: Scene, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
+    wave_validate_name(name)?
+    let settings = ocean_settings(name.clone(), data)?
+    let canonical = ocean_canonical(settings.clone())?
+    let replacing = wave_find(s, "ocean", name.clone()).is_some()
+    if s.find_material(settings.material) is .Some(index) {
+        if !replacing {
+            fail ocean_invalid("ocean material '${settings.material}' already exists")
+        }
+        s.materials[index] = ocean_material(settings.clone())
+    } else {
+        let _ = s.materials.push(move ocean_material(settings.clone()))
+    }
+    let node = ocean_build_node(s, settings, 0)?
+    let updated = ocean_install_node(move s, node)?
+    let extension = WaveExtension { feature: "ocean", name: name.clone(), data: canonical }
+    let updated = wave_upsert(move updated, extension.clone())?
+    WaveOutcome { scene: updated, result: std.json.encode(extension), changed: true }
+}
+
+pub fn ocean_remove_node(move s: Scene, name: str) -> Scene fails { WaveError } {
+    if s.find(name) is .Some(index) {
+        let _ = s.nodes.remove(index) catch {
+            _ => fail WaveError.NotFound { message: "could not remove ocean node '$name'" }
+        }
+    }
+    s
+}

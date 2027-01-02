@@ -976,9 +976,9 @@ server.registerTool(
   "scene_wave",
   {
     title: "Deterministic Feature Wave",
-    description: "Set, list, or delete a versioned scene extension. Supports deterministic screen-space fog and seeded surface-rooted hair/fur tube strands; additional features use the same atomic CLI/RPC/MCP route.",
+    description: "Set, list, or delete a versioned scene extension. Supports deterministic screen-space fog, seeded hair/fur strands, and frame-evaluated ocean wave grids; additional features use the same atomic CLI/RPC/MCP route.",
     inputSchema: {
-      feature: z.enum(["fog", "hair"]),
+      feature: z.enum(["fog", "hair", "ocean"]),
       action: z.enum(["set", "list", "delete"]).default("list"),
       name: z.string().optional(),
       data: z.record(z.any()).optional(),

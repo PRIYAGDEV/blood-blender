@@ -3,7 +3,7 @@ name: blood-blender
 description: Open the live Blood Blender 3D Studio side-pane viewport and build, inspect, light, animate, import, export, or render deterministic 3D scenes via the blood-blender_studio MCP server. Use when the user invokes /blood-blender or asks to model/preview/inspect 3D scenes in Blood Blender.
 ---
 
-# Blood Blender Studio (v0.4.0)
+# Blood Blender Studio (v0.5.0)
 
 Drive deterministic headless 3D scenes through the `blood-blender_studio` MCP server. Only `open_viewport` opens the side-pane tab — all other scene tools update state quietly without opening extra tabs.
 
@@ -36,7 +36,7 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 - `scene_rig` — `set` bones, `skin` vertex weights, `pose` bone keyframes, or `ik` deterministic two-bone IK; supports parented FK and normalized multi-weight skinning
 - `scene_particle` — `set`, `list`, or `delete` a seeded emitter (`kind: point|sphere|box|surface`, `count`, `lifetime`, `velocity`, `gravity`, `size_min`/`size_max`, `materials`, `seed`); particles render as instanced spheres
 - `scene_physics` — `body` configures fixed-24-fps semi-implicit Euler point-body ground physics (`mass`, `velocity`, `angular_velocity`, `gravity`, `restitution`, `fixed`); `cloth` configures deterministic Verlet cloth (`pinned`, `gravity`, `damping`, `stiffness`); `bake` writes inclusive `start..end` rigid-body transforms to linear keyframes and removes the live body to prevent double evaluation
-- `scene_wave` — atomic feature-extension `set`/`list`/`delete`; `feature: "fog"` accepts `{ density: 0..4, start, end, anisotropy: -1..1, color }` for deterministic screen-space fog, and `feature: "hair"` accepts `{ target, count: 1..256, length, radius, bend, segments: 1..16, sides: 3..8, seed, material? }` for seeded solid strand tubes. Hair configs persist compactly and regenerate at load/render; fog is not depth-buffered participating media and hair is not a dynamics solver
+- `scene_wave` — atomic feature-extension `set`/`list`/`delete`; `feature: "fog"` accepts `{ density: 0..4, start, end, anisotropy: -1..1, color }` for deterministic screen-space fog, `feature: "hair"` accepts `{ target, count: 1..256, length, radius, bend, segments: 1..16, sides: 3..8, seed, material? }` for seeded solid strand tubes, and `feature: "ocean"` accepts `{ size, resolution: 1..64, amplitude, choppiness, wind_speed, wind_direction, level, seed, color, metallic, roughness, emission, transmission }` for frame-evaluated wave grids. Generated geometry persists compactly and regenerates at load/render; fog is not participating media, hair is not dynamics, and ocean is not CFD
 
 ### Files & Snapshots
 - `scene_import` — import OBJ, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian BLEND classic `MVert`/`MLoop`/`MPoly` meshes (`{ path, name?, format?: obj|fbx|usd|usda|blend, dir? }`); binary FBX/USDC, compressed/big-endian BLEND, and newer attribute-only meshes return clean errors

@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 439 tests
+   blood test      # 446 tests
    blood build     # produces blender.exe
    ```
 
@@ -73,6 +73,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe particle set sparks --kind surface --target cube1 --count 64 --lifetime 48 --velocity 0,1.2,0 --gravity on --size_min 0.04 --size_max 0.12 --seed 42 --dir . --json
 .\blender.exe wave fog set --name main --density 1.1 --start 0 --end 1.2 --anisotropy 0.35 --color '#8ea9c2' --dir . --json
 .\blender.exe wave hair set --name fur --target cube1 --count 96 --length 0.75 --radius 0.018 --bend 0.45 --segments 5 --sides 4 --seed 42 --dir . --json
+.\blender.exe wave ocean set --name ocean --size 12 --resolution 32 --amplitude 0.35 --choppiness 0.8 --wind_speed 1.4 --wind_direction 45 --seed 42 --dir . --json
 .\blender.exe physics body cube1 --mass 2 --velocity 0.8,-1.5,0 --angular_velocity 0,0,35 --gravity on --restitution 0.55 --dir . --json
 .\blender.exe physics cloth cube1 --pinned 0,1,2 --gravity on --damping 0.96 --stiffness 0.65 --dir . --json
 .\blender.exe physics bake cube1 --start 0 --end 48 --dir . --json
@@ -527,6 +528,26 @@ MCP uses `scene_wave` with `feature: "hair"` and the same `data`. Generated node
 
 This 640×420 SSAA 2 perspective ACES render compares 96 seeded strands on the left sphere with an ungaired sphere on the right. Two fresh CLI/RPC workflows and a repeat render produced byte-identical compact scene JSON and PNG. PNG SHA-256: `4486b93d300821672f245c3f7bcc191a32f205be32f31f23b0dbc1d9aaf91eaf`; scene SHA-256: `9c11e37f5ae5b2a8197dd1223f523d04fdec54e3926312d3e0d7f295a4a46b30`. The reproducible input is [proof/milestone-11-hair.scene.json](proof/milestone-11-hair.scene.json). Blood checks pass with 439/439 tests; MCP unit tests pass 11/11, and the hair MCP integration verifies 512 triangles in its smaller fixture, compact persistence, deterministic renders and atomic errors.
 
+## Deterministic ocean and water surfaces
+
+`wave ocean set` creates a frame-evaluated water grid and its reusable `<name>__material`. Controls are `size` (0..100), `resolution` (1..64), `amplitude` (0..5), `choppiness` (0..2), `wind_speed` (0..20), `wind_direction` (0..360 degrees), `level` (-10..10), `seed`, `color`, `metallic`, `roughness`, `emission`, and `transmission`. Four fixed-order directional sine components use seeded phase offsets and a fixed 24 fps time base; choppiness displaces grid X/Z as well as Y.
+
+```powershell
+.\blender.exe wave ocean set --name ocean --size 12 --resolution 32 --amplitude 0.35 --choppiness 0.8 --wind_speed 1.4 --wind_direction 45 --seed 42 --dir . --json
+.\blender.exe render-frame 12 --out ocean.png --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"wave","params":{"feature":"ocean","action":"set","name":"ocean","data":{"size":12,"resolution":32,"amplitude":0.35,"choppiness":0.8,"wind_speed":1.4,"wind_direction":45,"seed":42}}}' | .\blender.exe serve --dir .
+```
+
+MCP uses `scene_wave` with `feature: "ocean"`; `scene_render_frame` evaluates the requested frame. The grid is runtime-only and regenerated on load/render, while scene.json keeps only the compact extension and water material. A resolution of N produces exactly `(N+1)^2` vertices and `2*N^2` triangles. Invalid ranges, material conflicts and budget overflows are atomic JSON errors. Delete removes the runtime node and extension; the named material remains reusable.
+
+**Limit:** this is a deterministic directional-wave surface, not a computational-fluid-dynamics ocean, spray simulator, or conservative water-volume solver.
+
+### Milestone 12 proof
+
+![Deterministic ocean proof](proof/milestone-12-ocean.png)
+
+This 640×420 SSAA 2 perspective ACES frame-12 render shows a 32-division wave grid around a buoy and marker. Two fresh CLI/RPC workflows and a repeat frame produced byte-identical compact scene JSON and PNG. PNG SHA-256: `890932f881c366d49d687ff7abd3f1576c8c05c5aa42f22de6b96c51705935d3`; scene SHA-256: `8c9450663c43f9f571884f83b1dc989ec660cefc7f8c7de38cbddd8756b50f93`. The reproducible input is [proof/milestone-12-ocean.scene.json](proof/milestone-12-ocean.scene.json). Blood checks pass with 446/446 tests; MCP unit tests pass 11/11, and the ocean MCP integration verifies compact persistence, 128 triangles in its fixture, animated frames, deterministic repeats and atomic errors.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -539,7 +560,7 @@ This 640×420 SSAA 2 perspective ACES render compares 96 seeded strands on the l
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
 | `physics body\|cloth\|bake <node>` | Configure fixed-step rigid bodies or pinned cloth, or bake a rigid body to linear transform keyframes |
-| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently deterministic screen-space `fog` and seeded surface-rooted `hair`/`fur` tube strands |
+| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently deterministic screen-space `fog`, seeded `hair`/`fur`, and frame-evaluated `ocean` wave grids |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
@@ -616,6 +637,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 
 - Fog is a normalized screen-space approximation, not depth-buffered participating media with light scattering.
 - Hair/fur uses capped deterministic tube strands, not groomed curves or hair dynamics.
+- Ocean is a four-component directional-wave surface, not CFD, spray, or a conservative water-volume solver.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
