@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 556 tests
+   blood test      # 558 tests
    blood build     # produces blender.exe
    ```
 
@@ -667,7 +667,7 @@ This 640×420 SSAA 2 perspective ACES render compares a 64×64 seeded two-color 
 
 ## Deterministic sculpting brushes
 
-`wave sculpt set` applies one named stroke immediately to a target mesh and stores its parameters plus affected-vertex count as a stroke record. Brushes are `draw` (along a supplied normal), `inflate` (along vertex normals), `smooth` (fixed-order Laplacian neighbors), `flatten` (onto a plane), and `pinch` (toward the brush center). Controls are `target`, `brush`, `center`, `radius` (0..100), `strength` (-2..2), and `normal`.
+`wave sculpt set` applies one named stroke immediately to a target mesh and stores its parameters plus affected-vertex count as a stroke record. Brushes are `draw` (along a supplied normal), `inflate` (along vertex normals), `smooth` (fixed-order Laplacian neighbors), `flatten` (onto a plane), `pinch` (toward the brush center), and `crease` (a signed radial ridge/valley profile along the supplied normal). Controls are `target`, `brush`, `center`, `radius` (0..100), `strength` (-2..2), `normal`, and `falloff` (`smoothstep`, `linear`, or `constant`; default `smoothstep`).
 
 ```powershell
 .\blender.exe wave sculpt set --name inflate --target sphere --brush inflate --center 0,1,0 --radius 0.75 --strength 0.45 --dir . --json
@@ -675,7 +675,7 @@ This 640×420 SSAA 2 perspective ACES render compares a 64×64 seeded two-color 
 '{"jsonrpc":"2.0","id":1,"method":"wave","params":{"feature":"sculpt","action":"set","name":"stroke","data":{"target":"sphere","brush":"inflate","center":[0,1,0],"radius":0.75,"strength":0.35}}}' | .\blender.exe serve --dir .
 ```
 
-MCP uses `scene_wave` with `feature: "sculpt"`. Strokes use smooth radial falloff and compute all output positions from the original mesh in fixed vertex order. The edited mesh persists, but loading, inspecting, or rendering never reapplies the stroke. Duplicate stroke names, missing targets, empty radii, invalid normals/ranges, and invalid output meshes are atomic JSON errors. Delete removes only the stroke record; undo/redo remains the way to revert the mesh edit.
+MCP uses `scene_wave` with `feature: "sculpt"`. Strokes use the selected radial falloff and compute all output positions from the original mesh in fixed vertex order. Omitting `falloff` preserves the original smoothstep behavior and old stroke records remain valid. The edited mesh persists, but loading, inspecting, or rendering never reapplies the stroke. Duplicate stroke names, missing targets, empty radii, invalid normals/ranges/falloff, and invalid output meshes are atomic JSON errors. Delete removes only the stroke record; undo/redo remains the way to revert the mesh edit.
 
 **Limit:** these are deterministic vertex brushes, not dynamic-topology sculpting, multiresolution displacement, or paint-based mask systems.
 
@@ -918,6 +918,12 @@ This 512×384 fixed-seed path-traced render shows two cubes imported from [glTF]
 ![Deterministic weld, hole filling, and UV projection proof](proof/milestone-28-mesh-cleanup.png)
 
 This 512×384 fixed-seed path-traced render shows an orange cube welded from a [near-duplicate OBJ](proof/milestone-28-duplicate.obj) and a blue cube closed from an [open-cube OBJ](proof/milestone-28-open-cube.obj), with planar and spherical UV projections. Two fresh CLI workflows produced byte-identical inputs, scene, history, [OBJ export](proof/milestone-28-scene.obj), and PNGs; a repeat render also matched. Render SHA-256: `44c315a092dc0a02f9fbcba78f778cb940de954341a024bde359f8712bd48bce`; scene SHA-256: `b3b6726d5ff48742c88bf319b6a979a36c311acb1d128e2c28d2089ec9b9414f`; OBJ SHA-256: `9314156cfcbdcb9d0bfd5b1fd6d42effe6e761241502b43cc08b524f5da68f7f`. The reproducible final input is [proof/milestone-28-mesh-cleanup.scene.json](proof/milestone-28-mesh-cleanup.scene.json), and all comparisons are recorded in [the verification manifest](proof/milestone-28-verification.json). Blood checks pass with 556/556 tests; MCP unit tests pass 14/14, and the mesh-cleanup integration verifies two independent workflows, epsilon forwarding, hole filling, UV projection, deterministic exports/renders, and atomic errors.
+
+### Milestone 29 proof
+
+![Deterministic crease sculpt brush proof](proof/milestone-29-sculpt-crease.png)
+
+This 512×384 fixed-seed path-traced render compares an untouched orange sphere with a blue sphere edited by the `crease` brush using linear falloff. Two fresh CLI workflows produced byte-identical scene, history, [OBJ](proof/milestone-29-sculpt-crease.obj), and PNG artifacts; a repeat render and an invalid-falloff atomicity check also passed. Render SHA-256: `3c962ffd4925c8c30876cb23e939c3c37dc6f24cd827ec7a4b30ab004115b1c6`; scene SHA-256: `6796c430c6c74d6758b0280bee4851f5cb3dec22f2747043f89ff6da032d5d40`. The reproducible input is [proof/milestone-29-sculpt-crease.scene.json](proof/milestone-29-sculpt-crease.scene.json), with comparisons in [the verification manifest](proof/milestone-29-verification.json). Blood checks pass with 558/558 tests, and the crease MCP integration verifies two independent workflows, exact bytes, and atomic errors.
 
 ## Verbs
 

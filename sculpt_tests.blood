@@ -133,3 +133,42 @@ test "sculpt JSON-RPC applies once lists and rejects atomically" {
         assert std.sys.Fs.read_text(scene_path("."))? == first
     }
 }
+
+test "sculpt crease and selectable falloff are deterministic and backward compatible" {
+    let smooth = sculpt_parse(sculpt_test_data("{\"target\":\"mesh\",\"brush\":\"draw\",\"center\":[0,0,0],\"radius\":4,\"strength\":0.5,\"normal\":[0,0,1]}")?)?
+    assert smooth.falloff == "smoothstep"
+    let linear = sculpt_parse(sculpt_test_data("{\"target\":\"mesh\",\"brush\":\"draw\",\"center\":[0,0,0],\"radius\":4,\"strength\":0.5,\"falloff\":\"linear\",\"normal\":[0,0,1]}")?)?
+    let constant = sculpt_parse(sculpt_test_data("{\"target\":\"mesh\",\"brush\":\"draw\",\"center\":[0,0,0],\"radius\":4,\"strength\":0.5,\"falloff\":\"constant\",\"normal\":[0,0,1]}")?)?
+    let smooth_result = sculpt_apply(sculpt_test_mesh(), smooth)?
+    let linear_result = sculpt_apply(sculpt_test_mesh(), linear)?
+    let constant_result = sculpt_apply(sculpt_test_mesh(), constant)?
+    assert approx(smooth_result.0.positions[1].z, 0.421875, 0.000000001)
+    assert approx(linear_result.0.positions[1].z, 0.375, 0.000000001)
+    assert approx(constant_result.0.positions[1].z, 0.5, 0.000000001)
+    let crease = sculpt_parse(sculpt_test_data("{\"target\":\"mesh\",\"brush\":\"crease\",\"center\":[0,0,0],\"radius\":2,\"strength\":0.5,\"falloff\":\"linear\",\"normal\":[0,0,1]}")?)?
+    let first = sculpt_apply(sculpt_test_mesh(), crease.clone())?
+    let second = sculpt_apply(sculpt_test_mesh(), crease)?
+    assert first.1 == 3u64
+    assert approx(first.0.positions[0].z, 0.5, 0.000000001)
+    assert approx(first.0.positions[1].z, 0.0, 0.000000001)
+    assert sculpt_test_same_mesh(first.0, second.0)
+    let invalid: Option<SculptStroke> = try { sculpt_parse(sculpt_test_data("{\"target\":\"mesh\",\"falloff\":\"bogus\"}")?)? }
+    assert invalid.is_none()
+}
+
+test "sculpt crease RPC persists falloff and rejects invalid data atomically" {
+    provide { std.sys.MemFs } {
+        let add = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"add\",\"params\":{\"kind\":\"sphere\",\"name\":\"sphere\"}}", ".", DEFAULT_MAX_TRIS)
+        assert add.contains("\"ok\":true")
+        let set = handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wave\",\"params\":{\"feature\":\"sculpt\",\"action\":\"set\",\"name\":\"crease\",\"data\":{\"target\":\"sphere\",\"brush\":\"crease\",\"center\":[0,1,0],\"radius\":0.75,\"strength\":0.35,\"falloff\":\"linear\",\"normal\":[0,1,0]}}}", ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        assert set.contains("\"falloff\":\"linear\"")
+        let before = std.sys.Fs.read_text(scene_path("."))?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let rejected = handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"wave\",\"params\":{\"feature\":\"sculpt\",\"action\":\"set\",\"name\":\"bad\",\"data\":{\"target\":\"sphere\",\"brush\":\"crease\",\"falloff\":\"bogus\"}}}", ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false")
+        assert rejected.contains("falloff")
+        assert std.sys.Fs.read_text(scene_path("."))? == before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+    }
+}

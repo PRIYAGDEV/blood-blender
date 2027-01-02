@@ -6,6 +6,7 @@ pub struct SculptStroke {
     pub center: Vec3
     pub radius: f64
     pub strength: f64
+    pub falloff: str
     pub normal: Vec3
 }
 
@@ -22,12 +23,16 @@ pub fn sculpt_parse(data: std.json.Value) -> SculptStroke fails { WaveError } {
     let center = wave_vec3(data, "center", Vec3 { x: 0.0, y: 0.0, z: 0.0 })?
     let radius = wave_number(data, "radius", 0.5)?
     let strength = wave_number(data, "strength", 0.1)?
+    let falloff = wave_string(data, "falloff", "smoothstep")?
     let normal = wave_vec3(data, "normal", Vec3 { x: 0.0, y: 1.0, z: 0.0 })?.normalized()
     if target.is_empty() {
         fail sculpt_invalid("sculpt target is required")
     }
-    if brush != "draw" && brush != "inflate" && brush != "smooth" && brush != "flatten" && brush != "pinch" {
-        fail sculpt_invalid("sculpt brush must be draw, inflate, smooth, flatten or pinch")
+    if brush != "draw" && brush != "inflate" && brush != "smooth" && brush != "flatten" && brush != "pinch" && brush != "crease" {
+        fail sculpt_invalid("sculpt brush must be draw, inflate, smooth, flatten, pinch or crease")
+    }
+    if falloff != "smoothstep" && falloff != "linear" && falloff != "constant" {
+        fail sculpt_invalid("sculpt falloff must be smoothstep, linear or constant")
     }
     if radius <= 0.0 || radius > 100.0 {
         fail sculpt_invalid("sculpt radius must be greater than 0 and at most 100")
@@ -38,11 +43,17 @@ pub fn sculpt_parse(data: std.json.Value) -> SculptStroke fails { WaveError } {
     if normal.length() <= 1e-12 {
         fail sculpt_invalid("sculpt normal must be non-zero")
     }
-    SculptStroke { target, brush, center, radius, strength, normal }
+    SculptStroke { target, brush, center, radius, strength, falloff, normal }
 }
 
-fn sculpt_falloff(distance: f64, radius: f64) -> f64 {
+fn sculpt_falloff(distance: f64, radius: f64, kind: str) -> f64 {
     let t = std.f64.clamp(1.0 - distance / radius, 0.0, 1.0)
+    if kind == "linear" {
+        return t
+    }
+    if kind == "constant" {
+        return 1.0
+    }
     t * t * (3.0 - 2.0 * t)
 }
 
@@ -77,7 +88,7 @@ pub fn sculpt_apply(mesh: IndexedMesh, stroke: SculptStroke) -> (IndexedMesh, u6
             continue
         }
         affected += 1u64
-        let falloff = sculpt_falloff(distance, stroke.radius)
+        let falloff = sculpt_falloff(distance, stroke.radius, stroke.falloff)
         let amount = stroke.strength * falloff
         let next = if stroke.brush == "draw" {
             position.add(stroke.normal.scale(amount))
@@ -94,6 +105,10 @@ pub fn sculpt_apply(mesh: IndexedMesh, stroke: SculptStroke) -> (IndexedMesh, u6
         } else if stroke.brush == "flatten" {
             let distance_to_plane = position.sub(stroke.center).dot(stroke.normal)
             position.sub(stroke.normal.scale(distance_to_plane * amount))
+        } else if stroke.brush == "crease" {
+            let t = std.f64.clamp(distance / stroke.radius, 0.0, 1.0)
+            let profile = (1.0 - 2.0 * t) * (1.0 - t)
+            position.add(stroke.normal.scale(amount * profile))
         } else {
             let amount = std.f64.clamp(amount * 0.25, -1.0, 1.0)
             position.scale(1.0 - amount).add(stroke.center.scale(amount))
@@ -131,7 +146,8 @@ fn sculpt_canonical(stroke: SculptStroke, affected: u64) -> std.json.Value fails
     push_json_vec3(mut normal, stroke.normal)
     let radius = format_f64(stroke.radius)
     let strength = format_f64(stroke.strength)
-    wave_json_value("{\"target\":\"$target\",\"brush\":\"$brush\",\"center\":$center,\"radius\":$radius,\"strength\":$strength,\"normal\":$normal,\"affected\":$affected}")?
+    let falloff = json_escape(stroke.falloff)
+    wave_json_value("{\"target\":\"$target\",\"brush\":\"$brush\",\"center\":$center,\"radius\":$radius,\"strength\":$strength,\"falloff\":\"$falloff\",\"normal\":$normal,\"affected\":$affected}")?
 }
 
 pub fn sculpt_set(move s: Scene, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
