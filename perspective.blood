@@ -163,6 +163,13 @@ pub struct ViewBasis {
     pub far: f64
     pub width: f64
     pub height: f64
+    /// Depth range the depth tint is stretched across. This is the *scene's*
+    /// visible depth span, not the clip planes: near/far are chosen for clipping
+    /// and are usually far wider than any scene, which would flatten the tint to
+    /// a single shade. Defaults to the clip planes so a basis built without a
+    /// scene still behaves sensibly.
+    pub tint_near: f64
+    pub tint_far: f64
 }
 
 pub fn check_perspective(camera: PerspectiveCamera) -> () fails { CameraError } {
@@ -218,6 +225,10 @@ pub fn PerspectiveCamera.basis(camera: PerspectiveCamera, width: u32, height: u3
         far: camera.far
         width: width.to_f64()
         height: height.to_f64()
+        // Until `fit_depth_tint` runs the clip planes stand in, which keeps a
+        // basis used on its own (projections in tests) well defined.
+        tint_near: camera.near
+        tint_far: camera.far
     }
 }
 
@@ -243,14 +254,42 @@ pub fn ViewBasis.project(b: ViewBasis, p: Vec3) -> ScreenPoint {
     }
 }
 
-/// Depth tint coordinate: 0 at the near plane, 1 at the far plane, so the
-/// existing depth tint still reads sensibly under perspective.
+/// Depth tint coordinate: 0 at the tint near end, 1 at the tint far end.
+///
+/// The range comes from `tint_near`/`tint_far`, which `render_perspective` sets
+/// to the scene's actual depth span. Using the clip planes here instead would
+/// squash a normal scene into a fraction of the range and render it as a single
+/// flat shade, because near/far are usually hundreds of metres apart.
 pub fn ViewBasis.depth_fraction(b: ViewBasis, depth: f64) -> f64 {
-    let extent = b.far - b.near
+    let extent = b.tint_far - b.tint_near
     if extent > 0.0 {
-        std.f64.clamp((depth - b.near) / extent, 0.0, 1.0)
+        std.f64.clamp((depth - b.tint_near) / extent, 0.0, 1.0)
     } else {
         0.5
+    }
+}
+
+/// Stretch the depth tint across a scene's visible depth span.
+///
+/// `min_depth`/`max_depth` are the nearest and farthest view depths of the scene
+/// AABB. A degenerate span (a single flat surface) is nudged so the tint still
+/// resolves instead of dividing by zero, and the range never starts behind the
+/// near plane.
+pub fn ViewBasis.fit_depth_tint(b: ViewBasis, min_depth: f64, max_depth: f64) -> ViewBasis {
+    let lo = std.f64.max(min_depth, b.near)
+    let hi = std.f64.max(max_depth, lo + 1e-6)
+    ViewBasis {
+        eye: b.eye
+        right: b.right
+        up: b.up
+        forward: b.forward
+        fov_deg: b.fov_deg
+        near: b.near
+        far: b.far
+        width: b.width
+        height: b.height
+        tint_near: lo
+        tint_far: hi
     }
 }
 

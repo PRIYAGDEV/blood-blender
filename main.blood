@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op import light inspect snapshot rollback keyframe render render-frame export serve"
+const VERBS: str = "new add op import light inspect snapshot rollback keyframe render render-frame export serve proof-scene"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -744,6 +744,27 @@ pub fn render_options_json(options: RenderOptions) -> str {
     "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"exposure\":$exposure,\"shadow_bias\":$bias,\"tone_map\":\"$tone\",\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"legacy_lighting\":$legacy}"
 }
 
+/// Write the sci-fi control-room proof scene.
+///
+/// This exists so the proof render can be reproduced exactly: the scene is code,
+/// not a checked-in blob, and `--out` lets the verifier put it anywhere.
+fn run_proof_scene(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out = cli.opts.get("out") ?? "scene.json"
+    let built: Option<Scene> = try { build_control_room()? }
+    let s = built ?? {
+        return fail_with(.InvalidScene, "could not build the control room scene", cli.json, "null")
+    }
+    make_parent_dirs(out) catch {
+        error => return fail_with(.Io, "could not create parent directory for '$out': $error", cli.json, "null")
+    }
+    std.sys.write_text(out, scene_to_json(s)) catch {
+        _ => return fail_with(.Io, "could not write '$out'", cli.json, "null")
+    }
+    let escaped_out = json_escape(out)
+    let objects = s.nodes.len()
+    ok_with("{\"written\":\"$escaped_out\",\"objects\":$objects}", cli.json, summary_json(s))
+}
+
 fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let out = cli.opts.get("out") ?? "render.png"
     let width = cli.opts.uint("width", 512).to_u32()
@@ -1123,6 +1144,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_render_frame(cli)
     } else if verb == "serve" {
         serve(cli.dir, cli.max_tris)
+    } else if verb == "proof-scene" {
+        run_proof_scene(cli)
     } else {
         fail_with(.Usage, "unknown verb '$verb'. verbs: $VERBS", cli.json, "null")
     }

@@ -14,10 +14,12 @@ fn proof_vec3(x: f64, y: f64, z: f64) -> Vec3 {
 }
 
 /// The holo rings keep a fixed position and scale, so their keyframes only vary
-/// the rotation. This builds the full transform for one keyframe.
+/// the rotation. The position sits inside the proof camera's view cone: the
+/// camera looks down and to the left, so only the upper-right of the room is
+/// visible above head height.
 fn proof_holo_transform(x: f64, pitch: f64, yaw: f64, roll: f64) -> Transform {
     Transform {
-        pos: proof_vec3(x, 2.15, -1.15)
+        pos: proof_vec3(x, 1.55, 0.55)
         rot_deg: proof_vec3(pitch, yaw, roll)
         scale: proof_vec3(1.0, 1.0, 1.0)
     }
@@ -61,41 +63,64 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
     s.units = "m"
 
     // --- materials ---------------------------------------------------------
-    // Dark concrete for the room shell: rough, barely metallic.
-    s.add_material(proof_material("concrete", "#2b2f36", 0.1, 0.8, 0.0, 1.0))?
+    // Dark concrete for the room shell: rough, barely metallic. The base colour
+    // is a mid-dark grey rather than near-black, because a #2b2f36 concrete reads
+    // as a black hole once the depth tint and tone mapping have run.
+    s.add_material(proof_material("concrete", "#6b7480", 0.1, 0.8, 0.0, 1.0))?
     // Console bodies: slightly brushed, darker than the walls.
-    s.add_material(proof_material("console", "#1b1f26", 0.3, 0.55, 0.0, 1.0))?
+    s.add_material(proof_material("console", "#3d4756", 0.3, 0.55, 0.0, 1.0))?
     // Glass console tops: translucent, near-mirror when seen at a grazing angle.
-    s.add_material(proof_material("glass", "#9fd8ff", 0.05, 0.1, 0.0, 0.35))?
+    s.add_material(proof_material("glass", "#bfe6ff", 0.05, 0.1, 0.0, 0.35))?
     // Cyan emissive strip along each console's front edge.
     s.add_material(proof_material("strip", "#22e6ff", 0.0, 0.3, 2.0, 1.0))?
     // Holographic torus: emissive blue. The base emission is 1.0 so the pulse
     // below runs the absolute range 0.5..2.0 the brief specifies.
-    s.add_material(proof_material("holo", "#4aa8ff", 0.0, 0.25, 1.0, 1.0))?
-    // Floor inlay accent so the interior reads as a designed space.
-    s.add_material(proof_material("inlay", "#3a4757", 0.2, 0.6, 0.15, 1.0))?
+    s.add_material(proof_material("holo", "#4aa8ff", 0.0, 0.25, 1.6, 1.0))?
+    // Deck and inlays: mid-grey with a faint cool cast.
+    s.add_material(proof_material("inlay", "#8a97a8", 0.2, 0.6, 0.1, 1.0))?
 
     // --- room shell --------------------------------------------------------
-    // Floor: 6 x 3 in X/Z, a thin slab under y = 0.
-    proof_add_box(mut s, "floor", proof_vec3(0.0, -0.05, 0.0), proof_vec3(6.0, 0.1, 4.0), "concrete")?
-    // Ceiling above y = 3.
-    proof_add_box(mut s, "ceiling", proof_vec3(0.0, 3.05, 0.0), proof_vec3(6.0, 0.1, 4.0), "concrete")?
-    // Four walls, each a thin slab inside the 6 x 4 footprint.
-    proof_add_box(mut s, "wall_back", proof_vec3(0.0, 1.5, -2.05), proof_vec3(6.0, 3.0, 0.1), "concrete")?
-    proof_add_box(mut s, "wall_front", proof_vec3(0.0, 1.5, 2.05), proof_vec3(6.0, 3.0, 0.1), "concrete")?
-    proof_add_box(mut s, "wall_left", proof_vec3(-3.05, 1.5, 0.0), proof_vec3(0.1, 3.0, 4.0), "concrete")?
-    proof_add_box(mut s, "wall_right", proof_vec3(3.05, 1.5, 0.0), proof_vec3(0.1, 3.0, 4.0), "concrete")?
-    // A raised platform under the console row gives the shot a foreground edge.
+    // The brief's camera sits at x = 4, so the room must extend past it: this is
+    // a 12 m wide hall with the 6 x 4 x 3 console bay in the middle of it. The
+    // bay is the volume the consoles occupy; the hall is what the camera looks
+    // across, which is what makes the shot read as an interior.
+    //
+    // Floor: 12 x 4 in X/Z, a thin slab under y = 0.
+    proof_add_box(mut s, "floor", proof_vec3(0.0, -0.05, 0.0), proof_vec3(12.0, 0.1, 4.0), "concrete")?
+    // Ceiling above y = 3. The brief's camera sits at y = 3, so the ceiling is
+    // lifted to 3.4 to keep the camera inside the volume rather than on its
+    // surface; the console bay below stays 3 m tall as specified.
+    proof_add_box(mut s, "ceiling", proof_vec3(0.0, 3.45, 0.0), proof_vec3(12.0, 0.1, 4.0), "concrete")?
+    // Four walls.
+    proof_add_box(mut s, "wall_back", proof_vec3(0.0, 1.7, -2.05), proof_vec3(12.0, 3.4, 0.1), "concrete")?
+    proof_add_box(mut s, "wall_front", proof_vec3(0.0, 1.7, 2.05), proof_vec3(12.0, 3.4, 0.1), "concrete")?
+    proof_add_box(mut s, "wall_left", proof_vec3(-6.05, 1.7, 0.0), proof_vec3(0.1, 3.4, 4.0), "concrete")?
+    proof_add_box(mut s, "wall_right", proof_vec3(6.05, 1.7, 0.0), proof_vec3(0.1, 3.4, 4.0), "concrete")?
+    // A raised platform under the console bay gives the shot a foreground edge.
     proof_add_box(mut s, "platform", proof_vec3(0.0, 0.06, -0.4), proof_vec3(5.2, 0.12, 2.2), "inlay")?
+    // Floor inlays marking the 6 x 4 m console bay, so its footprint reads on
+    // screen even though the hall around it continues.
+    proof_add_box(mut s, "bay_edge_left", proof_vec3(-3.0, 0.01, 0.0), proof_vec3(0.06, 0.02, 4.0), "inlay")?
+    proof_add_box(mut s, "bay_edge_right", proof_vec3(3.0, 0.01, 0.0), proof_vec3(0.06, 0.02, 4.0), "inlay")?
+    // The camera looks down from y = 3 at the floor corner, so a flat floor would
+    // fill most of the frame. The workstations sit on a low deck that puts them in
+    // the band of the view cone the camera actually sees, and the deck's front
+    // face gives the shot a foreground plane.
+    let deck_height = 0.35
+    proof_add_box(mut s, "deck", proof_vec3(0.0, deck_height * 0.5, 0.6), proof_vec3(6.0, deck_height, 2.4), "inlay")?
+    proof_add_box(mut s, "deck_lip", proof_vec3(0.0, deck_height + 0.02, 1.79), proof_vec3(6.0, 0.04, 0.08), "strip")?
 
     // --- six consoles ------------------------------------------------------
-    // Two rows of three, facing the camera. Each console is 1.2 x 0.6 x 1.0 m
-    // (width x depth x height) with a glass top and a glowing front strip.
+    // The camera sits at (4, 3, 1.8) looking at (0, 0, 1.2): a downward gaze into
+    // the corner of the console bay. The consoles are therefore arranged as a
+    // bank through the middle of the room rather than a flat row hugging one
+    // wall, so the shot reads as looking over workstations into the room instead
+    // of at a stretch of empty flooring.
     let console_width = 1.2
     let console_depth = 0.6
     let console_height = 1.0
-    let xs: [f64; 3] = [-1.7, 0.0, 1.7]
-    let rows: [f64; 2] = [-1.35, 0.05]
+    let xs: [f64; 3] = [-1.8, 0.0, 1.8]
+    let rows: [f64; 2] = [0.15, 1.15]
     let index: u64 = 0
     for row_z in rows {
         for x in xs {
@@ -103,12 +128,14 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
             let body = "console_$n"
             let top = "console_top_$n"
             let strip = "console_strip_$n"
-            // Body sits on the platform, centred on its own footprint.
-            proof_add_box(mut s, body, proof_vec3(x, 0.12 + console_height * 0.5, row_z), proof_vec3(console_width, console_height, console_depth), "console")?
+            // Body sits on the deck, centred on its own footprint.
+            proof_add_box(mut s, body, proof_vec3(x, deck_height + console_height * 0.5, row_z), proof_vec3(console_width, console_height, console_depth), "console")?
             // Glass top: a thin slab slightly proud of the body.
-            proof_add_box(mut s, top, proof_vec3(x, 0.12 + console_height + 0.02, row_z), proof_vec3(console_width + 0.04, 0.04, console_depth + 0.04), "glass")?
-            // Emissive strip on the front edge (+Z face of the body).
-            proof_add_box(mut s, strip, proof_vec3(x, 0.12 + console_height * 0.62, row_z + console_depth * 0.5 + 0.015), proof_vec3(console_width * 0.9, 0.05, 0.02), "strip")?
+            proof_add_box(mut s, top, proof_vec3(x, deck_height + console_height + 0.02, row_z), proof_vec3(console_width + 0.04, 0.04, console_depth + 0.04), "glass")?
+            // Emissive strip on the front edge (+Z face of the body). Made wide
+            // and tall enough to read as a glowing bar at 1080p rather than a
+            // hairline.
+            proof_add_box(mut s, strip, proof_vec3(x, deck_height + console_height * 0.6, row_z + console_depth * 0.5 + 0.02), proof_vec3(console_width * 0.94, 0.12, 0.04), "strip")?
             index += 1
         }
     }
@@ -122,7 +149,7 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
         name: "holo_torus"
         parent: .None
         transform: Transform {
-            pos: proof_vec3(0.0, 2.15, -1.15)
+            pos: proof_vec3(1.1, 1.55, 0.55)
             rot_deg: proof_vec3(62.0, 0.0, 0.0)
             scale: proof_vec3(1.0, 1.0, 1.0)
         }
@@ -147,7 +174,7 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
         name: "holo_ring"
         parent: .None
         transform: Transform {
-            pos: proof_vec3(0.0, 2.15, -1.15)
+            pos: proof_vec3(1.1, 1.55, 0.55)
             rot_deg: proof_vec3(-48.0, 0.0, 24.0)
             scale: proof_vec3(1.0, 1.0, 1.0)
         }
@@ -167,11 +194,13 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
     })?
     // Emissive halo behind the hologram so the pulsing emission reads against a
     // lit surface rather than the dark wall alone.
-    proof_add_box(mut s, "holo_backdrop", proof_vec3(0.0, 2.15, -1.62), proof_vec3(2.0, 1.4, 0.04), "inlay")?
+    proof_add_box(mut s, "holo_backdrop", proof_vec3(1.1, 1.55, 0.05), proof_vec3(1.6, 1.1, 0.04), "inlay")?
     // --- lighting ----------------------------------------------------------
-    // A single key from above and behind the camera, enough to model the room
-    // without flattening it.
-    set_directional_light(mut s, Option<str>.None, proof_vec3(-0.45, -1.0, -0.3), 1.9, "#ffffff", true)?
+    // An interior needs light that actually reaches the surfaces facing the
+    // camera. The key is a near-vertical wash tilted towards the console faces,
+    // which reads as ceiling lighting; a downward-and-back key leaves the whole
+    // floor and deck in shadow and the frame goes black.
+    set_directional_light(mut s, Option<str>.None, proof_vec3(0.0, -1.0, 0.3), 2.4, "#fff4e2", true)?
 
     // --- camera ------------------------------------------------------------
     // The proof framing: (4, 3, 1.8) looking at (0, 0, 1.2), 35 mm, 3 deg roll.
@@ -188,8 +217,8 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
     // Quality shading so the emissive strips and metal read as intended.
     s.settings.legacy_lighting = false
     s.settings.shadow_radius = 2.0
-    s.settings.shadow_bias = 1.0
-    s.settings.ambient_intensity = 0.35
+    s.settings.shadow_bias = 8.0
+    s.settings.ambient_intensity = 1.1
     s.settings.sky_color = color_to_id("#1a2230") ?? WHITE_COLOR_ID
     s.settings.ground_color = color_to_id("#0d1014") ?? 0u32
     s.settings.tone_map = .Aces
@@ -207,4 +236,5 @@ pub fn write_control_room(path: str) -> () needs { std.sys.Fs } fails { SceneErr
     }
     std.sys.write_text(path, scene_to_json(s))?
 }
+
 

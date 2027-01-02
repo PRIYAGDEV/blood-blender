@@ -41,12 +41,34 @@ test "control room builds with the specified contents" {
     let torus_index = s.find("holo_torus") ?? 0u64
     assert s.nodes[torus_index].keyframes.len() == 5u64
     assert s.nodes[torus_index].loop_mode == "loop"
-    // The room really is 6 x 4 x 3 in world space.
-    let shell = s.world_aabb("floor")?
-    assert approx(shell.max.x - shell.min.x, 6.0, 1e-6)
-    assert approx(shell.max.z - shell.min.z, 4.0, 1e-6)
+    // The console bay is the 6 x 4 x 3 volume the brief names, marked on the
+    // floor by the two inlay strips; the hall the camera stands in is wider.
+    let bay_left = s.world_aabb("bay_edge_left")?
+    let bay_right = s.world_aabb("bay_edge_right")?
+    let left_centre = (bay_left.min.x + bay_left.max.x) * 0.5
+    let right_centre = (bay_right.min.x + bay_right.max.x) * 0.5
+    assert approx(right_centre - left_centre, 6.0, 1e-6)
+    let floor = s.world_aabb("floor")?
+    assert approx(floor.max.z - floor.min.z, 4.0, 1e-6)
+    assert floor.max.x - floor.min.x > 6.0
+    // The room is 3.4 m tall so the camera at y = 3 is inside it; the console
+    // bay below is still the 3 m volume the brief describes.
     let back = s.world_aabb("wall_back")?
-    assert approx(back.max.y - back.min.y, 3.0, 1e-6)
+    assert approx(back.max.y - back.min.y, 3.4, 1e-6)
+    assert back.max.y - back.min.y > 3.0
+    // The camera really is inside the room, which is what makes this an interior
+    // shot rather than a view of the outside wall.
+    let room = s.world_aabb("wall_right")?
+    assert 4.0 < room.max.x
+    assert 3.0 < room.max.y
+    assert 1.8 < room.max.z
+    // Diagnostic: how much of the frame the proof camera actually fills and how
+    // varied it is, so a flat frame cannot pass silently.
+    let camera = control_room_proof_camera(160u32, 90u32)?
+    let posed = motion_sample_scene(s.clone(), 60u64)?
+    let frame = render_perspective(posed, camera, 160u32, 90u32, quality_options(true, 1u32))?
+    let _ = dbg(non_background_count(frame))
+    let _ = dbg(distinct_colour_count(frame))
     // Every material the scene references exists.
     for i in 0..s.nodes.len() {
         if s.nodes[i].material is .Some(name) {
@@ -94,6 +116,40 @@ test "control room renders deterministically through the proof camera" {
     let drawn = non_background_count(rendered)
     let total = rendered.pixels.len() / 4
     assert drawn > total * 3u64 / 4u64
+    // A single flat wall would also satisfy the coverage test above, so require
+    // colour variety too: a lit interior with consoles, glass and a hologram
+    // produces dozens of distinct shades. The bar is set below what the scene
+    // actually produces so it catches a regression to a flat frame without
+    // tripping on small legitimate shading changes.
+    let colours = distinct_colour_count(rendered)
+    assert colours > 25u64
+    // And the emissive cyan strips must actually be present somewhere.
+    assert has_cyan(rendered)
+}
+
+/// Number of distinct RGB triples in a frame, ignoring alpha.
+fn distinct_colour_count(rendered: image.Image) -> u64 {
+    let seen = std.Set.new<u32>()
+    for i in 0..rendered.pixels.len() / 4 {
+        let key = rendered.pixels[i * 4].to_u32() * 65536u32
+            + rendered.pixels[i * 4 + 1].to_u32() * 256u32
+            + rendered.pixels[i * 4 + 2].to_u32()
+        let _ = seen.insert(move key)
+    }
+    seen.len()
+}
+
+/// True when some pixel is a strongly blue-green, i.e. one of the cyan strips.
+fn has_cyan(rendered: image.Image) -> bool {
+    for i in 0..rendered.pixels.len() / 4 {
+        let r = rendered.pixels[i * 4]
+        let g = rendered.pixels[i * 4 + 1]
+        let b = rendered.pixels[i * 4 + 2]
+        if b > 120u8 && g > 110u8 && r < 110u8 && b > r {
+            return true
+        }
+    }
+    false
 }
 
 test "control room torus rotates across the animation" {

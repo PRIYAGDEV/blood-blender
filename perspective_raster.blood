@@ -65,7 +65,13 @@ fn perspective_triangle(
                         let sc = (wc / c.p.depth) / wsum
                         let world = a.world.scale(sa).add(b.world.scale(sb)).add(c.world.scale(sc))
                         let shadowed = shadows && light.shadows && shadow_pcf(shadow_map, world, face, shadow_sample.radius, shadow_sample.normal_offset)
-                        let color = shade_surface_with_options(face, basis.forward, basis.depth_fraction(depth), light, material, shadowed, options)
+                        // `shade_surface_with_options` expects the direction TOWARDS
+                        // the viewer (it builds the halfway vector as light + view),
+                        // which is what the orthographic path passes. `basis.forward`
+                        // points from the eye into the scene, so it must be negated
+                        // here or the specular term and the hemisphere fill invert.
+                        let view = Vec3 { x: -basis.forward.x, y: -basis.forward.y, z: -basis.forward.z }
+                        let color = shade_surface_with_options(face, view, basis.depth_fraction(depth), light, material, shadowed, options)
                         depths[index] = depth
                         pixels = write_pixel(move pixels, index * 4, color)
                     }
@@ -185,6 +191,28 @@ fn perspective_sample(
     pixels
 }
 
+/// Nearest and farthest view depths of an AABB, for the depth tint range.
+fn depth_span(basis: ViewBasis, bounds: Aabb) -> (f64, f64) {
+    let min_depth: f64 = 0.0
+    let max_depth: f64 = 0.0
+    for corner in 0..8 {
+        let p = Vec3 {
+            x: if corner & 1 == 0 { bounds.min.x } else { bounds.max.x }
+            y: if corner & 2 == 0 { bounds.min.y } else { bounds.max.y }
+            z: if corner & 4 == 0 { bounds.min.z } else { bounds.max.z }
+        }
+        let depth = p.sub(basis.eye).dot(basis.forward)
+        if corner == 0 {
+            min_depth = depth
+            max_depth = depth
+        } else {
+            min_depth = std.f64.min(min_depth, depth)
+            max_depth = std.f64.max(max_depth, depth)
+        }
+    }
+    (min_depth, max_depth)
+}
+
 /// Render a scene through a perspective camera. SSAA, shadows, materials and
 /// animation all flow through the same option bundle as the orthographic path,
 /// so no feature works in one and not the other.
@@ -193,7 +221,15 @@ pub fn render_perspective(s: Scene, camera: PerspectiveCamera, width: u32, heigh
     check_dimensions(width, height, options.ssaa)?
     check_render_options(options)?
     let pixel_count = width.to_u64() * height.to_u64()
-    let basis = camera.basis(width, height)
+    let bounds = scene_bounds(s)?
+    let bounds = if bounds.is_valid() { bounds } else { Aabb { min: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, max: Vec3 { x: 0.0, y: 0.0, z: 0.0 } } }
+    // Stretch the depth tint across the scene's own depth span, the way the
+    // orthographic camera does with its fitted box. Using the clip planes would
+    // flatten a normal interior into a single shade, because near/far are
+    // hundreds of metres apart while the scene is a few metres deep.
+    let raw_basis = camera.basis(width, height)
+    let tint = depth_span(raw_basis, bounds)
+    let basis = raw_basis.fit_depth_tint(tint.0, tint.1)
     let light = active_directional_light(s)
     let shadow_map = if options.shadows && light.shadows && light.energy > 0.0 {
         shadow_map_build(build_shadow_triangles(s)?, light_vector(light), shadow_extent(scene_bounds(s)?))
