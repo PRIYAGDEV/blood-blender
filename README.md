@@ -264,16 +264,25 @@ Scene state persists at `<dir>/scene.json`, so separate invocations share a scen
 It displays:
 - Live rendered PNG preview with **`iso` / `front` / `side` / `top`** camera switching and **`256` / `512` / `768`** resolution toggles
 - Triangle budget meter (`total_tris / max_tris`)
-- Interactive object list with vertex/triangle/edge counts, local/world AABBs, and `watertight` / `oriented` / `manifold` badges
+- Interactive object list with vertex/triangle/edge counts, local/world AABBs, and `watertight` / `oriented` / `manifold` badges; selection stays synced to a viewport XYZ reticle
+- A timeline scrubber with key markers that loads tracks through `keyframe_list` and previews frames through non-mutating `render_frame` calls
+- Material and active-light editors backed by the existing `op` and `light` RPC methods, with clean envelope errors shown inline
+- An inspect-warnings panel for existing overlap, boundary, orientation, manifold, and invalid-parent-graph output
 - Pairwise AABB **overlap warning** banners
 - Quick **Snapshot / Rollback** controls and live agent activity feed
+
+The studio is a human verification surface only. It never writes `scene.json` directly: every mutation goes through the kernel RPC envelope, and timeline previews leave both the saved scene and history byte-identical.
 
 To build and use locally with Antigravity:
 
 ```powershell
 cd mcp-app
-npm install
-npm run build   # writes self-contained dist/viewport.html
+npm ci
+npm run check   # builds dist/viewport.html and runs 10 Node tests
+
+# Optional real MCP -> kernel integration (requires a built binary):
+$env:BLOOD_BLENDER_BIN = "..\blender.exe"
+npm run test:integration
 ```
 
 Register `mcp-app/server.mjs` in a plugin's `mcp_config.json` (with `BLOOD_BLENDER_BIN` and `BLOOD_BLENDER_DIR` pointing at your `blender.exe` and workspace directory), then open **Blood Blender** from the side pane **+** menu or ask your agent to call `open_viewport`.

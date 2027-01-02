@@ -3,10 +3,11 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
+import { clampFrame, parseVec3Text, projectSelection, timelineBounds } from "./studio.mjs";
 
 type Vec3Arr = [number, number, number];
 type ViewMode = "front" | "side" | "top" | "iso";
-type TabMode = "outliner" | "props" | "snaps" | "log";
+type TabMode = "outliner" | "props" | "warnings" | "snaps" | "log";
 type GridMode = "dots" | "grid" | "off";
 type BackdropMode = "studio" | "obsidian" | "draft";
 
@@ -52,19 +53,72 @@ interface ActivityItem {
   ok: boolean;
 }
 
+interface RpcErrorData {
+  code: string;
+  message: string;
+}
+
+interface AnimationTrack {
+  node: string;
+  easing: string;
+  loop_mode: string;
+  keyframes: Array<{ frame: number; transform: unknown }>;
+}
+
+interface InspectWarning {
+  severity: "warning" | "error";
+  kind: string;
+  message: string;
+  node: string | null;
+  related: string | null;
+}
+
+interface LightState {
+  name: string;
+  direction: Vec3Arr;
+  intensity: number;
+  color?: string;
+  shadows: boolean;
+}
+
 interface UiState {
   dir: string;
   view: ViewMode;
   size: number;
   ok: boolean;
-  error: { code: string; message: string } | null;
+  error: RpcErrorData | null;
+  actionError: RpcErrorData | null;
   scene: SceneData | null;
   summary: { objects: number; total_tris: number; max_tris: number } | null;
   snapshots: string[];
+  tracks: AnimationTrack[];
+  frameMin: number;
+  frameMax: number;
+  timelineError: string | null;
+  warnings: InspectWarning[];
+  light: LightState | null;
   previewDataUrl: string | null;
   previewError: string | null;
   activity: ActivityItem[];
   lastAction: string | null;
+}
+
+interface FramePreviewState {
+  dir: string;
+  view: ViewMode;
+  size: number;
+  ok: boolean;
+  error: RpcErrorData | null;
+  actionError: RpcErrorData | null;
+  frame: number;
+  light: LightState | null;
+  previewDataUrl: string | null;
+  previewError: string | null;
+}
+
+interface ToolCallResult {
+  state: UiState | null;
+  error: RpcErrorData | null;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -87,6 +141,11 @@ let dragStartY = 0;
 let gridMode: GridMode = "dots";
 let backdropMode: BackdropMode = "studio";
 let dockCollapsed = false;
+let currentFrame = 0;
+let timelineSignature = "";
+let timelineTimer: number | null = null;
+let timelineSequence = 0;
+let timelinePending = false;
 
 function applyStageTransform() {
   $("vp-stage").style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
@@ -151,6 +210,8 @@ function renderGizmo(view: ViewMode) {
   };
 
   const svg = $("vp-gizmo");
+  svg.dataset.selectedNode = selectedNode || "";
+  svg.classList.toggle("has-selection", Boolean(selectedNode));
   const list = axes[view] || axes.iso;
   const ns = "http://www.w3.org/2000/svg";
   svg.innerHTML = "";
@@ -219,6 +280,21 @@ function renderGizmo(view: ViewMode) {
   }
 }
 
+function renderSelectionGizmo(state: UiState) {
+  const overlay = $("selection-gizmo");
+  const projection = projectSelection(state.scene, selectedNode, state.view);
+  const visible = Boolean(selectedNode && projection.visible);
+  overlay.classList.toggle("hidden", !visible);
+  overlay.dataset.selectedNode = visible ? selectedNode || "" : "";
+  $("viewport").dataset.selectedNode = visible ? selectedNode || "" : "";
+  if (!visible) return;
+  overlay.style.left = `${projection.x}%`;
+  overlay.style.top = `${projection.y}%`;
+  $("selection-gizmo-name").textContent = selectedNode || "";
+  const node = state.scene?.nodes.find((candidate) => candidate.name === selectedNode);
+  $("selection-gizmo-meta").textContent = node ? fmtDims(node.world_aabb || node.aabb) : "";
+}
+
 function fmtCompact(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;
   return String(n);
@@ -256,6 +332,7 @@ function setTab(tab: TabMode) {
   });
   $("pane-outliner").classList.toggle("hidden", tab !== "outliner");
   $("pane-props").classList.toggle("hidden", tab !== "props");
+  $("pane-warnings").classList.toggle("hidden", tab !== "warnings");
   $("pane-snaps").classList.toggle("hidden", tab !== "snaps");
   $("pane-log").classList.toggle("hidden", tab !== "log");
 }
@@ -370,6 +447,7 @@ function renderPropsPane(state: UiState) {
     }
     topoCard.appendChild(fg);
     pane.appendChild(topoCard);
+    appendEditorCards(pane, state, node);
     return;
   }
 
@@ -418,6 +496,121 @@ function renderPropsPane(state: UiState) {
   hint.className = "empty-note";
   hint.textContent = "Select an object in Scene tab to inspect bounds & topology.";
   pane.appendChild(hint);
+  appendEditorCards(pane, state, null);
+}
+
+function showEditorResult(kind: string, error: RpcErrorData | null, success: string | null) {
+  const el = document.getElementById(`${kind}-editor-result`);
+  if (!el) return;
+  el.classList.remove("hidden", "error", "success");
+  if (error) {
+    el.classList.add("error");
+    el.textContent = `${error.code}: ${error.message}`;
+  } else if (success) {
+    el.classList.add("success");
+    el.textContent = success;
+  } else {
+    el.classList.add("hidden");
+    el.textContent = "";
+  }
+}
+
+async function submitMaterialEditor(target: string) {
+  const params: Record<string, unknown> = { target, dir: currentState?.dir };
+  const color = $<HTMLInputElement>("material-color").value.trim();
+  if (color) params.color = color;
+  for (const key of ["metallic", "roughness", "emission"]) {
+    const raw = $<HTMLInputElement>(`material-${key}`).value.trim();
+    if (!raw) continue;
+    const value = Number(raw);
+    if (!Number.isFinite(value)) {
+      showEditorResult("material", { code: "invalid_params", message: `${key} must be a finite number` }, null);
+      return;
+    }
+    params[key] = value;
+  }
+  showEditorResult("material", null, null);
+  const result = await callStateTool("app_update_material", params, `Updating ${target} material...`);
+  showEditorResult("material", result.error, result.error ? null : "Material applied through RPC");
+}
+
+async function submitLightEditor() {
+  const params: Record<string, unknown> = { dir: currentState?.dir };
+  const name = $<HTMLInputElement>("light-name").value.trim();
+  const direction = $<HTMLInputElement>("light-direction").value.trim();
+  const intensity = $<HTMLInputElement>("light-intensity").value.trim();
+  const color = $<HTMLInputElement>("light-color").value.trim();
+  const shadows = $<HTMLSelectElement>("light-shadows").value;
+  if (name) params.name = name;
+  if (direction) {
+    const parsed = parseVec3Text(direction);
+    if (!parsed) {
+      showEditorResult("light", { code: "invalid_params", message: "direction must be finite x,y,z" }, null);
+      return;
+    }
+    params.direction = parsed;
+  }
+  if (intensity) {
+    const value = Number(intensity);
+    if (!Number.isFinite(value)) {
+      showEditorResult("light", { code: "invalid_params", message: "intensity must be a finite number" }, null);
+      return;
+    }
+    params.intensity = value;
+  }
+  if (color) params.color = color;
+  if (shadows) params.shadows = shadows === "on";
+  showEditorResult("light", null, null);
+  const result = await callStateTool("app_update_light", params, "Updating active light...");
+  showEditorResult("light", result.error, result.error ? null : "Light applied through RPC");
+}
+
+function appendEditorCards(pane: HTMLElement, state: UiState, node: SceneNode | null) {
+  if (node) {
+    const material = document.createElement("div");
+    material.className = "card editor-card";
+    material.innerHTML = `
+      <div class="card-head"><span class="card-title">Material · ${escapeHtml(node.name)}</span><span class="card-tag">RPC op</span></div>
+      <form id="material-editor" class="editor-form" novalidate>
+        <label>Base color<input id="material-color" type="text" placeholder="#rrggbb · unchanged" /></label>
+        <div class="editor-grid">
+          <label>Metallic<input id="material-metallic" type="number" min="0" max="1" step="any" placeholder="unchanged" /></label>
+          <label>Roughness<input id="material-roughness" type="number" min="0" max="1" step="any" placeholder="unchanged" /></label>
+          <label>Emission<input id="material-emission" type="number" min="0" step="any" placeholder="unchanged" /></label>
+        </div>
+        <button class="btn-primary" type="submit">Apply material</button>
+        <div id="material-editor-result" class="editor-result hidden" role="alert"></div>
+      </form>`;
+    pane.appendChild(material);
+    $("material-editor").addEventListener("submit", (event) => {
+      event.preventDefault();
+      void submitMaterialEditor(node.name);
+    });
+  }
+
+  const light = document.createElement("div");
+  light.className = "card editor-card";
+  const direction = state.light?.direction?.join(",") || "-0.4,-0.8,-0.6";
+  light.innerHTML = `
+    <div class="card-head"><span class="card-title">Active Light</span><span class="card-tag">RPC light</span></div>
+    <form id="light-editor" class="editor-form" novalidate>
+      <div class="editor-grid">
+        <label>Name<input id="light-name" type="text" placeholder="${escapeHtml(state.light?.name || "key")}" /></label>
+        <label>Intensity<input id="light-intensity" type="number" min="0" step="any" placeholder="${escapeHtml(String(state.light?.intensity ?? "unchanged"))}" /></label>
+      </div>
+      <label>Direction<input id="light-direction" type="text" placeholder="${escapeHtml(direction)}" /></label>
+      <div class="editor-grid">
+        <label>Color<input id="light-color" type="text" placeholder="#rrggbb · unchanged" /></label>
+        <label>Shadows<select id="light-shadows"><option value="">unchanged</option><option value="on">on</option><option value="off">off</option></select></label>
+      </div>
+      <button class="btn-primary" type="submit">Apply light</button>
+      <div id="light-editor-result" class="editor-result hidden" role="alert"></div>
+    </form>`;
+  pane.appendChild(light);
+  $("light-editor").addEventListener("submit", (event) => {
+    event.preventDefault();
+    void submitLightEditor();
+  });
 }
 
 function renderOutliner(state: UiState) {
@@ -461,6 +654,10 @@ function renderOutliner(state: UiState) {
     const row = document.createElement("div");
     const isSelected = selectedNode === node.name;
     row.className = `tree-row${isSelected ? " selected" : ""}`;
+    row.dataset.nodeName = node.name;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(isSelected));
+    row.tabIndex = 0;
     row.innerHTML = `<svg viewBox="0 0 24 24"><path d="M12 2L21 7V17L12 22L3 17V7L12 2Z"/><path d="M12 22V12M12 12L21 7M12 12L3 7"/></svg>`;
 
     const nameEl = document.createElement("span");
@@ -488,9 +685,118 @@ function renderOutliner(state: UiState) {
     row.addEventListener("click", () => {
       selectedNode = node.name;
       renderState(currentState);
+    });
+    row.addEventListener("dblclick", () => {
+      selectedNode = node.name;
+      renderState(currentState);
       setTab("props");
     });
+    row.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      selectedNode = node.name;
+      renderState(currentState);
+      if (event.key === "Enter") setTab("props");
+    });
     outliner.appendChild(row);
+  }
+}
+
+function renderWarnings(state: UiState) {
+  const pane = $("pane-warnings");
+  pane.innerHTML = "";
+  const warnings = state.warnings ?? [];
+  $("cnt-warnings").textContent = String(warnings.length);
+  if (warnings.length === 0) {
+    const clean = document.createElement("div");
+    clean.className = "empty-note warnings-clean";
+    clean.textContent = "No inspect warnings. Topology and overlap checks are clean.";
+    pane.appendChild(clean);
+    return;
+  }
+  for (const warning of warnings) {
+    const row = document.createElement("div");
+    row.className = `warning-row ${warning.severity}`;
+    row.dataset.kind = warning.kind;
+    if (warning.node) {
+      row.dataset.nodeName = warning.node;
+      row.tabIndex = 0;
+      row.setAttribute("role", "button");
+    }
+    const tag = document.createElement("span");
+    tag.className = "warning-tag";
+    tag.textContent = warning.kind;
+    const message = document.createElement("span");
+    message.className = "warning-message";
+    message.textContent = warning.message;
+    row.append(tag, message);
+    const select = () => {
+      if (!warning.node) return;
+      selectedNode = warning.node;
+      renderState(currentState);
+    };
+    row.addEventListener("click", select);
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        select();
+      }
+    });
+    pane.appendChild(row);
+  }
+}
+
+function updateTimelineFrameUi() {
+  const slider = $<HTMLInputElement>("timeline-scrubber");
+  const min = Number(slider.min || 0);
+  const max = Number(slider.max || 0);
+  currentFrame = clampFrame(currentFrame, min, max);
+  slider.value = String(currentFrame);
+  const progress = max > min ? ((currentFrame - min) / (max - min)) * 100 : 100;
+  $("timeline").style.setProperty("--timeline-progress", `${progress}%`);
+  $("timeline-frame").textContent = String(currentFrame);
+}
+
+function renderTimeline(state: UiState) {
+  const tracks = state.tracks ?? [];
+  const bounds = timelineBounds(tracks);
+  const signature = JSON.stringify([
+    state.dir,
+    bounds,
+    tracks.map((track) => [track.node, track.easing, track.loop_mode, track.keyframes.map((key) => key.frame)]),
+  ]);
+  if (signature !== timelineSignature) {
+    timelineSignature = signature;
+    currentFrame = clampFrame(currentFrame, bounds.min, bounds.max);
+  }
+  const slider = $<HTMLInputElement>("timeline-scrubber");
+  slider.min = String(bounds.min);
+  slider.max = String(bounds.max);
+  slider.disabled = tracks.length === 0;
+  updateTimelineFrameUi();
+  $("timeline-range").textContent = tracks.length ? `${bounds.min} – ${bounds.max}` : "no keys";
+  const keyCount = tracks.reduce((total, track) => total + track.keyframes.length, 0);
+  $("timeline-count").textContent = `${tracks.length} tracks · ${keyCount} keys`;
+  $("timeline-status").textContent = timelinePending
+    ? `Rendering frame ${currentFrame}…`
+    : tracks.length
+      ? "Scrub to preview · saved scene unchanged"
+      : "No animation tracks";
+  const error = $("timeline-error");
+  error.classList.toggle("hidden", !state.timelineError);
+  error.textContent = state.timelineError || "";
+  const marks = $("timeline-keys");
+  marks.innerHTML = "";
+  for (const track of tracks) {
+    for (const key of track.keyframes) {
+      const mark = document.createElement("span");
+      mark.className = "timeline-key";
+      mark.dataset.nodeName = track.node;
+      const offset = bounds.max > bounds.min ? ((key.frame - bounds.min) / (bounds.max - bounds.min)) * 100 : 50;
+      mark.style.left = `${offset}%`;
+      mark.title = `${track.node} · frame ${key.frame} · ${track.easing} · ${track.loop_mode}`;
+      marks.appendChild(mark);
+    }
   }
 }
 
@@ -526,6 +832,7 @@ function renderState(state: UiState | null | undefined) {
   $("status-text").textContent = state.lastAction || "Ready";
 
   renderGizmo(state.view);
+  renderSelectionGizmo(state);
 
   document.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.view === state.view);
@@ -549,8 +856,9 @@ function renderState(state: UiState | null | undefined) {
   }
 
   const errBanner = $("error-banner");
-  if (state.error) {
-    errBanner.textContent = `${state.error.code}: ${state.error.message}`;
+  const displayError = state.actionError || state.error;
+  if (displayError) {
+    errBanner.textContent = `${displayError.code}: ${displayError.message}`;
     errBanner.classList.remove("hidden");
   } else {
     errBanner.classList.add("hidden");
@@ -567,6 +875,8 @@ function renderState(state: UiState | null | undefined) {
 
   renderOutliner(state);
   renderPropsPane(state);
+  renderWarnings(state);
+  renderTimeline(state);
 
   // Snapshots timeline
   const snapList = $("snap-list");
@@ -621,20 +931,91 @@ function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] || c));
 }
 
-async function callStateTool(name: string, args: Record<string, unknown>, label: string) {
-  if (busy) return;
+async function callStateTool(name: string, args: Record<string, unknown>, label: string): Promise<ToolCallResult> {
+  timelineSequence++;
+  if (timelineTimer !== null) {
+    window.clearTimeout(timelineTimer);
+    timelineTimer = null;
+  }
+  timelinePending = false;
+  if (busy) {
+    return { state: null, error: { code: "busy", message: "Another studio call is already running" } };
+  }
   setBusy(true, label);
   try {
     const res = await app.callServerTool({ name, arguments: args });
     if (res?.structuredContent) {
-      renderState(res.structuredContent as unknown as UiState);
+      const state = res.structuredContent as unknown as UiState;
+      renderState(state);
+      const error = state.actionError || (res.isError ? { code: "rpc", message: "RPC call failed" } : null);
+      return { state, error };
     }
+    return { state: null, error: { code: "invalid_response", message: "Studio tool returned no state" } };
   } catch (err) {
+    const error = { code: "ui", message: String((err as Error)?.message || err) };
     const errBanner = $("error-banner");
-    errBanner.textContent = `UI call failed: ${String((err as Error)?.message || err)}`;
+    errBanner.textContent = `UI call failed: ${error.message}`;
     errBanner.classList.remove("hidden");
+    return { state: null, error };
   } finally {
     setBusy(false);
+  }
+}
+
+function scheduleFramePreview(frame: number, delay = 90) {
+  if (!currentState) return;
+  const slider = $<HTMLInputElement>("timeline-scrubber");
+  currentFrame = clampFrame(frame, Number(slider.min), Number(slider.max));
+  currentState.timelineError = null;
+  currentState.actionError = null;
+  updateTimelineFrameUi();
+  const sequence = ++timelineSequence;
+  if (timelineTimer !== null) window.clearTimeout(timelineTimer);
+  timelineTimer = window.setTimeout(() => {
+    timelineTimer = null;
+    void requestFramePreview(sequence, currentFrame);
+  }, delay);
+}
+
+async function requestFramePreview(sequence: number, frame: number) {
+  if (sequence !== timelineSequence || !currentState) return;
+  const state = currentState;
+  timelinePending = true;
+  renderTimeline(state);
+  try {
+    const res = await app.callServerTool({
+      name: "app_preview_frame",
+      arguments: { dir: state.dir, view: state.view, size: state.size, frame },
+    });
+    if (sequence !== timelineSequence) return;
+    const preview = res?.structuredContent as unknown as FramePreviewState | null;
+    if (!preview) throw new Error("Frame preview returned no state");
+    if (res.isError || preview.actionError) {
+      const error = preview.actionError || { code: "rpc", message: preview.previewError || "Frame preview failed" };
+      state.actionError = error;
+      state.timelineError = error.message;
+    } else {
+      state.previewDataUrl = preview.previewDataUrl;
+      state.previewError = preview.previewError;
+      state.light = preview.light;
+      state.view = preview.view;
+      state.size = preview.size;
+      state.actionError = null;
+      state.timelineError = null;
+      state.lastAction = `Frame ${frame} preview · not saved`;
+    }
+    renderState(state);
+  } catch (err) {
+    if (sequence !== timelineSequence) return;
+    const message = String((err as Error)?.message || err);
+    state.actionError = { code: "ui", message };
+    state.timelineError = message;
+    renderState(state);
+  } finally {
+    if (sequence === timelineSequence) {
+      timelinePending = false;
+      renderTimeline(state);
+    }
   }
 }
 
@@ -661,6 +1042,13 @@ function saveSnapshot(customName?: string) {
 function rollbackSnapshot(name: string) {
   void callStateTool("app_rollback", { name, dir: currentState?.dir }, `Restoring ${name}...`);
 }
+
+$("timeline-scrubber").addEventListener("input", () => {
+  scheduleFramePreview(Number(($("timeline-scrubber") as HTMLInputElement).value), 90);
+});
+$("timeline-scrubber").addEventListener("change", () => {
+  scheduleFramePreview(Number(($("timeline-scrubber") as HTMLInputElement).value), 0);
+});
 
 // Tabs
 document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
@@ -695,7 +1083,7 @@ $("snap-name").addEventListener("keydown", (e) => {
 // Keyboard shortcuts (ignored inside inputs)
 window.addEventListener("keydown", (e) => {
   const tag = (e.target as HTMLElement)?.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
   if (k === "1") refresh("iso", currentState?.size);
   else if (k === "2") refresh("front", currentState?.size);
@@ -773,6 +1161,12 @@ app.ontoolinput = ({ arguments: args }) => {
 };
 
 app.ontoolresult = (result) => {
+  timelineSequence++;
+  if (timelineTimer !== null) {
+    window.clearTimeout(timelineTimer);
+    timelineTimer = null;
+  }
+  timelinePending = false;
   setBusy(false);
   if (result?.structuredContent) {
     renderState(result.structuredContent as unknown as UiState);
