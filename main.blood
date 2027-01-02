@@ -713,8 +713,22 @@ fn boolean_resolution(o: Options) -> Option<u32> {
     .Some(value.to_u32())
 }
 
+@derive(Show) pub enum TransformError {
+    Invalid { message: str },
+}
+
+fn transform_vec3_option(o: Options, key: str, fallback: Vec3) -> Vec3 fails { TransformError } {
+    if o.get(key) is .Some(text) {
+        let value = parse_vec3(text) ?? {
+            fail TransformError.Invalid { message: "$key must be finite x,y,z" }
+        }
+        return value
+    }
+    fallback
+}
+
 // Apply one operation to the named object, replacing its mesh in place.
-fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError, MaterialError, BooleanError } {
+fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError, MaterialError, BooleanError, TransformError } {
     let index = s.find(target) ?? {
         fail .NotFound { name: target.clone() }
     }
@@ -726,9 +740,9 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
     if op == "transform" {
         let current = s.nodes[index].transform
         s.nodes[index].transform = Transform {
-            pos: o.vec3("pos", current.pos)
-            rot_deg: o.vec3("rot", current.rot_deg)
-            scale: o.vec3("scale", current.scale)
+            pos: transform_vec3_option(o, "pos", current.pos)?
+            rot_deg: transform_vec3_option(o, "rot", current.rot_deg)?
+            scale: transform_vec3_option(o, "scale", current.scale)?
         }
         return s
     }
@@ -805,6 +819,7 @@ fn run_op(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         MeshError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
         MaterialError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         BooleanError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+        TransformError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         _ => return fail_with(.InvalidMesh, "could not apply '$op' to '$target'", cli.json, "null"),
     }
     let budget = try { updated.check_budget()? }

@@ -583,3 +583,28 @@ test "rpc export writes STL by extension and rejects unknown formats" {
         assert bad.contains("invalid_params")
     }
 }
+
+test "rpc group-g malformed transform vectors are atomic" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"box\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let cases = [
+            ("pos", "1,nope,3"),
+            ("rot", "0,bad,0"),
+            ("scale", "1,2,nope")
+        ]
+        for i in 0..cases.len() {
+            let key = cases[i].0
+            let value = cases[i].1
+            let params = "{\"target\":\"box\",\"op\":\"transform\",\"$key\":\"$value\"}"
+            let response = handle_line(rpc_request("2", "op", params), ".", DEFAULT_MAX_TRIS)
+            assert response.contains("\"ok\":false")
+            assert response.contains("invalid_params")
+            assert response.contains(key)
+            assert std.sys.Fs.read_text("scene.json")? == scene_before
+            assert std.sys.Fs.read_text(".history.json")? == history_before
+        }
+    }
+}

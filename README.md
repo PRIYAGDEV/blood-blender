@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 267 tests
+   blood test      # 268 tests
    blood build     # produces blender.exe
    ```
 
@@ -278,7 +278,7 @@ To build and use locally with Antigravity:
 ```powershell
 cd mcp-app
 npm ci
-npm run check   # builds dist/viewport.html and runs 10 Node tests
+npm run check   # builds dist/viewport.html and runs the Node tests
 
 # Optional real MCP -> kernel integration (requires a built binary):
 $env:BLOOD_BLENDER_BIN = "..\blender.exe"
@@ -286,6 +286,17 @@ npm run test:integration
 ```
 
 Register `mcp-app/server.mjs` in a plugin's `mcp_config.json` (with `BLOOD_BLENDER_BIN` and `BLOOD_BLENDER_DIR` pointing at your `blender.exe` and workspace directory), then open **Blood Blender** from the side pane **+** menu or ask your agent to call `open_viewport`.
+
+## End-to-end proof
+
+[`PROOF.md`](PROOF.md) is generated from a successful local run and contains measured scenario triangle counts, artifact SHA-256 hashes, error contracts, inspect warnings, and Blood/Node test counts. The runner executes the real CLI and JSON-RPC surface twice from clean directories and hard-fails on the first differing artifact. It uses no network, clocks, or randomness.
+
+```powershell
+blood build -o blender
+node proof/run-proof.mjs --binary ./blender
+```
+
+The proof covers batch scene creation and patching, layout, booleans, animation frames, OBJ/glTF/PLY/STL export, OBJ re-import, snapshot/rollback, undo/redo, invalid-request atomicity, and overlap/non-manifold/parent-cycle inspection. It also runs the complete Blood and Node test suites before regenerating the report.
 
 ## Group A render
 
