@@ -277,3 +277,98 @@ test "eased interpolate applies easing and rejects unknown names" {
     assert mid.rot_deg.y == 22.5
     assert interpolate_transform_eased(a, b, 0.5, "bounce").is_none()
 }
+
+fn anim_mat_sample(keys: Vec<Keyframe>, frame: u64, easing: str, mode: str) -> MaterialChannels {
+    sample_material_channels(keys, frame, easing, mode) ?? {
+        assert false
+        return MaterialChannels { metallic: .None, roughness: .None, alpha: .None }
+    }
+}
+
+fn anim_mat_key(frame: u64, metallic: Option<f64>, roughness: Option<f64>, alpha: Option<f64>) -> Keyframe {
+    Keyframe { frame, transform: anim_test_transform(0.0, 0.0, 1.0), metallic, roughness, alpha }
+}
+
+test "material channels interpolate with the track easing and hold ends" {
+    let keys = Vec.new<Keyframe>()
+    let _ = keys.push(move anim_mat_key(0, .Some(0.0), .Some(1.0), .Some(1.0)))
+    let _ = keys.push(move anim_mat_key(10, .Some(1.0), .Some(0.0), .Some(0.0)))
+    let mid = anim_mat_sample(keys, 5, "linear", "once")
+    assert approx(mid.metallic ?? -1.0, 0.5, 0.000000001)
+    assert approx(mid.roughness ?? -1.0, 0.5, 0.000000001)
+    assert approx(mid.alpha ?? -1.0, 0.5, 0.000000001)
+    let eased = anim_mat_sample(keys, 5, "ease_in", "once")
+    assert approx(eased.metallic ?? -1.0, 0.25, 0.000000001)
+    let at_start = anim_mat_sample(keys, 0, "linear", "once")
+    assert approx(at_start.metallic ?? -1.0, 0.0, 0.000000001)
+    assert approx(at_start.alpha ?? -1.0, 1.0, 0.000000001)
+    let at_end = anim_mat_sample(keys, 10, "linear", "once")
+    assert approx(at_end.metallic ?? -1.0, 1.0, 0.000000001)
+    let held_high = anim_mat_sample(keys, 99, "linear", "once")
+    assert approx(held_high.metallic ?? -1.0, 1.0, 0.000000001)
+    let held_low = anim_mat_sample(keys, 0, "linear", "once")
+    assert approx(held_low.roughness ?? -1.0, 1.0, 0.000000001)
+}
+
+test "material channels respect once loop and pingpong like transform sampling" {
+    let keys = Vec.new<Keyframe>()
+    let _ = keys.push(move anim_mat_key(10, .Some(0.0), .None, .None))
+    let _ = keys.push(move anim_mat_key(20, .Some(1.0), .None, .None))
+    // once clamps outside the track.
+    assert approx(anim_mat_sample(keys, 99, "linear", "once").metallic ?? -1.0, 1.0, 0.000000001)
+    assert approx(anim_mat_sample(keys, 0, "linear", "once").metallic ?? -1.0, 0.0, 0.000000001)
+    // loop wraps with period last-first, exactly like looped_frame.
+    assert approx(anim_mat_sample(keys, 20, "linear", "loop").metallic ?? -1.0, 0.0, 0.000000001)
+    assert approx(anim_mat_sample(keys, 25, "linear", "loop").metallic ?? -1.0, 0.5, 0.000000001)
+    assert approx(anim_mat_sample(keys, 5, "linear", "loop").metallic ?? -1.0, 0.5, 0.000000001)
+    // pingpong reflects at both ends.
+    assert approx(anim_mat_sample(keys, 25, "linear", "pingpong").metallic ?? -1.0, 0.5, 0.000000001)
+    assert approx(anim_mat_sample(keys, 30, "linear", "pingpong").metallic ?? -1.0, 0.0, 0.000000001)
+    assert approx(anim_mat_sample(keys, 5, "linear", "pingpong").metallic ?? -1.0, 0.5, 0.000000001)
+    // The loop mapping uses the whole track bounds even when only some keys
+    // carry the channel: a transform-only key extends the period.
+    let mixed = Vec.new<Keyframe>()
+    let _ = mixed.push(move anim_mat_key(0, .Some(0.0), .None, .None))
+    let _ = mixed.push(move Keyframe { frame: 10, transform: anim_test_transform(5.0, 0.0, 1.0) })
+    let _ = mixed.push(move anim_mat_key(20, .Some(1.0), .None, .None))
+    assert approx(anim_mat_sample(mixed, 10, "linear", "once").metallic ?? -1.0, 0.5, 0.000000001)
+    assert approx(anim_mat_sample(mixed, 20, "linear", "loop").metallic ?? -1.0, 0.0, 0.000000001)
+}
+
+test "absent material channels stay absent and carried channels hold" {
+    let plain = Vec.new<Keyframe>()
+    let _ = plain.push(move Keyframe { frame: 0, transform: anim_test_transform(0.0, 0.0, 1.0) })
+    let _ = plain.push(move Keyframe { frame: 10, transform: anim_test_transform(1.0, 0.0, 1.0) })
+    let sampled = anim_mat_sample(plain, 5, "linear", "once")
+    assert sampled.metallic.is_none()
+    assert sampled.roughness.is_none()
+    assert sampled.alpha.is_none()
+    // A single key carrying one channel holds that value across the whole track.
+    let single = Vec.new<Keyframe>()
+    let _ = single.push(move anim_mat_key(0, .Some(0.9), .None, .None))
+    let _ = single.push(move Keyframe { frame: 10, transform: anim_test_transform(1.0, 0.0, 1.0) })
+    assert approx(anim_mat_sample(single, 0, "linear", "once").metallic ?? -1.0, 0.9, 0.000000001)
+    assert approx(anim_mat_sample(single, 5, "linear", "once").metallic ?? -1.0, 0.9, 0.000000001)
+    assert approx(anim_mat_sample(single, 10, "linear", "once").metallic ?? -1.0, 0.9, 0.000000001)
+    assert anim_mat_sample(single, 5, "linear", "once").roughness.is_none()
+    assert anim_mat_sample(single, 5, "linear", "once").alpha.is_none()
+}
+
+test "material channel sampling handles unsorted keys and later duplicates win" {
+    let keys = Vec.new<Keyframe>()
+    let _ = keys.push(move anim_mat_key(20, .Some(1.0), .None, .None))
+    let _ = keys.push(move anim_mat_key(0, .Some(0.0), .None, .None))
+    let _ = keys.push(move anim_mat_key(0, .Some(0.5), .None, .None))
+    assert approx(anim_mat_sample(keys, 0, "linear", "once").metallic ?? -1.0, 0.5, 0.000000001)
+    assert approx(anim_mat_sample(keys, 10, "linear", "once").metallic ?? -1.0, 0.75, 0.000000001)
+    assert approx(anim_mat_sample(keys, 20, "linear", "once").metallic ?? -1.0, 1.0, 0.000000001)
+}
+
+test "material channel sampling rejects empty tracks and unknown names" {
+    let empty = Vec.new<Keyframe>()
+    assert sample_material_channels(empty, 0, "linear", "once").is_none()
+    let keys = Vec.new<Keyframe>()
+    let _ = keys.push(move anim_mat_key(0, .Some(0.5), .None, .None))
+    assert sample_material_channels(keys, 0, "bounce", "once").is_none()
+    assert sample_material_channels(keys, 0, "linear", "repeat").is_none()
+}

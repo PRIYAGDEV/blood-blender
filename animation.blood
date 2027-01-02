@@ -17,6 +17,12 @@ namespace blender
     /// leaves the material untouched, which is why it is the default: every
     /// existing keyframe keeps its exact previous meaning.
     pub emission: f64 = 1.0
+    /// Optional absolute material channel values. .None means this key does not
+    /// constrain the channel, so the material's authored value applies; that is
+    /// the default and the reason scenes without material keys are unchanged.
+    pub metallic: Option<f64> = .None
+    pub roughness: Option<f64> = .None
+    pub alpha: Option<f64> = .None
 }
 
 @derive(Copy, Show) pub enum Easing {
@@ -256,6 +262,134 @@ pub fn sample_emission(keys: Vec<Keyframe>, frame: u64, easing: str) -> Option<f
         return .Some(a.emission + (b.emission - a.emission) * t)
     }
     .None
+}
+
+/// Sampled material channel overrides at one frame. Each channel is .None when
+/// no key in the track carries it, which leaves the material's authored value
+/// in force — the rule that keeps scenes without material keys byte-identical.
+@derive(Copy) pub struct MaterialChannels {
+    pub metallic: Option<f64>
+    pub roughness: Option<f64>
+    pub alpha: Option<f64>
+}
+
+fn keyframe_channel(key: Keyframe, channel: str) -> Option<f64> {
+    if channel == "metallic" {
+        return key.metallic
+    }
+    if channel == "roughness" {
+        return key.roughness
+    }
+    key.alpha
+}
+
+/// Last pair wins on duplicate frames, matching key_at_frame for transforms.
+fn pair_at_frame(pairs: Vec<(u64, f64)>, frame: u64) -> Option<f64> {
+    let found: Option<f64> = .None
+    for i in 0..pairs.len() {
+        if pairs[i].0 == frame {
+            found = .Some(pairs[i].1)
+        }
+    }
+    found
+}
+
+fn pair_bounds(pairs: Vec<(u64, f64)>) -> (u64, u64) {
+    let first = pairs[0].0
+    let last = pairs[0].0
+    for i in 1..pairs.len() {
+        if pairs[i].0 < first {
+            first = pairs[i].0
+        }
+        if pairs[i].0 > last {
+            last = pairs[i].0
+        }
+    }
+    (first, last)
+}
+
+/// Scalar track sampling over the (frame, value) pairs that carry one channel.
+/// Mirrors sample_emission exactly: exact hits and held ends return the key's
+/// own value, and the span between the surrounding carried keys interpolates
+/// through the track easing.
+fn sample_channel_pairs(pairs: Vec<(u64, f64)>, frame: u64, easing: str) -> Option<f64> {
+    if pairs.is_empty() {
+        return .None
+    }
+    let bounds = pair_bounds(pairs)
+    let first = bounds.0
+    let last = bounds.1
+    if pair_at_frame(pairs, frame) is .Some(exact) {
+        return .Some(exact)
+    }
+    if frame < first {
+        return pair_at_frame(pairs, first)
+    }
+    if frame > last {
+        return pair_at_frame(pairs, last)
+    }
+    let before: Option<(u64, f64)> = .None
+    let after: Option<(u64, f64)> = .None
+    for i in 0..pairs.len() {
+        if pairs[i].0 < frame {
+            if before is .Some(current) {
+                if pairs[i].0 >= current.0 {
+                    before = .Some((pairs[i].0, pairs[i].1))
+                }
+            } else {
+                before = .Some((pairs[i].0, pairs[i].1))
+            }
+        }
+        if pairs[i].0 > frame {
+            if after is .Some(current) {
+                if pairs[i].0 <= current.0 {
+                    after = .Some((pairs[i].0, pairs[i].1))
+                }
+            } else {
+                after = .Some((pairs[i].0, pairs[i].1))
+            }
+        }
+    }
+    if before is .Some(a) && after is .Some(b) {
+        if b.0 == a.0 {
+            return .Some(b.1)
+        }
+        let span = (b.0 - a.0).to_f64()
+        let travelled = (frame - a.0).to_f64()
+        let t = ease_value(easing, travelled / span) ?? { return .None }
+        return .Some(a.1 + (b.1 - a.1) * t)
+    }
+    .None
+}
+
+/// One channel sampled across the keys that carry it; .None when no key does.
+fn sample_material_channel(keys: Vec<Keyframe>, frame: u64, easing: str, channel: str) -> Option<f64> {
+    let pairs = Vec.new<(u64, f64)>()
+    for i in 0..keys.len() {
+        if keyframe_channel(keys[i], channel) is .Some(value) {
+            let _ = pairs.push(move (keys[i].frame, value))
+        }
+    }
+    sample_channel_pairs(pairs, frame, easing)
+}
+
+/// Sample the material channels of a track at `frame`. The frame maps through
+/// the track's loop mode exactly like sample_keyframes_looped maps it for
+/// transforms, so once/loop/pingpong behave identically across every channel.
+/// Each channel interpolates across the keys that carry it with the track
+/// easing and holds the nearest carried value outside them; a channel no key
+/// carries samples as .None so the material's authored value applies.
+pub fn sample_material_channels(keys: Vec<Keyframe>, frame: u64, easing: str, mode: str) -> Option<MaterialChannels> {
+    if keys.is_empty() || parse_easing(easing).is_none() || parse_loop_mode(mode).is_none() {
+        return .None
+    }
+    let bounds = keyframe_bounds(keys)
+    let mapped = looped_frame(frame, bounds.0, bounds.1, mode) ?? { return .None }
+    .Some(MaterialChannels {
+        metallic: sample_material_channel(keys, mapped, easing, "metallic"),
+        roughness: sample_material_channel(keys, mapped, easing, "roughness"),
+        alpha: sample_material_channel(keys, mapped, easing, "alpha"),
+    })
 }
 
 fn pingpong_offset(first: u64, last: u64, offset: u64) -> u64 {

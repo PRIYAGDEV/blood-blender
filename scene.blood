@@ -15,6 +15,14 @@ pub struct Node {
     /// pulse a hologram; 1.0 leaves the material exactly as authored, which is
     /// why it is the default and why scenes that never set it are unchanged.
     pub emission_scale: f64 = 1.0
+    /// Sampled material channel overrides for the pose being rendered.
+    /// motion_sample_scene sets them on the posed copy from the track's
+    /// material keys; resolved_material prefers them over the material's
+    /// authored values. .None (the default) leaves the material untouched, and
+    /// they are runtime pose state, so scene JSON never writes them.
+    pub metallic_override: Option<f64> = .None
+    pub roughness_override: Option<f64> = .None
+    pub alpha_override: Option<f64> = .None
 }
 
 pub struct Material {

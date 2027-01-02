@@ -274,3 +274,205 @@ test "group-e RPC animation errors leave scene and history byte-identical" {
         }
     }
 }
+
+fn motion_mat_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(1000)
+    let node = motion_test_node("animated")?
+    s.add(node)?
+    s.add_material(Material { name: "paint", base_color: "#ff0000", metallic: 0.25, roughness: 0.4, emission: 0.0, alpha: 1.0 })?
+    let index = s.find("animated") ?? 0u64
+    s.nodes[index].material = .Some("paint")
+    s
+}
+
+test "motion set keyframe stores merges and validates material channels" {
+    let s = motion_mat_scene()?
+    let with_channels = motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None, Option<f64>.Some(0.9), Option<f64>.Some(0.2), Option<f64>.Some(0.5))?
+    let key = with_channels.nodes[0].keyframes[0]
+    assert approx(key.metallic ?? -1.0, 0.9, 0.000000001)
+    assert approx(key.roughness ?? -1.0, 0.2, 0.000000001)
+    assert approx(key.alpha ?? -1.0, 0.5, 0.000000001)
+    // Re-setting the same frame without channel flags keeps the carried values.
+    let merged = motion_set_keyframe(with_channels, "animated", 0, animation_test_transform(3.0), .None, .None)?
+    let merged_key = merged.nodes[0].keyframes[0]
+    assert merged_key.transform.pos.x == 3.0
+    assert approx(merged_key.metallic ?? -1.0, 0.9, 0.000000001)
+    assert approx(merged_key.roughness ?? -1.0, 0.2, 0.000000001)
+    assert approx(merged_key.alpha ?? -1.0, 0.5, 0.000000001)
+    // A newly passed value wins over the carried one.
+    let overridden = motion_set_keyframe(merged, "animated", 0, animation_test_transform(3.0), .None, .None, Option<f64>.Some(0.1), .None, .None)?
+    assert approx(overridden.nodes[0].keyframes[0].metallic ?? -1.0, 0.1, 0.000000001)
+    assert approx(overridden.nodes[0].keyframes[0].roughness ?? -1.0, 0.2, 0.000000001)
+    // Out-of-range and non-finite values fail cleanly and leave the scene untouched.
+    let before = scene_to_json(s)
+    let high: Option<Scene> = try { motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None, Option<f64>.Some(1.5), .None, .None)? }
+    assert high.is_none()
+    let low: Option<Scene> = try { motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None, .None, Option<f64>.Some(-0.1), .None)? }
+    assert low.is_none()
+    let nonfinite: Option<Scene> = try { motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None, .None, .None, Option<f64>.Some(std.f64.NAN))? }
+    assert nonfinite.is_none()
+    let infinite: Option<Scene> = try { motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None, Option<f64>.Some(std.f64.INFINITY), .None, .None)? }
+    assert infinite.is_none()
+    assert scene_to_json(s) == before
+}
+
+test "motion pose sampling applies material channel overrides and keeps authored values otherwise" {
+    let s = motion_mat_scene()?
+    let with_start = motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None, Option<f64>.Some(0.0), .None, Option<f64>.Some(1.0))?
+    let animated = motion_set_keyframe(with_start, "animated", 10, animation_test_transform(10.0), .None, .None, Option<f64>.Some(1.0), .None, Option<f64>.Some(0.0))?
+    let stored_before = scene_to_json(animated)
+    let pose = motion_sample_scene(animated.clone(), 5)?
+    assert approx(pose.nodes[0].metallic_override ?? -1.0, 0.5, 0.000000001)
+    assert approx(pose.nodes[0].alpha_override ?? -1.0, 0.5, 0.000000001)
+    // Roughness is carried by no key, so no override is posed and the
+    // material's authored value wins in the resolved material.
+    assert pose.nodes[0].roughness_override.is_none()
+    let resolved = resolved_material(pose, 0u64)
+    assert approx(resolved.metallic, 0.5, 0.000000001)
+    assert approx(resolved.roughness, 0.4, 0.000000001)
+    assert approx(resolved.alpha, 0.5, 0.000000001)
+    // The stored scene is not mutated by posing.
+    assert scene_to_json(animated) == stored_before
+    assert animated.nodes[0].metallic_override.is_none()
+    // A track with no material keys poses no overrides at all.
+    let plain = motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None)?
+    let plain_pose = motion_sample_scene(plain, 5)?
+    assert plain_pose.nodes[0].metallic_override.is_none()
+    assert plain_pose.nodes[0].roughness_override.is_none()
+    assert plain_pose.nodes[0].alpha_override.is_none()
+    let plain_resolved = resolved_material(plain_pose, 0u64)
+    assert approx(plain_resolved.metallic, 0.25, 0.000000001)
+    assert approx(plain_resolved.roughness, 0.4, 0.000000001)
+    assert approx(plain_resolved.alpha, 1.0, 0.000000001)
+}
+
+test "material keyframe channels round trip in scene JSON deterministically" {
+    let s = motion_mat_scene()?
+    let with_start = motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None, Option<f64>.Some(0.9), Option<f64>.Some(0.2), Option<f64>.Some(0.5))?
+    let animated = motion_set_keyframe(with_start, "animated", 10, animation_test_transform(10.0), .None, .None, Option<f64>.Some(0.1), .None, .None)?
+    let encoded = scene_to_json(animated)
+    assert encoded.contains("\"metallic\":0.9")
+    assert encoded.contains("\"roughness\":0.2")
+    assert encoded.contains("\"alpha\":0.5")
+    assert encoded.contains("\"metallic\":0.1")
+    let restored = scene_from_json(encoded)?
+    assert approx(restored.nodes[0].keyframes[0].metallic ?? -1.0, 0.9, 0.000000001)
+    assert approx(restored.nodes[0].keyframes[0].roughness ?? -1.0, 0.2, 0.000000001)
+    assert approx(restored.nodes[0].keyframes[0].alpha ?? -1.0, 0.5, 0.000000001)
+    assert restored.nodes[0].keyframes[1].roughness.is_none()
+    assert restored.nodes[0].keyframes[1].alpha.is_none()
+    assert scene_to_json(restored) == encoded
+    // A track without material channels encodes to exactly the legacy bytes.
+    // (Checked on a material-free scene so no material block can carry the
+    // same key names.)
+    let plain_scene = motion_test_scene()?
+    let plain = motion_set_keyframe(plain_scene, "animated", 0, animation_test_transform(0.0), .None, .None)?
+    let plain_encoded = scene_to_json(plain)
+    assert !plain_encoded.contains("\"metallic\":")
+    assert !plain_encoded.contains("\"roughness\":")
+    assert !plain_encoded.contains("\"alpha\":")
+    let plain_restored = scene_from_json(plain_encoded)?
+    assert plain_restored.nodes[0].keyframes[0].metallic.is_none()
+    assert scene_to_json(plain_restored) == plain_encoded
+}
+
+test "scene JSON rejects out-of-range material channel values" {
+    let prefix = "{\"max_tris\":100,\"units\":\"m\",\"nodes\":[{\"name\":\"plain\",\"parent\":null,\"transform\":{\"pos\":{\"x\":0,\"y\":0,\"z\":0},\"rot_deg\":{\"x\":0,\"y\":0,\"z\":0},\"scale\":{\"x\":1,\"y\":1,\"z\":1}},\"mesh\":{\"positions\":[],\"normals\":[],\"uvs\":[],\"triangles\":[],\"material_id\":0},\"keyframes\":[{\"frame\":0,\"transform\":{\"pos\":{\"x\":0,\"y\":0,\"z\":0},\"rot_deg\":{\"x\":0,\"y\":0,\"z\":0},\"scale\":{\"x\":1,\"y\":1,\"z\":1}}"
+    let high: Option<Scene> = try { scene_from_json("$prefix,\"metallic\":2}]}]}")? }
+    assert high.is_none()
+    let low: Option<Scene> = try { scene_from_json("$prefix,\"roughness\":-0.5}]}]}")? }
+    assert low.is_none()
+    let bad_alpha: Option<Scene> = try { scene_from_json("$prefix,\"alpha\":1.5}]}]}")? }
+    assert bad_alpha.is_none()
+    let good: Option<Scene> = try { scene_from_json("$prefix,\"metallic\":0.5,\"roughness\":0.25,\"alpha\":1}]}]}")? }
+    assert good is .Some(_)
+}
+
+test "material keyframe renders are byte-identical on repeat and change across frames" {
+    let s = motion_mat_scene()?
+    let with_start = motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None, Option<f64>.Some(0.0), .None, .None)?
+    let animated = motion_set_keyframe(with_start, "animated", 10, animation_test_transform(0.0), .None, .None, Option<f64>.Some(1.0), .None, .None)?
+    let before = scene_to_json(animated)
+    let options = quality_options(false, 1u32)
+    let frame_zero = motion_render_png(animated.clone(), 0, .Iso, 32u32, 32u32, options)?
+    let frame_ten = motion_render_png(animated.clone(), 10, .Iso, 32u32, 32u32, options)?
+    // Animating metallic really changes the shaded pixels.
+    assert frame_zero != frame_ten
+    let first = motion_render_png(animated.clone(), 5, .Iso, 32u32, 32u32, options)?
+    let second = motion_render_png(animated.clone(), 5, .Iso, 32u32, 32u32, options)?
+    assert first == second
+    assert first.len() > 8
+    assert scene_to_json(animated) == before
+}
+
+test "group-e CLI material keyframe channels set merge list and fail cleanly" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let added = dispatch(parse_args(args_of(["add", "cube", "--name", "box", "--dir", "scene", "--json"])))
+        assert added == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        let first_set = dispatch(parse_args(args_of(["keyframe", "set", "box", "0", "--pos=0,0,0", "--metallic", "0.9", "--roughness", "0.2", "--alpha", "0.5", "--dir", "scene", "--json"])))
+        assert first_set == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        // Re-setting the same frame without channel flags keeps them.
+        let merged = dispatch(parse_args(args_of(["keyframe", "set", "box", "0", "--pos=1,0,0", "--dir", "scene", "--json"])))
+        assert merged == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        let listed = dispatch(parse_args(args_of(["keyframe", "list", "box", "--dir", "scene", "--json"])))
+        assert listed == 0u8
+        let list_text = std.sys.Stdio.Capture.stdout_text()?
+        assert list_text.contains("\"ok\":true")
+        assert list_text.contains("\"metallic\":0.9")
+        assert list_text.contains("\"roughness\":0.2")
+        assert list_text.contains("\"alpha\":0.5")
+        let stored = load_scene("scene", DEFAULT_MAX_TRIS)?
+        assert approx(stored.nodes[0].keyframes[0].metallic ?? -1.0, 0.9, 0.000000001)
+        assert stored.nodes[0].keyframes[0].transform.pos.x == 1.0
+        let scene_before = std.sys.Fs.read_text("scene/scene.json")?
+        let history_before = std.sys.Fs.read_text("scene/.history.json")?
+        std.sys.Stdio.Capture.clear_stdout()
+        let high = dispatch(parse_args(args_of(["keyframe", "set", "box", "1", "--metallic", "2", "--dir", "scene", "--json"])))
+        assert high == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("invalid_params")
+        std.sys.Stdio.Capture.clear_stdout()
+        let low = dispatch(parse_args(args_of(["keyframe", "set", "box", "1", "--roughness", "-0.5", "--dir", "scene", "--json"])))
+        assert low == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("invalid_params")
+        std.sys.Stdio.Capture.clear_stdout()
+        let not_a_number = dispatch(parse_args(args_of(["keyframe", "set", "box", "1", "--alpha", "abc", "--dir", "scene", "--json"])))
+        assert not_a_number == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("invalid_params")
+        assert std.sys.Fs.read_text("scene/scene.json")? == scene_before
+        assert std.sys.Fs.read_text("scene/.history.json")? == history_before
+    }
+}
+
+test "group-e RPC material keyframe channels round trip and fail cleanly" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"box\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let set = handle_line(rpc_request("2", "keyframe_set", "{\"node\":\"box\",\"frame\":0,\"pos\":[0,0,0],\"metallic\":0.9,\"roughness\":0.2,\"alpha\":0.5}"), ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        assert set.contains("\"metallic\":0.9")
+        let listed = handle_line(rpc_request("3", "keyframe_list", "{\"node\":\"box\"}"), ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("\"roughness\":0.2")
+        assert listed.contains("\"alpha\":0.5")
+        let stored = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert approx(stored.nodes[0].keyframes[0].metallic ?? -1.0, 0.9, 0.000000001)
+        assert scene_to_json(scene_from_json(scene_to_json(stored))?) == scene_to_json(stored)
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let cases = [
+            ("{\"node\":\"box\",\"frame\":1,\"metallic\":2}", "invalid_params"),
+            ("{\"node\":\"box\",\"frame\":1,\"roughness\":-0.5}", "invalid_params"),
+            ("{\"node\":\"box\",\"frame\":1,\"alpha\":1.5}", "invalid_params"),
+            ("{\"node\":\"box\",\"frame\":1,\"metallic\":\"abc\"}", "invalid_params")
+        ]
+        for i in 0..cases.len() {
+            let response = handle_line(rpc_request("4", "keyframe_set", cases[i].0), ".", DEFAULT_MAX_TRIS)
+            assert response.contains("\"ok\":false")
+            assert response.contains(cases[i].1)
+            assert std.sys.Fs.read_text("scene.json")? == scene_before
+            assert std.sys.Fs.read_text(".history.json")? == history_before
+        }
+    }
+}

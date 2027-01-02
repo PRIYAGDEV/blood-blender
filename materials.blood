@@ -17,6 +17,11 @@ pub struct MaterialPatch {
     pub metallic: f64
     pub roughness: f64
     pub emission: f64
+    /// Effective opacity for the pose. Carried through so animated alpha is
+    /// available to the renderer; pixel-level transparency blending itself is
+    /// separate future work, so shading does not consume it yet. Defaults to
+    /// 1.0 so existing construction sites keep their exact meaning.
+    pub alpha: f64 = 1.0
 }
 
 fn material_invalid(message: str) -> MaterialError {
@@ -232,6 +237,12 @@ pub fn resolved_material(s: Scene, node_index: u64) -> ResolvedMaterial {
     // material exactly as authored.
     let raw_scale = s.nodes[node_index].emission_scale
     let node_scale = if std.f64.is_finite(raw_scale) && raw_scale >= 0.0 { raw_scale } else { 1.0 }
+    // Sampled material keys override the authored channel values per node for
+    // the pose being rendered, without editing the shared material. .None (no
+    // key carries the channel) keeps the authored value.
+    let metallic_override = s.nodes[node_index].metallic_override
+    let roughness_override = s.nodes[node_index].roughness_override
+    let alpha_override = s.nodes[node_index].alpha_override
     if s.nodes[node_index].material is .Some(name) {
         if s.find_material(name) is .Some(index) {
             let material = s.materials[index]
@@ -240,16 +251,18 @@ pub fn resolved_material(s: Scene, node_index: u64) -> ResolvedMaterial {
             }
             return ResolvedMaterial {
                 base
-                metallic: material.metallic
-                roughness: material.roughness
+                metallic: metallic_override ?? material.metallic
+                roughness: roughness_override ?? material.roughness
                 emission: material.emission * node_scale
+                alpha: alpha_override ?? material.alpha
             }
         }
     }
     ResolvedMaterial {
         base: id_to_vec3(s.nodes[node_index].mesh.material_id)
-        metallic: 0.0
-        roughness: 0.5
+        metallic: metallic_override ?? 0.0
+        roughness: roughness_override ?? 0.5
         emission: 0.0
+        alpha: alpha_override ?? 1.0
     }
 }

@@ -42,6 +42,11 @@ struct SnapshotKeyframe {
     // Absent in documents written before emission animation existed, so it
     // defaults to 1.0 and those documents keep their exact meaning.
     emission: f64 = 1.0
+    // Material channels are optional per key: absent means the key does not
+    // constrain the channel and the material's authored value applies.
+    metallic: Option<f64> = .None
+    roughness: Option<f64> = .None
+    alpha: Option<f64> = .None
 }
 
 @derive(std.Json)
@@ -202,6 +207,20 @@ pub fn keyframes_to_json(keys: Vec<Keyframe>) -> str {
         if keys[i].emission != 1.0 {
             let emission = format_f64(keys[i].emission)
             out.push(",\"emission\":$emission")
+        }
+        // Material channels are written only when the key carries them, so a
+        // keyframe without material keys encodes to exactly the old bytes.
+        if keys[i].metallic is .Some(metallic) {
+            let text = format_f64(metallic)
+            out.push(",\"metallic\":$text")
+        }
+        if keys[i].roughness is .Some(roughness) {
+            let text = format_f64(roughness)
+            out.push(",\"roughness\":$text")
+        }
+        if keys[i].alpha is .Some(alpha) {
+            let text = format_f64(alpha)
+            out.push(",\"alpha\":$text")
         }
         out.push("}")
     }
@@ -375,6 +394,9 @@ fn snapshot_keyframes_from_json(move keys: Vec<SnapshotKeyframe>) -> Vec<Keyfram
             frame: key.frame
             transform: snapshot_transform_from_json(key.transform)
             emission: key.emission
+            metallic: key.metallic
+            roughness: key.roughness
+            alpha: key.alpha
         })
     }
     out
@@ -510,7 +532,20 @@ fn validate_snapshot_animation(node: Node) -> () fails { SceneError } {
         if !transform.pos.is_finite() || !transform.rot_deg.is_finite() || !transform.scale.is_finite() {
             fail malformed_snapshot()
         }
+        // Material channels must be finite and inside [0, 1] when present; an
+        // invalid value is a malformed snapshot, never a render surprise.
+        let key = node.keyframes[i]
+        if !snapshot_channel_ok(key.metallic) || !snapshot_channel_ok(key.roughness) || !snapshot_channel_ok(key.alpha) {
+            fail malformed_snapshot()
+        }
     }
+}
+
+fn snapshot_channel_ok(value: Option<f64>) -> bool {
+    if value is .Some(number) {
+        return std.f64.is_finite(number) && number >= 0.0 && number <= 1.0
+    }
+    true
 }
 
 /// Parse one complete snapshot document. JSON and schema errors are reported as
