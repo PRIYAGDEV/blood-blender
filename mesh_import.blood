@@ -1,0 +1,454 @@
+namespace blender
+
+const MESH_IMPORT_MAX_FILE: u64 = 67_108_864
+const MESH_IMPORT_MAX_VERTICES: u64 = 1_000_000
+const MESH_IMPORT_MAX_POLYGON: u64 = 1_000_000
+
+struct PlyProperty {
+    name: str
+    list: bool
+    count_kind: str
+    value_kind: str
+}
+
+fn mesh_import_invalid(message: str) -> FileFormatError {
+    FileFormatError.Invalid { message: message.clone() }
+}
+
+fn mesh_import_u32(bytes: Vec<u8>, offset: u64) -> Option<u32> {
+    if offset + 4u64 > bytes.len() {
+        return .None
+    }
+    .Some(bytes[offset].to_u32() | (bytes[offset + 1u64].to_u32() << 8) | (bytes[offset + 2u64].to_u32() << 16) | (bytes[offset + 3u64].to_u32() << 24))
+}
+
+fn mesh_import_f32(bytes: Vec<u8>, offset: u64) -> Option<f64> {
+    let bits = mesh_import_u32(bytes, offset) ?? { return .None }
+    .Some(std.f32.from_bits(bits).to_f64())
+}
+
+fn mesh_import_number(text: str, context: str) -> f64 fails { FileFormatError } {
+    let value = std.num.parse_f64(text) ?? {
+        fail mesh_import_invalid("$context has invalid numeric value '$text'")
+    }
+    if !std.f64.is_finite(value) {
+        fail mesh_import_invalid("$context values must be finite")
+    }
+    value
+}
+
+fn mesh_import_u64(text: str, context: str) -> u64 fails { FileFormatError } {
+    std.num.parse_u64(text) ?? {
+        fail mesh_import_invalid("$context has invalid unsigned integer '$text'")
+    }
+}
+
+fn mesh_import_i64(text: str, context: str) -> i64 fails { FileFormatError } {
+    std.num.parse_i64(text) ?? {
+        fail mesh_import_invalid("$context has invalid integer '$text'")
+    }
+}
+
+fn mesh_import_scalar_kind(kind: str) -> bool {
+    kind == "char" || kind == "uchar" || kind == "short" || kind == "ushort" || kind == "int" || kind == "uint" || kind == "float" || kind == "double" || kind == "int8" || kind == "uint8" || kind == "int16" || kind == "uint16" || kind == "int32" || kind == "uint32" || kind == "float32" || kind == "float64"
+}
+
+fn mesh_import_push_vertex(mut mesh: IndexedMesh, point: Vec3) -> u32 {
+    let index = mesh.positions.len().to_u32()
+    let _ = mesh.positions.push(point)
+    let _ = mesh.uvs.push(zero_vec())
+    index
+}
+
+fn mesh_import_push_triangle(mut mesh: IndexedMesh, a: u32, b: u32, c: u32, kind: str) -> () fails { FileFormatError } {
+    if mesh.triangles.len() >= DEFAULT_MAX_TRIS {
+        fail mesh_import_invalid("$kind exceeds the triangle budget")
+    }
+    let _ = mesh.triangles.push(Triangle { a, b, c })
+}
+
+fn mesh_import_validate(mesh: IndexedMesh, kind: str) -> () fails { FileFormatError } {
+    if mesh.positions.is_empty() || mesh.triangles.is_empty() {
+        fail mesh_import_invalid("$kind contains no exportable geometry")
+    }
+    mesh.validate() catch {
+        _ => fail mesh_import_invalid("$kind has invalid indices, non-finite values, degenerate faces, or too many triangles")
+    }
+}
+
+fn mesh_import_ply_property(fields: Vec<str>, line: u64) -> PlyProperty fails { FileFormatError } {
+    if fields.len() == 3u64 && fields[1] != "list" {
+        if !mesh_import_scalar_kind(fields[1]) {
+            fail mesh_import_invalid("PLY line $line has unsupported property type '${fields[1]}'")
+        }
+        return PlyProperty { name: fields[2].clone(), list: false, count_kind: "", value_kind: fields[1].clone() }
+    }
+    if fields.len() == 5u64 && fields[1] == "list" {
+        if !mesh_import_scalar_kind(fields[2]) || !mesh_import_scalar_kind(fields[3]) {
+            fail mesh_import_invalid("PLY line $line has unsupported list property types")
+        }
+        return PlyProperty { name: fields[4].clone(), list: true, count_kind: fields[2].clone(), value_kind: fields[3].clone() }
+    }
+    fail mesh_import_invalid("PLY line $line has a malformed property declaration")
+}
+
+pub fn parse_ply(text: str) -> IndexedMesh fails { FileFormatError } {
+    if text.len() > MESH_IMPORT_MAX_FILE {
+        fail mesh_import_invalid("PLY input exceeds the 64MiB safety cap")
+    }
+    let lines = text.split("\n")
+    if lines.len() == 0u64 || lines[0].trim() != "ply" {
+        fail mesh_import_invalid("PLY input is missing its ply header")
+    }
+    let vertex_properties = Vec.new<PlyProperty>()
+    let face_properties = Vec.new<PlyProperty>()
+    let element = 0u64
+    let vertex_count: u64 = 0
+    let face_count: u64 = 0
+    let seen_vertex = false
+    let seen_face = false
+    let seen_format = false
+    let header_end = false
+    let data_start = lines.len()
+    for line_index in 1..lines.len() {
+        let line = lines[line_index].trim()
+        if line == "end_header" {
+            header_end = true
+            data_start = line_index + 1u64
+            break
+        }
+        if line.is_empty() || line.starts_with("comment") || line.starts_with("obj_info") {
+            continue
+        }
+        let fields = std.text.split_whitespace(line)
+        if fields.len() == 0u64 {
+            continue
+        }
+        if fields[0] == "format" {
+            if fields.len() != 3u64 || fields[1] != "ascii" || fields[2] != "1.0" {
+                fail mesh_import_invalid("PLY supports ASCII 1.0 only; binary PLY is not supported")
+            }
+            seen_format = true
+        } else if fields[0] == "element" {
+            if fields.len() != 3u64 {
+                fail mesh_import_invalid("PLY line ${line_index + 1u64} has a malformed element declaration")
+            }
+            let count = mesh_import_u64(fields[2], "PLY element count")?
+            if fields[1] == "vertex" {
+                if seen_vertex || count > MESH_IMPORT_MAX_VERTICES {
+                    fail mesh_import_invalid("PLY has a duplicate vertex element or exceeds the vertex cap")
+                }
+                seen_vertex = true
+                vertex_count = count
+                element = 1u64
+            } else if fields[1] == "face" {
+                if seen_face || count > DEFAULT_MAX_TRIS {
+                    fail mesh_import_invalid("PLY has a duplicate face element or exceeds the triangle cap")
+                }
+                seen_face = true
+                face_count = count
+                element = 2u64
+            } else {
+                fail mesh_import_invalid("PLY element '${fields[1]}' is not supported")
+            }
+        } else if fields[0] == "property" {
+            let property = mesh_import_ply_property(fields, line_index + 1u64)?
+            if element == 1u64 {
+                if property.list {
+                    fail mesh_import_invalid("PLY vertex list properties are not supported")
+                }
+                let _ = vertex_properties.push(property)
+            } else if element == 2u64 {
+                let _ = face_properties.push(property)
+            } else {
+                fail mesh_import_invalid("PLY property appears outside a vertex or face element")
+            }
+        }
+    }
+    if !header_end || !seen_format || !seen_vertex || !seen_face {
+        fail mesh_import_invalid("PLY header must contain format, vertex and face elements followed by end_header")
+    }
+    let mesh = IndexedMesh.empty()
+    let normal_values = Vec.new<Vec3>()
+    let uv_values = Vec.new<Vec3>()
+    let has_nx = false
+    let has_ny = false
+    let has_nz = false
+    let has_u = false
+    let has_v = false
+    for i in 0..vertex_properties.len() {
+        let name = vertex_properties[i].name
+        if name == "nx" { has_nx = true }
+        if name == "ny" { has_ny = true }
+        if name == "nz" { has_nz = true }
+        if name == "u" || name == "s" { has_u = true }
+        if name == "v" || name == "t" { has_v = true }
+    }
+    let cursor = data_start
+    let built: u64 = 0
+    while built < vertex_count {
+        if cursor >= lines.len() {
+            fail mesh_import_invalid("PLY vertex data is truncated")
+        }
+        let line = lines[cursor].trim()
+        cursor += 1u64
+        if line.is_empty() {
+            continue
+        }
+        let fields = std.text.split_whitespace(line)
+        if fields.len() != vertex_properties.len() {
+            fail mesh_import_invalid("PLY vertex $built has ${fields.len()} values; expected ${vertex_properties.len()}")
+        }
+        let point = zero_vec()
+        let normal = zero_vec()
+        let uv = zero_vec()
+        let has_x = false
+        let has_y = false
+        let has_z = false
+        for property_index in 0..vertex_properties.len() {
+            let property = vertex_properties[property_index]
+            let value = mesh_import_number(fields[property_index], "PLY vertex")?
+            let name = property.name
+            if name == "x" { point.x = value; has_x = true }
+            if name == "y" { point.y = value; has_y = true }
+            if name == "z" { point.z = value; has_z = true }
+            if name == "nx" { normal.x = value }
+            if name == "ny" { normal.y = value }
+            if name == "nz" { normal.z = value }
+            if name == "u" || name == "s" { uv.x = value }
+            if name == "v" || name == "t" { uv.y = value }
+        }
+        if !has_x || !has_y || !has_z {
+            fail mesh_import_invalid("PLY vertex properties must include x, y and z")
+        }
+        let _ = mesh_import_push_vertex(mut mesh, point)
+        let _ = normal_values.push(normal)
+        let _ = uv_values.push(uv)
+        built += 1u64
+    }
+    let built_faces: u64 = 0
+    while built_faces < face_count {
+        if cursor >= lines.len() {
+            fail mesh_import_invalid("PLY face data is truncated")
+        }
+        let line = lines[cursor].trim()
+        cursor += 1u64
+        if line.is_empty() {
+            continue
+        }
+        let fields = std.text.split_whitespace(line)
+        let field_index: u64 = 0
+        for property_index in 0..face_properties.len() {
+            let property = face_properties[property_index]
+            if property.list {
+                if field_index >= fields.len() {
+                    fail mesh_import_invalid("PLY face $built_faces has a truncated list count")
+                }
+                let count = mesh_import_u64(fields[field_index], "PLY face list count")?
+                field_index += 1u64
+                if count > MESH_IMPORT_MAX_POLYGON || count > fields.len() - field_index {
+                    fail mesh_import_invalid("PLY face $built_faces has an invalid list count")
+                }
+                let indices = Vec.new<u32>()
+                for corner in 0..count {
+                    let raw = mesh_import_i64(fields[field_index], "PLY face index")?
+                    field_index += 1u64
+                    if raw < 0 || raw.to_u64() >= vertex_count {
+                        fail mesh_import_invalid("PLY face $built_faces has an out-of-range index")
+                    }
+                    let _ = indices.push(raw.to_u32())
+                }
+                if property.name == "vertex_indices" || property.name == "vertex_index" {
+                    if count < 3u64 {
+                        fail mesh_import_invalid("PLY face $built_faces has fewer than three corners")
+                    }
+                    for corner in 1u64..count - 1u64 {
+                        mesh_import_push_triangle(mut mesh, indices[0], indices[corner], indices[corner + 1u64], "PLY")?
+                    }
+                }
+            } else {
+                if field_index >= fields.len() {
+                    fail mesh_import_invalid("PLY face $built_faces is truncated")
+                }
+                let _ = mesh_import_number(fields[field_index], "PLY face property")?
+                field_index += 1u64
+            }
+        }
+        if field_index != fields.len() {
+            fail mesh_import_invalid("PLY face $built_faces has more values than its header declares")
+        }
+        built_faces += 1u64
+    }
+    while cursor < lines.len() {
+        if !lines[cursor].trim().is_empty() {
+            fail mesh_import_invalid("PLY contains data beyond its declared elements")
+        }
+        cursor += 1u64
+    }
+    mesh.recompute_normals()
+    if has_nx && has_ny && has_nz {
+        for i in 0..mesh.positions.len() {
+            if normal_values[i].length() > 0.0 {
+                mesh.normals[i] = normal_values[i].normalized()
+            }
+        }
+    }
+    if has_u && has_v {
+        for i in 0..mesh.positions.len() {
+            mesh.uvs[i] = uv_values[i]
+        }
+    }
+    mesh_import_validate(mesh, "PLY")?
+    mesh
+}
+
+fn mesh_import_ascii_stl(text: str) -> IndexedMesh fails { FileFormatError } {
+    let mesh = IndexedMesh.empty()
+    let lines = text.split("\n")
+    let facet = false
+    let loop_open = false
+    let ended = false
+    let content = false
+    let corners = Vec.new<u32>()
+    for line_index in 0..lines.len() {
+        let line = lines[line_index].trim()
+        if line.is_empty() {
+            continue
+        }
+        let fields = std.text.split_whitespace(line)
+        if fields.len() == 0u64 {
+            continue
+        }
+        if fields[0] == "solid" {
+            if content || facet || loop_open {
+                fail mesh_import_invalid("STL line ${line_index + 1u64} has an unexpected solid declaration")
+            }
+            content = true
+            continue
+        }
+        if fields[0] == "facet" {
+            if fields.len() != 5u64 || fields[1] != "normal" || facet || loop_open || ended {
+                fail mesh_import_invalid("STL line ${line_index + 1u64} has a malformed facet")
+            }
+            let _ = mesh_import_number(fields[2], "STL facet normal")?
+            let _ = mesh_import_number(fields[3], "STL facet normal")?
+            let _ = mesh_import_number(fields[4], "STL facet normal")?
+            facet = true
+            content = true
+            corners.clear()
+            continue
+        }
+        if fields[0] == "outer" {
+            if fields.len() != 2u64 || fields[1] != "loop" || !facet || loop_open {
+                fail mesh_import_invalid("STL line ${line_index + 1u64} has an unexpected outer loop")
+            }
+            loop_open = true
+            continue
+        }
+        if fields[0] == "vertex" {
+            if fields.len() != 4u64 || !loop_open || corners.len() >= 3u64 {
+                fail mesh_import_invalid("STL line ${line_index + 1u64} has an unexpected vertex")
+            }
+            let point = Vec3 {
+                x: mesh_import_number(fields[1], "STL vertex")?
+                y: mesh_import_number(fields[2], "STL vertex")?
+                z: mesh_import_number(fields[3], "STL vertex")?
+            }
+            let _ = corners.push(mesh_import_push_vertex(mut mesh, point))
+            continue
+        }
+        if fields[0] == "endloop" {
+            if fields.len() != 1u64 || !loop_open || corners.len() != 3u64 {
+                fail mesh_import_invalid("STL line ${line_index + 1u64} has an incomplete loop")
+            }
+            mesh_import_push_triangle(mut mesh, corners[0], corners[1], corners[2], "STL")?
+            loop_open = false
+            continue
+        }
+        if fields[0] == "endfacet" {
+            if fields.len() != 1u64 || !facet || loop_open {
+                fail mesh_import_invalid("STL line ${line_index + 1u64} has an incomplete facet")
+            }
+            facet = false
+            continue
+        }
+        if fields[0] == "endsolid" {
+            if facet || loop_open || ended {
+                fail mesh_import_invalid("STL line ${line_index + 1u64} has an unexpected endsolid")
+            }
+            ended = true
+            continue
+        }
+        fail mesh_import_invalid("STL line ${line_index + 1u64} is not understood")
+    }
+    if !content || !ended || facet || loop_open {
+        fail mesh_import_invalid("STL is missing a complete solid/endsolid structure")
+    }
+    mesh
+}
+
+fn mesh_import_binary_stl(bytes: Vec<u8>, count: u64) -> IndexedMesh fails { FileFormatError } {
+    if count > DEFAULT_MAX_TRIS || count > MESH_IMPORT_MAX_VERTICES / 3u64 {
+        fail mesh_import_invalid("binary STL exceeds the triangle budget")
+    }
+    let mesh = IndexedMesh.empty()
+    for facet in 0..count {
+        let offset = 84u64 + facet * 50u64
+        let normal_x = mesh_import_f32(bytes, offset) ?? { fail mesh_import_invalid("binary STL normal is truncated") }
+        let normal_y = mesh_import_f32(bytes, offset + 4u64) ?? { fail mesh_import_invalid("binary STL normal is truncated") }
+        let normal_z = mesh_import_f32(bytes, offset + 8u64) ?? { fail mesh_import_invalid("binary STL normal is truncated") }
+        if !std.f64.is_finite(normal_x) || !std.f64.is_finite(normal_y) || !std.f64.is_finite(normal_z) {
+            fail mesh_import_invalid("binary STL normals must be finite")
+        }
+        let corners = Vec.new<u32>()
+        for corner in 0..3u64 {
+            let vertex_offset = offset + 12u64 + corner * 12u64
+            let x = mesh_import_f32(bytes, vertex_offset) ?? { fail mesh_import_invalid("binary STL vertex is truncated") }
+            let y = mesh_import_f32(bytes, vertex_offset + 4u64) ?? { fail mesh_import_invalid("binary STL vertex is truncated") }
+            let z = mesh_import_f32(bytes, vertex_offset + 8u64) ?? { fail mesh_import_invalid("binary STL vertex is truncated") }
+            let point = Vec3 { x, y, z }
+            if !point.is_finite() {
+                fail mesh_import_invalid("binary STL vertices must be finite")
+            }
+            let _ = corners.push(mesh_import_push_vertex(mut mesh, point))
+        }
+        mesh_import_push_triangle(mut mesh, corners[0], corners[1], corners[2], "binary STL")?
+    }
+    mesh.recompute_normals()
+    mesh_import_validate(mesh, "binary STL")?
+    mesh
+}
+
+pub fn parse_stl(bytes: Vec<u8>) -> IndexedMesh fails { FileFormatError } {
+    if bytes.len() > MESH_IMPORT_MAX_FILE {
+        fail mesh_import_invalid("STL input exceeds the 64MiB safety cap")
+    }
+    if bytes.len() >= 84u64 {
+        let count = mesh_import_u32(bytes, 80u64) ?? 0u32
+        let expected = 84u64 + count.to_u64() * 50u64
+        if expected == bytes.len() {
+            return mesh_import_binary_stl(bytes, count.to_u64())?
+        }
+    }
+    let text = std.text.from_utf8_slice(bytes) catch {
+        _ => fail mesh_import_invalid("STL is neither a valid binary file nor UTF-8 ASCII text")
+    }
+    let mesh = mesh_import_ascii_stl(text)?
+    mesh.recompute_normals()
+    mesh_import_validate(mesh, "STL")?
+    mesh
+}
+
+fn mesh_import_node(move mesh: IndexedMesh) -> Node {
+    Node { name: "mesh", parent: .None, transform: default_transform(), mesh, material: .None }
+}
+
+pub fn read_ply_node(path: str) -> Node needs { std.sys.Fs } fails { std.sys.IoError, FileFormatError } {
+    let text = interop_read_text(path, "PLY")?
+    mesh_import_node(parse_ply(text)?)
+}
+
+pub fn read_stl_node(path: str) -> Node needs { std.sys.Fs } fails { std.sys.IoError, FileFormatError } {
+    let bytes = std.sys.Fs.read(path)?
+    mesh_import_node(parse_stl(bytes)?)
+}

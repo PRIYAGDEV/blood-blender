@@ -1,0 +1,17 @@
+{
+  "binary_triangle_count": 1,
+  "independent_workflows": 2,
+  "ply_roundtrip_equal": true,
+  "repeat_render_equal": true,
+  "sha256": {
+    "binary.stl": "9c0681f628997478591cceb86d7ca3c7869a378df98846e5cd662106355b741d",
+    "render.png": "8f2fec6724d74c284f6b3ad35bc09a67dcde218a98759ee728129e34ef9a30c4",
+    "repeat.png": "8f2fec6724d74c284f6b3ad35bc09a67dcde218a98759ee728129e34ef9a30c4",
+    "roundtrip.ply": "eb6b3885335dca549d153e058d701cd476e7b2902fae9715167697e26bba2ca5",
+    "roundtrip.stl": "63884b776ecdc2981c76fbaec8541793e3b30a3395847d307b5e362301a761bc",
+    "scene.json": "3b28707eb5104fb497bd5bc9a6ffc479bb9da90907798ae28dd24da2988f3e22",
+    "source.ply": "eb6b3885335dca549d153e058d701cd476e7b2902fae9715167697e26bba2ca5",
+    "source.stl": "63884b776ecdc2981c76fbaec8541793e3b30a3395847d307b5e362301a761bc"
+  },
+  "stl_roundtrip_equal": true
+}

@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 535 tests
+   blood test      # 541 tests
    blood build     # produces blender.exe
    ```
 
@@ -90,6 +90,8 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe physics cloth cube1 --pinned 0,1,2 --gravity on --damping 0.96 --stiffness 0.65 --dir . --json
 .\blender.exe physics bake cube1 --start 0 --end 48 --dir . --json
 .\blender.exe import quad.obj --name quad --dir . --json
+.\blender.exe import scene.ply --name imported-ply --format ply --dir . --json
+.\blender.exe import scene.stl --name imported-stl --format stl --dir . --json
 .\blender.exe export --out out.obj --dir . --json
 .\blender.exe export --out scene.gltf --dir . --json
 .\blender.exe export --out scene.ply --dir . --json
@@ -201,6 +203,18 @@ Boolean operations replace only the target mesh and preserve its name, parent, t
 ```
 
 The parser supports `v`, `vt`, `vn` and `f`, including `v/vt/vn`, `v//vn`, polygon fan triangulation, inline comments and positive or negative indices. Distinct `(position, texture, normal)` tuples are welded in first-use order so independent OBJ indices are preserved. Missing UVs default to zero and missing normals are computed; supplied normals are preserved and normalized. Missing files, invalid UTF-8, malformed records, bad indices and degenerate faces return clean JSON errors without changing scene or history.
+
+### PLY and STL import
+
+`import` accepts ASCII PLY 1.0 and ASCII or binary STL through CLI, JSON-RPC, and MCP `scene_import`. Explicit `--format ply|stl` overrides extension detection. PLY supports scalar vertex properties, optional normals/UVs, and polygon `vertex_indices` lists with deterministic fan triangulation. STL preserves facet order and supports the standard 84-byte binary header plus 50-byte facet records. Inputs are capped at 64MiB, 1,000,000 vertices, and the scene triangle budget; malformed UTF-8, truncated records, invalid indices, degenerate faces, and unsupported binary PLY return clean JSON errors without changing scene or history.
+
+```powershell
+.\blender.exe import scene.ply --name imported-ply --format ply --dir . --json
+.\blender.exe import scene.stl --name imported-stl --format stl --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"import","params":{"path":"scene.stl","name":"imported-stl","format":"stl"}}' | .\blender.exe serve --dir .
+```
+
+Re-importing blood-blender's own nonempty PLY or ASCII STL export and exporting again produces byte-identical files. Binary STL imports deterministically but re-exports as the existing deterministic ASCII STL representation. Binary PLY remains unsupported.
 
 ### glTF, PLY and STL export
 
@@ -873,6 +887,12 @@ From a directory containing the proof input as `scene.json`, reproduce the accel
 .\blender.exe perf-render --data '{"tile_size":17,"bvh":true}' --out proof.png --width 320 --height 240 --projection perspective --camera_pos 7,5,9 --look_at 0,0,0 --legacy_lighting off --tone_map aces --exposure 1.1 --ambient_intensity 0.25 --sky_color '#bfd8ff' --ground_color '#253040' --path_samples 4 --path_seed 42 --path_bounces 3 --denoise on --motion_blur off --bloom_threshold 0.8 --bloom_radius 4 --bloom_intensity 0.12 --dir . --json
 ```
 
+### Milestone 26 proof
+
+![PLY and binary STL import proof](proof/milestone-26-mesh-import.png)
+
+This 512×384 fixed-seed path-traced render contains two cubes imported from [PLY](proof/milestone-26-source.ply) and a triangle imported from [binary STL](proof/milestone-26-binary.stl). Two fresh CLI workflows produced byte-identical source, round-trip, scene, and render artifacts; a repeat render also matched. [PLY round-trip](proof/milestone-26-roundtrip.ply) and [STL round-trip](proof/milestone-26-roundtrip.stl) are byte-identical to their sources. PLY SHA-256: `eb6b3885335dca549d153e058d701cd476e7b2902fae9715167697e26bba2ca5`; STL SHA-256: `63884b776ecdc2981c76fbaec8541793e3b30a3395847d307b5e362301a761bc`; binary STL SHA-256: `9c0681f628997478591cceb86d7ca3c7869a378df98846e5cd662106355b741d`; render SHA-256: `8f2fec6724d74c284f6b3ad35bc09a67dcde218a98759ee728129e34ef9a30c4`; scene SHA-256: `3b28707eb5104fb497bd5bc9a6ffc479bb9da90907798ae28dd24da2988f3e22`. The reproducible final input is [proof/milestone-26-mesh-import.scene.json](proof/milestone-26-mesh-import.scene.json), and all comparisons are recorded in [the verification manifest](proof/milestone-26-verification.json). Blood checks pass with 541/541 tests; MCP unit tests pass 14/14, and the mesh-import integration verifies two independent workflows, exact round-trips, binary STL, and atomic errors.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -880,7 +900,7 @@ From a directory containing the proof input as `scene.json`, reproduce the accel
 | `new` | Create an empty scene |
 | `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus`, `curve`, `text` or `metaball` (torus takes `--major-radius`/`--minor-radius`, `--segments`, `--rings`), with optional TRS, truecolor, PBR/refractive materials and PNG albedo/normal/bump texture controls |
 | `op <target> <op>` | `transform`, `extrude`, `solidify`, `subdivide`, `subsurface`, `decimate`, `knife`, `loopcut`, `bevel`, `material`, `color` or `boolean`; `material` accepts PBR/refraction and PNG texture options and `boolean` accepts `mode`, `with`, `resolution` |
-| `import <file>` | Import OBJ, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian BLEND classic mesh data with atomic undoable additions |
+| `import <file>` | Import OBJ, ASCII PLY, ASCII/binary STL, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian BLEND classic mesh data with atomic undoable additions |
 | `light` | Set directional light name, direction, intensity, truecolor and shadows |
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
@@ -1003,6 +1023,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Collaboration is local-file optimistic concurrency for full scenes, not live sessions, CRDTs, or field-level merges; a crashed publisher can leave `.lock` behind for manual removal after confirming no publisher is active.
 - Plugins are declarative RPC aliases, not native add-ons or an OS sandbox; trusted local manifests can still perform their explicitly allowed scene/render/collab writes, and registry editors can change fixed params within those allowlists.
 - `perf-render` is CPU-only, uses an independent-pixel sample sequence rather than the legacy sequential tracer, and supports one still scene without motion blur; Blood 0.0.28 exposes no GPU compute API, and intersection counters are not wall-clock benchmarks.
+- PLY import accepts ASCII 1.0 only; binary PLY and glTF import are not yet supported, while binary STL imports and re-exports as deterministic ASCII STL.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.

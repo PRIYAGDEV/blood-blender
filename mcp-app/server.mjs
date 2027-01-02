@@ -581,12 +581,12 @@ server.registerTool(
 server.registerTool(
   "scene_import",
   {
-    title: "Import OBJ Mesh",
-    description: "Import OBJ, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian .blend mesh data into the current scene.",
+    title: "Import Mesh",
+    description: "Import OBJ, ASCII PLY, ASCII/binary STL, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian .blend mesh data into the current scene.",
     inputSchema: {
       path: z.string(),
       name: z.string().optional(),
-      format: z.enum(["obj", "fbx", "usd", "usda", "blend"]).optional(),
+      format: z.enum(["obj", "ply", "stl", "fbx", "usd", "usda", "blend"]).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,

@@ -1,0 +1,126 @@
+namespace blender
+
+fn mesh_import_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let first = default_transform()
+    s.add(Node { name: "first", parent: .None, transform: first, mesh: cube(2.0)?, material: .None })?
+    let second = default_transform()
+    second.pos = Vec3 { x: 10.0, y: 2.0, z: -3.0 }
+    s.add(Node { name: "second", parent: .None, transform: second, mesh: cube(2.0)?, material: .None })?
+    s
+}
+
+fn mesh_import_test_scene_with(mesh: IndexedMesh) -> Scene fails { SceneError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "mesh", parent: .None, transform: default_transform(), mesh: mesh.clone(), material: .None })?
+    s
+}
+
+fn mesh_import_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+fn mesh_import_test_binary_triangle() -> Vec<u8> {
+    let out = Vec.filled<u8>(80u64, 0u8)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0x3f800000u32)
+    let points = [0xbf800000u32, 0xbf800000u32, 0u32, 0x3f800000u32, 0xbf800000u32, 0u32, 0u32, 0x3f800000u32, 0u32]
+    for i in 0..points.len() {
+        out.push_u32_le(points[i])
+    }
+    out.push_u16_le(0u16)
+    out
+}
+
+test "PLY import reproduces deterministic export bytes exactly" {
+    let s = mesh_import_test_scene()?
+    let text = export_scene_ply(s)?
+    let first = parse_ply(text)?
+    let second = parse_ply(export_scene_ply(mesh_import_test_scene()?)?)?
+    assert first.positions.len() == 16u64 && first.triangles.len() == 24u64
+    assert mesh_hash_with_normals(first.clone()) == mesh_hash_with_normals(second)
+    let imported = mesh_import_test_scene_with(first)?
+    assert export_scene_ply(imported)? == text
+}
+
+test "PLY import preserves supplied normals UVs and polygon triangulation" {
+    let text = "ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty float u\nproperty float v\nelement face 1\nproperty list uchar uint vertex_indices\nend_header\n-1 -1 0 0 0 2 0 0\n1 -1 0 0 0 2 1 0\n1 1 0 0 0 2 1 1\n-1 1 0 0 0 2 0 1\n4 0 1 2 3\n"
+    let mesh = parse_ply(text)?
+    assert mesh.positions.len() == 4u64 && mesh.triangles.len() == 2u64
+    assert mesh.uvs[2].x == 1.0 && mesh.uvs[2].y == 1.0
+    assert approx(mesh.normals[0].z, 1.0, 0.000001)
+    assert mesh.triangles[1].a == 0u32 && mesh.triangles[1].b == 2u32 && mesh.triangles[1].c == 3u32
+}
+
+test "ASCII STL import reproduces deterministic export bytes exactly" {
+    let s = mesh_import_test_scene()?
+    let text = export_scene_stl(s)?
+    let first = parse_stl(std.bytes.of_str(text))?
+    let second = parse_stl(std.bytes.of_str(export_scene_stl(mesh_import_test_scene()?)?))?
+    assert first.positions.len() == 72u64 && first.triangles.len() == 24u64
+    assert mesh_hash_with_normals(first.clone()) == mesh_hash_with_normals(second)
+    let imported = mesh_import_test_scene_with(first)?
+    assert export_scene_stl(imported)? == text
+}
+
+test "binary STL import is deterministic and validates truncated data" {
+    let bytes = mesh_import_test_binary_triangle()
+    let first = parse_stl(bytes.clone())?
+    let second = parse_stl(bytes)?
+    assert first.positions.len() == 3u64 && first.triangles.len() == 1u64
+    assert approx(first.positions[1].x, 1.0, 0.000001)
+    assert approx(first.normals[0].z, 1.0, 0.000001)
+    assert mesh_hash_with_normals(first) == mesh_hash_with_normals(second)
+    let truncated = mesh_import_test_binary_triangle()
+    let _ = truncated.pop()?
+    let rejected: Option<IndexedMesh> = try { parse_stl(truncated)? }
+    assert rejected.is_none()
+}
+
+test "PLY STL format resolution and malformed inputs fail cleanly" {
+    assert parse_import_format("x.ply", .None) is .Some(ImportFormat.Ply)
+    assert parse_import_format("x.stl", .None) is .Some(ImportFormat.Stl)
+    assert parse_import_format("x.obj", .Some("PLY")) is .Some(ImportFormat.Ply)
+    assert parse_import_format("x.obj", .Some("stl")) is .Some(ImportFormat.Stl)
+    assert parse_import_format("x.obj", .Some("bad")).is_none()
+    let binary_ply: Option<IndexedMesh> = try { parse_ply("ply\nformat binary_little_endian 1.0\nend_header\n")? }
+    assert binary_ply.is_none()
+    let missing_format: Option<IndexedMesh> = try { parse_ply("ply\nelement vertex 0\nelement face 0\nend_header\n")? }
+    assert missing_format.is_none()
+    let bad_index: Option<IndexedMesh> = try { parse_ply("ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar uint vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 9\n")? }
+    assert bad_index.is_none()
+    let bad_stl: Option<IndexedMesh> = try { parse_stl(std.bytes.of_str("solid x\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nendloop\nendfacet\nendsolid x"))? }
+    assert bad_stl.is_none()
+    let empty_stl: Option<IndexedMesh> = try { parse_stl(Vec.new<u8>())? }
+    assert empty_stl.is_none()
+}
+
+test "PLY and STL RPC round trips are exact and failures are atomic" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(mesh_import_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"first\",\"kind\":\"cube\",\"size\":2},{\"name\":\"second\",\"kind\":\"cube\",\"size\":2,\"pos\":[10,2,-3]}]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        assert handle_line(mesh_import_test_rpc("2", "export", "{\"out\":\"scene.ply\",\"format\":\"ply\"}"), ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert handle_line(mesh_import_test_rpc("3", "export", "{\"out\":\"scene.stl\",\"format\":\"stl\"}"), ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        let ply = std.sys.Fs.read_text("scene.ply")?
+        let stl = std.sys.Fs.read_text("scene.stl")?
+        assert handle_line(mesh_import_test_rpc("4", "create_scene", "{\"objects\":[]}"), ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert handle_line(mesh_import_test_rpc("5", "import", "{\"path\":\"scene.ply\",\"name\":\"ply-mesh\",\"format\":\"ply\"}"), ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert handle_line(mesh_import_test_rpc("6", "export", "{\"out\":\"roundtrip.ply\",\"format\":\"ply\"}"), ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert std.sys.Fs.read_text("roundtrip.ply")? == ply
+        assert handle_line(mesh_import_test_rpc("7", "create_scene", "{\"objects\":[]}"), ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert handle_line(mesh_import_test_rpc("8", "import", "{\"path\":\"scene.stl\",\"name\":\"stl-mesh\",\"format\":\"stl\"}"), ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert handle_line(mesh_import_test_rpc("9", "export", "{\"out\":\"roundtrip.stl\",\"format\":\"stl\"}"), ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert std.sys.Fs.read_text("roundtrip.stl")? == stl
+        let before = std.sys.Fs.read_text("scene.json")?
+        std.sys.write_text("bad.ply", "ply\nformat binary_little_endian 1.0\nend_header\n")?
+        let rejected = handle_line(mesh_import_test_rpc("10", "import", "{\"path\":\"bad.ply\",\"format\":\"ply\"}"), ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false") && rejected.contains("ASCII 1.0 only")
+        assert std.sys.Fs.read_text("scene.json")? == before
+        std.sys.write_text("bad.stl", "solid x\nfacet normal 0 0 1\n")?
+        let rejected_stl = handle_line(mesh_import_test_rpc("11", "import", "{\"path\":\"bad.stl\",\"format\":\"stl\"}"), ".", DEFAULT_MAX_TRIS)
+        assert rejected_stl.contains("\"ok\":false")
+        assert std.sys.Fs.read_text("scene.json")? == before
+    }
+}

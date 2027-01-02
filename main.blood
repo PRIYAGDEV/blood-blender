@@ -615,11 +615,11 @@ fn run_import(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         cli.opts.get("file") ?? ""
     }
     if path.is_empty() {
-        return fail_with(.Usage, "import needs a path: import <file> [--name N] [--format obj|fbx|usd|usda|blend]", cli.json, "null")
+        return fail_with(.Usage, "import needs a path: import <file> [--name N] [--format obj|ply|stl|fbx|usd|usda|blend]", cli.json, "null")
     }
     let name = cli.opts.get("name") ?? obj_default_name(path)
     let format = parse_import_format(path, cli.opts.get("format")) ?? {
-        return fail_with(.Usage, "import format must be obj, fbx, usd, usda or blend", cli.json, "null")
+        return fail_with(.Usage, "import format must be obj, ply, stl, fbx, usd, usda or blend", cli.json, "null")
     }
     if format != ImportFormat.Obj {
         return run_import_interop(cli, path, name, format)

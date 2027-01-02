@@ -2,6 +2,8 @@ namespace blender
 
 @derive(Copy, std.Eq) pub enum ImportFormat {
     Obj
+    Ply
+    Stl
     Fbx
     Usd
     Blend
@@ -15,12 +17,16 @@ pub fn parse_import_format(path: str, explicit: Option<str>) -> Option<ImportFor
     if explicit is .Some(value) {
         let lower = std.text.ascii_lower_str(value)
         if lower == "obj" { return .Some(ImportFormat.Obj) }
+        if lower == "ply" { return .Some(ImportFormat.Ply) }
+        if lower == "stl" { return .Some(ImportFormat.Stl) }
         if lower == "fbx" { return .Some(ImportFormat.Fbx) }
         if lower == "usd" || lower == "usda" { return .Some(ImportFormat.Usd) }
         if lower == "blend" { return .Some(ImportFormat.Blend) }
         return .None
     }
     let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".ply") { return .Some(ImportFormat.Ply) }
+    if lower.ends_with(".stl") { return .Some(ImportFormat.Stl) }
     if lower.ends_with(".fbx") { return .Some(ImportFormat.Fbx) }
     if lower.ends_with(".usd") || lower.ends_with(".usda") { return .Some(ImportFormat.Usd) }
     if lower.ends_with(".blend") { return .Some(ImportFormat.Blend) }
@@ -474,8 +480,16 @@ fn interop_import_name(base: str, imported: str, count: u64, index: u64) -> str 
     "${base}-${suffix}"
 }
 
+fn interop_single_node(node: Node) -> Vec<Node> {
+    let nodes = Vec.new<Node>()
+    let _ = nodes.push(node.clone())
+    nodes
+}
+
 pub fn import_interop_scene(move s: Scene, path: str, name: str, format: ImportFormat) -> Scene needs { std.sys.Fs } fails { SceneError, FileFormatError, std.sys.IoError } {
     let nodes = match format {
+        .Ply => interop_single_node(read_ply_node(path)?),
+        .Stl => interop_single_node(read_stl_node(path)?),
         .Fbx => parse_fbx(interop_read_text(path, "FBX")?)?,
         .Usd => parse_usda(interop_read_text(path, "USD")?)?,
         .Blend => read_blend_nodes(path)?,
