@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op import light particle rig physics wave inspect snapshot rollback keyframe render render-layers sequence-render grease-render asset-index collab plugin render-frame export serve proof-scene"
+const VERBS: str = "new add op import light particle rig physics wave inspect snapshot rollback keyframe render render-layers sequence-render grease-render asset-index collab plugin perf-render render-frame export serve proof-scene"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -167,7 +167,7 @@ fn cli_tone_map_option(o: Options, fallback: ToneMap) -> Option<ToneMap> {
 /// dozen flags, and an old v1/v2 document that has no block falls back to the
 /// legacy defaults exactly as before. An explicit CLI key still wins over the
 /// scene, so a caller can always override one knob for one render.
-fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Option<RenderOptions> {
+fn cli_render_options_default(o: Options, scene_settings: Option<SceneSettings>, path_default: Option<bool>) -> Option<RenderOptions> {
     let defaults = default_render_options()
     let scene_defaults = if scene_settings is .Some(s) {
         settings_to_render_options(s, defaults.shadows, defaults.ssaa)
@@ -181,6 +181,9 @@ fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Opti
         cli_bool_option(o, "night", false)
     } ?? { return .None }
     let base = if preset { quality_render_options() } else { scene_defaults }
+    if path_default is .Some(value) {
+        base.path_tracing = value
+    }
     let shadows = cli_bool_option(o, "shadows", base.shadows) ?? { return .None }
     let ssaa = cli_ssaa_option(o, base.ssaa) ?? { return .None }
     let legacy = cli_bool_option(o, "legacy_lighting", base.legacy_lighting) ?? { return .None }
@@ -218,6 +221,10 @@ fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Opti
         ShadingError.Invalid { .. } => return .None,
     }
     .Some(options)
+}
+
+fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Option<RenderOptions> {
+    cli_render_options_default(o, scene_settings, .None)
 }
 
 /// Render options with only `shadows` and `ssaa` set, every quality knob at its
@@ -1073,6 +1080,47 @@ fn run_render_layers(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with(layers_result_json(config, outputs, width, height), cli.json, summary_json(s))
 }
 
+fn run_perf(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = cli.opts.get("data") ?? "{}"
+    let data = wave_json_value(text) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let config = perf_parse(data) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let out = cli.opts.get("out") ?? "perf.png"
+    let width = cli.opts.uint("width", 256).to_u32()
+    let height = cli.opts.uint("height", 256).to_u32()
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let options = cli_render_options_default(cli.opts, Option<SceneSettings>.Some(s.settings.clone()), Option<bool>.Some(true)) ?? {
+        return fail_with(.Usage, "invalid perf-render options", cli.json, "null")
+    }
+    let request = cli_camera_request(cli, s, width, height) catch {
+        CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
+    } ?? {
+        return fail_with(.Usage, CAMERA_ERROR, cli.json, "null")
+    }
+    let textured = texture_load_scene(s.clone(), cli.dir) catch {
+        error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+    }
+    let options = hdri_render_options(textured, cli.dir, options) catch {
+        error => return fail_with(.InvalidScene, wave_error_message(error), cli.json, "null"),
+    }
+    let result = perf_render(textured, request, width, height, options, config) catch {
+        CameraError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+    }
+    make_parent_dirs(out) catch {
+        _ => return fail_with(.Io, "could not create parent directory for '$out'", cli.json, "null")
+    }
+    std.sys.Fs.write(out, result.png) catch {
+        _ => return fail_with(.Io, "could not write '$out'", cli.json, "null")
+    }
+    let escaped_out = json_escape(out)
+    ok_with("{\"rendered\":\"$escaped_out\",\"stats\":${result.stats_json}}", cli.json, summary_json(s))
+}
+
 fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let out = cli.opts.get("out") ?? "render.png"
     let width = cli.opts.uint("width", 512).to_u32()
@@ -1888,6 +1936,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_rollback(cli)
     } else if verb == "render" {
         run_render(cli)
+    } else if verb == "perf-render" {
+        run_perf(cli)
     } else if verb == "render-layers" {
         run_render_layers(cli)
     } else if verb == "sequence-render" {

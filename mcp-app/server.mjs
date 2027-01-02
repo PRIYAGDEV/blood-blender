@@ -854,6 +854,61 @@ server.registerTool(
 );
 
 server.registerTool(
+  "scene_perf_render",
+  {
+    title: "Render Tiled Path Tracing with BVH",
+    description: "Render deterministic independent-pixel tiles with optional BVH acceleration and return tile, node-test, and triangle-test statistics. CPU only; no GPU dependency.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ tile_size?: 1..512 (default 64), bvh?: boolean (default true) }"),
+      view: viewSchema,
+      out: z.string().optional(),
+      width: z.number().int().min(1).max(2048).optional(),
+      height: z.number().int().min(1).max(2048).optional(),
+      shadows: z.boolean().optional(),
+      projection: z.enum(["orthographic", "perspective"]).optional(),
+      camera_pos: z.string().optional(),
+      look_at: z.string().optional(),
+      up: z.string().optional(),
+      fov: z.number().gt(1).lt(179).optional(),
+      focal: z.number().positive().optional(),
+      roll: z.number().optional(),
+      near: z.number().positive().optional(),
+      far: z.number().positive().optional(),
+      quality: z.boolean().optional(),
+      legacy_lighting: z.boolean().optional(),
+      tone_map: z.enum(["fiction", "aces", "reinhard"]).optional(),
+      exposure: z.number().min(0).max(64).optional(),
+      ambient_intensity: z.number().min(0).max(4).optional(),
+      shadow_radius: z.number().min(0).max(32).optional(),
+      shadow_bias: z.number().min(0).max(16).optional(),
+      sky_color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
+      ground_color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
+      bloom_threshold: z.number().min(0).max(1).optional(),
+      bloom_radius: z.number().min(0).max(32).optional(),
+      bloom_intensity: z.number().min(0).max(4).optional(),
+      ...pathTraceRenderSchema,
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, view, out, width, height, shadows, projection, dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = { data: data || {}, view: view || lastView, width: width || 256, height: height || 256, path_tracing: true };
+    if (shadows !== undefined) params.shadows = shadows;
+    if (projection !== undefined) params.projection = projection;
+    for (const [key, value] of Object.entries(rest)) {
+      if (value !== undefined) params[key] = value;
+    }
+    params.out = toPosixPath(resolve(targetDir, out || "perf.png"));
+    const res = await client.call(targetDir, "perf_render", params);
+    const stats = res?.data?.stats;
+    recordActivity("perf_render", res?.ok ? `Rendered ${stats?.tiles ?? 0} tiles with ${stats?.triangle_tests ?? 0} triangle tests` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { view, lastAction: res?.ok ? `Rendered ${stats?.tiles ?? 0} performance tiles` : "Performance render failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
   "scene_render",
   {
     title: "Render Scene View",

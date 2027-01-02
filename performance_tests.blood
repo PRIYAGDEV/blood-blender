@@ -1,0 +1,241 @@
+namespace blender
+
+fn perf_test_stats() -> PathStats {
+    PathStats { tiles: 0u64, node_tests: 0u64, triangle_tests: 0u64 }
+}
+
+fn perf_test_triangle(z: f64, x: f64) -> PathTriangle {
+    let normal = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let material = ResolvedMaterial { base: Vec3 { x: 1.0, y: 1.0, z: 1.0 }, metallic: 0.0, roughness: 0.5, emission: 0.0 }
+    PathTriangle {
+        a: Vec3 { x: x - 1.0, y: -1.0, z }
+        b: Vec3 { x: x + 1.0, y: -1.0, z }
+        c: Vec3 { x, y: 1.0, z }
+        na: normal
+        nb: normal
+        nc: normal
+        ua: zero_vec()
+        ub: zero_vec()
+        uc: zero_vec()
+        material
+        texture: .None
+    }
+}
+
+fn perf_test_origin() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 10.0 }
+}
+
+fn perf_test_direction() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+}
+
+fn perf_test_scene() -> Scene fails { SceneError, MeshError, LightError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add_material(Material { name: "ground", base_color: "#334455", metallic: 0.0, roughness: 0.45, emission: 0.0, alpha: 1.0 })?
+    s.add_material(Material { name: "red", base_color: "#ff5533", metallic: 0.0, roughness: 0.45, emission: 0.0, alpha: 1.0 })?
+    let ground_transform = default_transform()
+    ground_transform.pos = Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+    s.add(Node { name: "ground", parent: .None, transform: ground_transform, mesh: plane(8.0, 1u32)?, material: .Some("ground") })?
+    let cube_transform = default_transform()
+    cube_transform.pos = Vec3 { x: -1.2, y: 0.0, z: 0.0 }
+    s.add(Node { name: "cube", parent: .None, transform: cube_transform, mesh: cube(1.2)?, material: .Some("red") })?
+    let sphere_transform = default_transform()
+    sphere_transform.pos = Vec3 { x: 1.4, y: 0.0, z: 0.0 }
+    s.add(Node { name: "sphere", parent: .None, transform: sphere_transform, mesh: sphere(0.7, 12u32, 6u32)?, material: .Some("red") })?
+    set_directional_light(mut s, .None, Vec3 { x: -0.5, y: -1.0, z: -0.3 }, 1.5, "#fff2df", true)?
+    s.camera.pos = Vec3 { x: 4.0, y: 3.0, z: 6.0 }
+    s.camera.target = zero_vec()
+    s
+}
+
+fn perf_test_options() -> RenderOptions {
+    let options = legacy_options(true, 1u32)
+    options.path_tracing = true
+    options.path_samples = 2u64
+    options.path_seed = 42u64
+    options.path_bounces = 2u64
+    options.tone_map = .Aces
+    options.legacy_lighting = false
+    options
+}
+
+fn perf_test_request(s: Scene, width: u32, height: u32) -> CameraRequest fails { CameraError } {
+    CameraRequest { projection: .Perspective, view: .Iso, camera: perspective_camera_for_scene(s, width, height)? }
+}
+
+fn perf_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+fn perf_test_sha256(bytes: Vec<u8>) -> str {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(bytes)
+    std.enc.hex_32(hasher.finish())
+}
+
+test "performance config defaults and rejects invalid tile sizes" {
+    let defaults = perf_parse(wave_json_value("{}")?)?
+    assert defaults.tile_size == 64u32 && defaults.bvh
+    let custom = perf_parse(wave_json_value("{\"tile_size\":17,\"bvh\":false}")?)?
+    assert custom.tile_size == 17u32 && !custom.bvh
+    assert plugin_method_allowed("render.write", "perf_render")
+    assert plugin_method_allowed("render.write", "perf-render")
+    assert !plugin_method_allowed("scene.read", "perf_render")
+    let cli_options = Options.new()
+    let _ = cli_options.keys.push("denoise")
+    let _ = cli_options.values.push("on")
+    let defaulted = cli_render_options_default(cli_options, Option<SceneSettings>.None, Option<bool>.Some(true)) ?? { assert false }
+    assert defaulted.path_tracing && defaulted.denoise
+    let _ = cli_options.keys.push("path_tracing")
+    let _ = cli_options.values.push("off")
+    assert cli_render_options_default(cli_options, Option<SceneSettings>.None, Option<bool>.Some(true)).is_none()
+    for text in ["{\"tile_size\":0}", "{\"tile_size\":513}", "{\"tile_size\":-1}", "{\"tile_size\":1.5}", "{\"bvh\":1}", "[]"] {
+        let rejected: Option<PerfConfig> = try { perf_parse(wave_json_value(text)?)? }
+        assert rejected.is_none()
+    }
+}
+
+test "performance BVH matches linear hits for empty single and multiple triangles" {
+    let origin = perf_test_origin()
+    let direction = perf_test_direction()
+    let empty = Vec.new<PathTriangle>()
+    let empty_bvh = path_bvh_build(empty.clone())
+    assert empty_bvh.nodes.is_empty() && empty_bvh.order.is_empty()
+    let empty_hit = path_nearest(empty.clone(), empty_bvh, true, origin, direction, 100.0, mut perf_test_stats())
+    assert empty_hit.is_none()
+    let single = Vec.new<PathTriangle>()
+    let _ = single.push(perf_test_triangle(0.0, 0.0))
+    let single_bvh = path_bvh_build(single.clone())
+    assert single_bvh.nodes.len() == 1u64 && single_bvh.order.len() == 1u64
+    let linear_single = path_nearest_linear(single.clone(), origin, direction, 100.0, mut perf_test_stats()) ?? { assert false }
+    let bvh_single = path_nearest(single.clone(), single_bvh, true, origin, direction, 100.0, mut perf_test_stats()) ?? { assert false }
+    assert linear_single.index == bvh_single.index && approx(linear_single.distance, bvh_single.distance, 0.0000001)
+    let multiple = Vec.new<PathTriangle>()
+    for i in 0..9u64 {
+        let _ = multiple.push(perf_test_triangle(i.to_f64() * 0.5, (i % 3u64).to_f64() * 0.25))
+    }
+    let bvh = path_bvh_build(multiple.clone())
+    assert bvh.nodes.len() > 1u64 && bvh.order.len() == multiple.len()
+    for x in [-2.0f64, 0.0, 0.25, 0.5, 2.0] {
+        let ray_origin = Vec3 { x, y: 0.0, z: 10.0 }
+        let linear = path_nearest_linear(multiple.clone(), ray_origin, direction, 100.0, mut perf_test_stats())
+        let accelerated = path_nearest(multiple.clone(), bvh, true, ray_origin, direction, 100.0, mut perf_test_stats())
+        if linear is .Some(expected) {
+            let actual = accelerated ?? { assert false }
+            assert actual.index == expected.index
+            assert approx(actual.distance, expected.distance, 0.0000001)
+            assert approx(actual.u, expected.u, 0.0000001)
+            assert approx(actual.v, expected.v, 0.0000001)
+        } else {
+            assert accelerated.is_none()
+        }
+    }
+}
+
+test "performance BVH preserves equal-distance ties limits and conservative bounds" {
+    let triangles = Vec.new<PathTriangle>()
+    let _ = triangles.push(perf_test_triangle(0.0, 0.0))
+    let _ = triangles.push(perf_test_triangle(0.0, 0.0))
+    for i in 2..8u64 {
+        let _ = triangles.push(perf_test_triangle(-i.to_f64(), 0.0))
+    }
+    let bvh = path_bvh_build(triangles.clone())
+    let linear = path_nearest_linear(triangles.clone(), perf_test_origin(), perf_test_direction(), 100.0, mut perf_test_stats()) ?? { assert false }
+    let accelerated = path_nearest(triangles.clone(), bvh, true, perf_test_origin(), perf_test_direction(), 100.0, mut perf_test_stats()) ?? { assert false }
+    assert linear.index == 0u64 && accelerated.index == 0u64
+    let at_limit_linear = path_nearest_linear(triangles.clone(), perf_test_origin(), perf_test_direction(), 10.0, mut perf_test_stats())
+    let at_limit_bvh = path_nearest(triangles, bvh, true, perf_test_origin(), perf_test_direction(), 10.0, mut perf_test_stats())
+    assert at_limit_linear.is_none() && at_limit_bvh.is_none()
+    let bounds = Aabb { min: Vec3 { x: -1.0, y: -1.0, z: 0.0 }, max: Vec3 { x: 1.0, y: 1.0, z: 0.0 } }
+    let epsilon_origin = Vec3 { x: 1.00000005, y: 0.0, z: 1.0 }
+    assert path_ray_bounds(bounds, epsilon_origin, perf_test_direction(), 100.0)
+    let outside_origin = Vec3 { x: 1.000001, y: 0.0, z: 1.0 }
+    assert !path_ray_bounds(bounds, outside_origin, perf_test_direction(), 100.0)
+    assert !path_ray_bounds(bounds, Vec3 { x: 2.0, y: 0.0, z: 1.0 }, zero_vec(), 100.0)
+}
+
+test "performance tiles and BVH are byte-identical and report deterministic counters" {
+    let s = perf_test_scene()?
+    let request = perf_test_request(s.clone(), 24u32, 16u32)?
+    let options = perf_test_options()
+    let whole = pathtrace_render_tiled(s.clone(), request, 24u32, 16u32, options, 64u32, true)?
+    let tiled = pathtrace_render_tiled(s.clone(), request, 24u32, 16u32, options, 7u32, true)?
+    let linear = pathtrace_render_tiled(s.clone(), request, 24u32, 16u32, options, 7u32, false)?
+    assert whole.0.pixels == tiled.0.pixels && tiled.0.pixels == linear.0.pixels
+    assert whole.1.tiles == 1u64 && tiled.1.tiles == 12u64 && linear.1.tiles == 12u64
+    assert whole.1.node_tests > 0u64 && tiled.1.node_tests > 0u64 && linear.1.node_tests == 0u64
+    assert tiled.1.triangle_tests < linear.1.triangle_tests
+    let config = PerfConfig { tile_size: 7u32, bvh: true }
+    let first = perf_render(s.clone(), request, 24u32, 16u32, options, config)?
+    let second = perf_render(s, request, 24u32, 16u32, options, config)?
+    assert first.png == second.png && first.stats_json == second.stats_json
+    assert first.png == pathtrace_encode(tiled.0)?
+    assert first.stats_json.contains("\"width\":24") && first.stats_json.contains("\"height\":16")
+    assert first.stats_json.contains("\"tile_size\":7") && first.stats_json.contains("\"bvh\":true")
+    assert first.stats_json.contains("\"tiles\":12")
+}
+
+test "performance render rejects disabled path tracing motion blur and zero tiles" {
+    let s = perf_test_scene()?
+    let request = perf_test_request(s.clone(), 16u32, 16u32)?
+    let options = perf_test_options()
+    let disabled = options
+    disabled.path_tracing = false
+    let no_path: Option<PerfResult> = try { perf_render(s.clone(), request, 16u32, 16u32, disabled, PerfConfig { tile_size: 64u32, bvh: true })? }
+    assert no_path.is_none()
+    let blurred = options
+    blurred.motion_blur = true
+    let no_motion: Option<PerfResult> = try { perf_render(s.clone(), request, 16u32, 16u32, blurred, PerfConfig { tile_size: 64u32, bvh: true })? }
+    assert no_motion.is_none()
+    let zero_tile: Option<(image.Image, PathStats)> = try { pathtrace_render_tiled(s, request, 16u32, 16u32, options, 0u32, true)? }
+    assert zero_tile.is_none()
+}
+
+test "performance RPC is repeatable atomic and supports both method spellings" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(perf_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"ground\",\"kind\":\"plane\",\"size\":8,\"pos\":[0,-1,0]},{\"name\":\"cube\",\"kind\":\"cube\",\"size\":1.2,\"pos\":[-1,0,0]},{\"name\":\"sphere\",\"kind\":\"sphere\",\"segments\":12,\"rings\":6,\"pos\":[1.4,0,0]}]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let request = perf_test_rpc("2", "perf_render", "{\"data\":{\"tile_size\":7,\"bvh\":true},\"out\":\"perf.png\",\"width\":24,\"height\":16,\"projection\":\"perspective\",\"camera_pos\":[4,3,6],\"look_at\":[0,0,0],\"path_tracing\":true,\"path_samples\":2,\"path_seed\":7,\"path_bounces\":2,\"denoise\":true,\"motion_blur\":false,\"tone_map\":\"aces\"}")
+        let first = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true") && first.contains("\"tiles\":12") && first.contains("\"bvh\":true")
+        let png = std.sys.Fs.read("perf.png")?
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let second = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert first == second
+        assert png == std.sys.Fs.read("perf.png")?
+        let alias = handle_line(perf_test_rpc("3", "perf-render", "{\"data\":{\"tile_size\":64,\"bvh\":false},\"out\":\"alias.png\",\"width\":24,\"height\":16,\"projection\":\"perspective\",\"camera_pos\":[4,3,6],\"look_at\":[0,0,0],\"path_samples\":2,\"path_seed\":7,\"path_bounces\":2,\"denoise\":true,\"motion_blur\":false,\"tone_map\":\"aces\"}"), ".", DEFAULT_MAX_TRIS)
+        assert alias.contains("\"ok\":true") && alias.contains("\"tiles\":1") && alias.contains("\"bvh\":false")
+        assert png == std.sys.Fs.read("alias.png")?
+        for request in [
+            perf_test_rpc("4", "perf_render", "{\"data\":{\"tile_size\":0},\"out\":\"bad-tile.png\",\"width\":24,\"height\":16}"),
+            perf_test_rpc("5", "perf_render", "{\"data\":{},\"out\":\"bad-path.png\",\"width\":24,\"height\":16,\"path_tracing\":false}"),
+            perf_test_rpc("6", "perf_render", "{\"data\":{},\"out\":\"bad-motion.png\",\"width\":24,\"height\":16,\"path_tracing\":true,\"motion_blur\":true}"),
+            perf_test_rpc("7", "perf_render", "{\"data\":[],\"out\":\"bad-data.png\",\"width\":24,\"height\":16}")
+        ] {
+            let rejected = handle_line(request, ".", DEFAULT_MAX_TRIS)
+            assert rejected.contains("\"ok\":false")
+        }
+        assert !std.sys.Fs.exists("bad-tile.png")?
+        assert !std.sys.Fs.exists("bad-path.png")?
+        assert !std.sys.Fs.exists("bad-motion.png")?
+        assert !std.sys.Fs.exists("bad-data.png")?
+        assert png == std.sys.Fs.read("perf.png")?
+        assert scene_before == std.sys.Fs.read_text("scene.json")?
+    }
+}
+
+test "performance refactor preserves the legacy path-tracing PNG bytes" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(perf_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"ground\",\"kind\":\"plane\",\"size\":8,\"pos\":[0,-1,0]},{\"name\":\"cube\",\"kind\":\"cube\",\"size\":1.2,\"pos\":[-1,0,0]}]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let request = perf_test_rpc("2", "render_frame", "{\"frame\":0,\"out\":\"legacy.png\",\"width\":32,\"height\":32,\"ssaa\":1,\"projection\":\"perspective\",\"camera_pos\":[4,3,6],\"look_at\":[0,0,0],\"path_tracing\":true,\"path_samples\":2,\"path_seed\":7,\"path_bounces\":2,\"denoise\":true,\"motion_blur\":false,\"tone_map\":\"aces\"}")
+        let first = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        let png = std.sys.Fs.read("legacy.png")?
+        assert perf_test_sha256(png) == "3309ca43ed974137dc1b066bca5184efe2520f7a78bdcf59dcf371e5598be796"
+        let second = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert first == second
+        assert png == std.sys.Fs.read("legacy.png")?
+    }
+}

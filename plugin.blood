@@ -123,7 +123,7 @@ fn plugin_method_allowed(permission: str, method: str) -> bool {
         return method == "new" || method == "create_scene" || method == "scene_patch" || method == "auto_layout" || method == "undo" || method == "redo" || method == "add" || method == "op" || method == "import" || method == "keyframe" || method == "wave" || method == "particle" || method == "rig" || method == "physics" || method == "snapshot" || method == "rollback"
     }
     if permission == "render.write" {
-        return method == "render" || method == "render_frame" || method == "render-layers" || method == "render_layers" || method == "sequence_render" || method == "grease_render" || method == "asset_index" || method == "export"
+        return method == "render" || method == "render_frame" || method == "render-layers" || method == "render_layers" || method == "sequence_render" || method == "grease_render" || method == "asset_index" || method == "export" || method == "perf_render" || method == "perf-render"
     }
     permission == "collab.write" && method == "collab"
 }

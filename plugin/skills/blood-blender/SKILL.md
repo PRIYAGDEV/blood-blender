@@ -3,7 +3,7 @@ name: blood-blender
 description: Open the live Blood Blender 3D Studio side-pane viewport and build, inspect, light, animate, import, export, or render deterministic 3D scenes via the blood-blender_studio MCP server. Use when the user invokes /blood-blender or asks to model/preview/inspect 3D scenes in Blood Blender.
 ---
 
-# Blood Blender Studio (v0.17.0)
+# Blood Blender Studio (v0.18.0)
 
 Drive deterministic headless 3D scenes through the `blood-blender_studio` MCP server. Only `open_viewport` opens the side-pane tab — all other scene tools update state quietly without opening extra tabs.
 
@@ -31,6 +31,7 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 ### Inspection, Rendering & Animation
 - `scene_inspect` — AABBs, world AABBs, topology flags (`watertight`/`oriented`/`manifold`), and pairwise AABB overlap warnings
 - `scene_render` — render PNG with `ssaa` (`1|2|4`), `shadows`, perspective/quality controls, deterministic post-tone-mapping `bloom_threshold` (0..1), `bloom_radius` (0..32), `bloom_intensity` (0..4), or opt-in `path_tracing` with `path_samples` (1..32), `path_seed`, `path_bounces` (1..6), `denoise`, and `dof_aperture`/`dof_focus_distance`
+- `scene_perf_render` — render one still scene with deterministic independent-pixel tiles and optional BVH acceleration (`{ data: { tile_size?: 1..512, bvh?: boolean }, out?, width?, height?, ...render/path controls, dir? }`); defaults to 256×256, 64-pixel tiles, BVH on, and path tracing on, returns `tiles`/`node_tests`/`triangle_tests`, preserves identical PNG bytes across tile/BVH settings, is CPU-only, and rejects `motion_blur` (use `scene_render_frame` for temporal blur)
 - `scene_sequence_render` — deterministic timeline rendering for current-scene/color/PNG clips with inclusive ranges, opacity and fade in/out; accepts `{ data: { fps, start, end, width, height, background?, clips: [{ name, kind, start, end, opacity?, fade_in?, fade_out?, color?, image? }] }, out?, view?, projection?, ssaa?, shadows?, dir? }` and writes numbered PNGs, raw silent AVI, and a scene-relative JSON manifest with fixed timeline cameras
 - `scene_grease_render` — deterministic 2D stroke animation with normalized points, linear/smoothstep keys, round caps, stroke/key opacity, and transparent, solid-color, or current-scene backgrounds; accepts `{ data: { start, end, width, height, background?, scene?, strokes: [{ name, color?, width?, opacity?, easing?, keys: [{ frame, points, opacity? }] }] }, out?, view?, projection?, ssaa?, shadows?, dir? }` and writes numbered PNGs plus a scene-relative JSON manifest without mutating the scene
 - `scene_render_layers` — one-call named object layers with `combined`/`depth`/`normal`/`emission`/`mask` PNGs and ordered `over`/`add` opacity compositing; accepts `{ data: { layers: [{ name, objects, passes }], composite?: [{ layer, opacity?, mode? }], background? }, out?, width?, height?, ssaa?, shadows?, view?, projection?, dir? }`, preserves full-scene cameras and cross-layer shadows, and is raster-only with a 16M-sample cap
@@ -54,3 +55,4 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 2. Call `open_viewport` once to let the user inspect the live result.
 3. Run `scene_inspect` to verify triangle budget, watertightness, and overlap warnings.
 4. Use `scene_render` with `ssaa: 2` and `shadows: true` for crisp final previews.
+5. For large still-scene path traces, use `scene_perf_render` with `bvh: true`; compare `triangle_tests` rather than assuming tile size changes total work, and keep `motion_blur` off.

@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 516 tests
+   blood test      # 523 tests
    blood build     # produces blender.exe
    ```
 
@@ -70,6 +70,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe keyframe set cube1 24 --pos=3,0,0 --easing smoothstep --loop pingpong --dir . --json
 .\blender.exe render-frame 12 --out frame-12.png --ssaa 2 --dir . --json
 .\blender.exe render-frame 12 --out path-12.png --path_tracing on --path_samples 16 --path_seed 42 --path_bounces 3 --denoise on --motion_blur on --motion_shutter 0.5 --dof_aperture 0.08 --dof_focus_distance 5 --dir . --json
+.\blender.exe perf-render --data '{"tile_size":64,"bvh":true}' --out perf.png --width 256 --height 256 --path_samples 8 --path_seed 42 --path_bounces 3 --denoise on --dir . --json
 .\blender.exe particle set sparks --kind surface --target cube1 --count 64 --lifetime 48 --velocity 0,1.2,0 --gravity on --size_min 0.04 --size_max 0.12 --seed 42 --dir . --json
 .\blender.exe wave fog set --name main --density 1.1 --start 0 --end 1.2 --anisotropy 0.35 --color '#8ea9c2' --dir . --json
 .\blender.exe wave hair set --name fur --target cube1 --count 96 --length 0.75 --radius 0.018 --bend 0.45 --segments 5 --sides 4 --seed 42 --dir . --json
@@ -485,7 +486,7 @@ Path tracing is an opt-in render-local mode; scene JSON remains schema v10 and e
 
 Every triangle, pixel, sample, bounce, and temporal tap runs in a fixed order. There is no host RNG, clock, GPU, or hash iteration. Direct lighting uses deterministic shadow rays; diffuse and metallic lobes use fixed material selection with analytic dielectric highlights, avoiding unbounded stochastic firefly weights. Transmission follows Snell's law, including total internal reflection. Per-sample radiance is clamped to 8 before accumulation. The median denoiser blends 35% center with 65% local median, then exposure/tone mapping and the existing bloom pass run in that order.
 
-Motion blur evaluates adjacent integer frames and linearly blends transforms and mesh vertices at fractional tap times. It clamps negative time to frame zero and expands particles at each tap's ceiling frame, so deforming-particle motion is an approximation rather than motion-vector blur. Depth of field samples a deterministic disk lens and aims each ray at the focus plane. The tracer uses brute-force triangle intersection without a BVH or adaptive sampling; total work is capped at 4,000,000 primary samples including temporal taps, with a clean JSON error above the cap.
+Motion blur evaluates adjacent integer frames and linearly blends transforms and mesh vertices at fractional tap times. It clamps negative time to frame zero and expands particles at each tap's ceiling frame, so deforming-particle motion is an approximation rather than motion-vector blur. Depth of field samples a deterministic disk lens and aims each ray at the focus plane. Legacy `render`/`render-frame` tracing keeps its original sequential sample order and brute-force triangle intersection for byte compatibility; `perf-render` adds the deterministic BVH and independent-pixel tiling described below. Total work is capped at 4,000,000 primary samples including temporal taps, with a clean JSON error above the cap.
 
 ### Milestone 8 proof
 
@@ -837,7 +838,7 @@ Two users converge at revision 3: Alice publishes the initial scene, Bob syncs a
 
 MCP uses `scene_plugin` with the same `data` and `dir`. A schema-1 manifest declares `name`, `version`, optional `description`, `permissions`, and 1..16 `actions`. Each action names an existing RPC `method`, fixed `params`, one permission, and an optional input `allow` list. Input keys outside that list fail with `permission_denied`; fixed params are preserved when input is omitted. Registry round trips preserve empty allowlists.
 
-Permission groups are fixed: `scene.read` permits inspection/diff/history/list methods; `scene.write` permits validated scene editing and history methods; `render.write` permits render/sequence/grease/asset/export methods; `collab.write` permits the collaboration method. `serve`, arbitrary RPC methods, undeclared permissions, and method/permission mismatches are rejected during manifest validation and again when reading the registry. Disabled invocation and override violations also use `permission_denied`. Invoked methods keep their original result envelope and failure status rather than being double-wrapped.
+Permission groups are fixed: `scene.read` permits inspection/diff/history/list methods; `scene.write` permits validated scene editing and history methods; `render.write` permits render/performance-render/sequence/grease/asset/export methods; `collab.write` permits the collaboration method. `serve`, arbitrary RPC methods, undeclared permissions, and method/permission mismatches are rejected during manifest validation and again when reading the registry. Disabled invocation and override violations also use `permission_denied`. Invoked methods keep their original result envelope and failure status rather than being double-wrapped.
 
 **Limit:** manifests are trusted local configuration, not an OS security sandbox. Allowed actions can still perform their explicit scene, file, render, export, or collaboration writes, and a local registry editor can change fixed params within the same method allowlists. The registry caps at 32 plugins, manifests at 1MiB, 16 actions per plugin, and 16 override keys per action; native dynamic libraries and arbitrary code execution are intentionally unsupported.
 
@@ -846,6 +847,31 @@ Permission groups are fixed: `scene.read` permits inspection/diff/history/list m
 ![Plugin-rendered proof](proof/milestone-24-plugin.png)
 
 The [manifest](proof/milestone-24-manifest.json) creates and renders the proof scene entirely through two plugin actions. Installation first returns [disabled permission denial](proof/milestone-24-disabled.json); after enable, invocation creates the scene and [640×420 render](proof/milestone-24-plugin.png), an unapproved width override returns [permission_denied](proof/milestone-24-denied.json), and [list](proof/milestone-24-list.json) reports the enabled actions. Two fresh CLI workflows produced byte-identical [registry](proof/milestone-24-registry.json), scene, responses, and PNG. Render SHA-256: `65aaf301a50df2a923bd530657219e1fc57ee2a8f6964058d2d6981576fe7254`; registry SHA-256: `b83993d0be0405d9c1e1e57dd5352f638fbeb42198d2e831cab93209f914e6c3`; scene SHA-256: `58a5ff61c2aca1a2b77236384ed756a013504e275111d8bdd249a5c9709b13cf`. The final input is [proof/milestone-24-plugin.scene.json](proof/milestone-24-plugin.scene.json). Blood checks pass with 516/516 tests, including manifest/registry validation, lifecycle determinism, fixed params, overrides, raw method errors, and RPC contracts; MCP unit tests pass 11/11, and the plugin integration verifies independent bytes, disabled defaults, denials, and removal.
+
+## Deterministic BVH and tiled path tracing
+
+`perf-render` is a one-call CPU performance mode for still-scene path tracing. It defaults to 256×256, `tile_size: 64`, `bvh: true`, and path tracing enabled; explicitly setting `path_tracing: false` returns a clean `invalid_params` error. The JSON `data` object accepts `tile_size` from 1 through 512 and boolean `bvh`. CLI, JSON-RPC (`perf_render` or `perf-render`), and MCP (`scene_perf_render`) expose the same render, camera, tone-mapping, lighting, bloom, and path-tracing controls.
+
+```powershell
+.\blender.exe perf-render --data '{"tile_size":64,"bvh":true}' --out perf.png --width 320 --height 240 --path_samples 4 --path_seed 42 --path_bounces 3 --denoise on --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"perf_render","params":{"data":{"tile_size":64,"bvh":true},"out":"perf.png","width":320,"height":240,"path_samples":4,"path_seed":42,"path_bounces":3,"denoise":true}}' | .\blender.exe serve --dir .
+```
+
+The BVH uses leaf size at most four, deterministic centroid mergesort, longest-axis splits with fixed x/y/z tie-breaking, conservative ray/bounds epsilon, and iterative traversal. Equal-distance hits choose the smaller triangle index. Tiles run in row-major order, and each pixel derives its random seed from the fixed path seed, temporal index, and linear pixel index. Changing tile size or enabling/disabling the BVH therefore leaves PNG bytes unchanged while the response reports deterministic `tiles`, `node_tests`, and `triangle_tests` counters. This independent-pixel sample sequence is separate from the legacy sequential tracer; use `render-frame` for five-tap motion blur because `perf-render` accepts one still scene and rejects `motion_blur: true`.
+
+**Limit:** this mode is CPU-only because Blood 0.0.28 exposes no GPU compute API. Tiling changes scheduling, not the 4,000,000-primary-sample work cap, and the counters measure intersection work rather than wall-clock speed. There is no adaptive sampling or GPU dependency.
+
+### Milestone 25 proof
+
+![Deterministic BVH and tiled path-tracing proof](proof/milestone-25-perf.png)
+
+This 320×240 ACES render uses four samples, seed 42, three bounces, denoising, PBR materials, glass transmission, and deterministic bloom. Two fresh CLI workflows, a repeat render, and a fresh render from the checked-in scene produced byte-identical scene JSON and PNGs. The [accelerated 17-pixel tiles](proof/milestone-25-accelerated.json) and [linear 64-pixel tiles](proof/milestone-25-linear.json) produced the same [linear comparison PNG](proof/milestone-25-linear.png), while BVH reduced triangle tests from 704,003,350 to 8,611,486 (about 81.8× fewer). Render SHA-256: `2fd4818dca1eaa575451b5eb02ff391a30b498f74f148dc68bae033379a82549`; scene SHA-256: `c519cee272fe24ce42508185b9f653575d5b4366ecf8abf9038a6505f8057246`. The reproducible input is [proof/milestone-25-perf.scene.json](proof/milestone-25-perf.scene.json). Blood checks pass with 523/523 tests, including linear/BVH hit equivalence, equal-distance ties, conservative bounds, tile invariance, legacy PNG hash stability, default path tracing, and RPC atomicity; MCP unit tests pass 11/11, and the performance integration verifies two independent workflows, exact bytes, counters, and clean errors.
+
+From a directory containing the proof input as `scene.json`, reproduce the accelerated render with:
+
+```powershell
+.\blender.exe perf-render --data '{"tile_size":17,"bvh":true}' --out proof.png --width 320 --height 240 --projection perspective --camera_pos 7,5,9 --look_at 0,0,0 --legacy_lighting off --tone_map aces --exposure 1.1 --ambient_intensity 0.25 --sky_color '#bfd8ff' --ground_color '#253040' --path_samples 4 --path_seed 42 --path_bounces 3 --denoise on --motion_blur off --bloom_threshold 0.8 --bloom_radius 4 --bloom_intensity 0.12 --dir . --json
+```
 
 ## Verbs
 
@@ -865,6 +891,7 @@ The [manifest](proof/milestone-24-manifest.json) creates and renders the proof s
 | `rollback <name>` | Restore a snapshot |
 | `keyframe set\|list\|delete <node> [frame]` | Set, list, or delete per-node transform keys with optional track easing and loop mode; `set` also patches `--metallic`/`--roughness`/`--alpha` material channels (0..1) |
 | `render` | Software-render a view to PNG with camera, SSAA, shadows, tone mapping, deterministic bloom, or opt-in fixed-seed path tracing with denoising and depth of field; default 512×512, SSAA 2 |
+| `perf-render` | Render a still scene with deterministic independent-pixel tiles and optional BVH acceleration; defaults to 256×256, 64-pixel tiles, BVH on, and path tracing on, and returns intersection counters |
 | `render-layers` | Render named object layers to combined/depth/normal/emission/mask PNGs and an ordered over/add composite from one `--data` call |
 | `sequence-render` | Render scene/color/PNG timeline clips with opacity and fades to numbered PNGs, deterministic raw AVI, and a portable JSON manifest |
 | `grease-render` | Render keyframed 2D strokes with linear/smoothstep easing, round caps, opacity, and transparent/color/current-scene backgrounds to numbered PNGs and a portable JSON manifest |
@@ -955,6 +982,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - The asset browser indexes scene/OBJ/FBX/USD/BLEND/PNG files only, uses fixed iso previews rather than each scene's camera/HDRI, and caps scans at 64 assets/4096 entries/64MiB sources/4M thumbnail pixels; other formats are ignored.
 - Collaboration is local-file optimistic concurrency for full scenes, not live sessions, CRDTs, or field-level merges; a crashed publisher can leave `.lock` behind for manual removal after confirming no publisher is active.
 - Plugins are declarative RPC aliases, not native add-ons or an OS sandbox; trusted local manifests can still perform their explicitly allowed scene/render/collab writes, and registry editors can change fixed params within those allowlists.
+- `perf-render` is CPU-only, uses an independent-pixel sample sequence rather than the legacy sequential tracer, and supports one still scene without motion blur; Blood 0.0.28 exposes no GPU compute API, and intersection counters are not wall-clock benchmarks.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.

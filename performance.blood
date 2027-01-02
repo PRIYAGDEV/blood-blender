@@ -1,0 +1,39 @@
+namespace blender
+
+@derive(Copy)
+pub struct PerfConfig {
+    pub tile_size: u32
+    pub bvh: bool
+}
+
+pub struct PerfResult {
+    pub png: Vec<u8>
+    pub stats_json: str
+}
+
+pub fn perf_parse(data: std.json.Value) -> PerfConfig fails { WaveError } {
+    if !data.is_object() {
+        fail wave_invalid("perf data must be an object")
+    }
+    let tile_size = wave_u64(data, "tile_size", 64u64)?
+    if tile_size == 0u64 || tile_size > 512u64 {
+        fail wave_invalid("perf tile_size must be between 1 and 512")
+    }
+    let bvh = wave_bool(data, "bvh", true)?
+    PerfConfig { tile_size: tile_size.to_u32(), bvh }
+}
+
+pub fn perf_render(move s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions, config: PerfConfig) -> PerfResult fails { CameraError } {
+    if !options.path_tracing {
+        fail camera_invalid("perf-render requires path_tracing: true; enable it with --path_tracing on or \"path_tracing\": true")
+    }
+    if options.motion_blur {
+        fail camera_invalid("perf-render supports one scene per call; disable motion_blur or use the existing temporal renderer")
+    }
+    let rendered = pathtrace_render_tiled(move s, request, width, height, options, config.tile_size, config.bvh)?
+    let png = pathtrace_encode(rendered.0)?
+    let stats = rendered.1
+    let bvh = inspect_bool(config.bvh)
+    let stats_json = "{\"width\":$width,\"height\":$height,\"tile_size\":${config.tile_size},\"bvh\":$bvh,\"tiles\":${stats.tiles},\"node_tests\":${stats.node_tests},\"triangle_tests\":${stats.triangle_tests}}"
+    PerfResult { png, stats_json }
+}

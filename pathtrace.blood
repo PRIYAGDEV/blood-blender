@@ -32,6 +32,29 @@ struct PathRay {
     direction: Vec3
 }
 
+struct PathBvhNode {
+    bounds: Aabb
+    left: u64
+    right: u64
+    start: u64
+    count: u64
+}
+
+struct PathBvh {
+    nodes: Vec<PathBvhNode>
+    order: Vec<u64>
+}
+
+pub struct PathStats {
+    pub tiles: u64
+    pub node_tests: u64
+    pub triangle_tests: u64
+}
+
+fn path_bvh_empty() -> PathBvh {
+    PathBvh { nodes: Vec.new<PathBvhNode>(), order: Vec.new<u64>() }
+}
+
 @derive(Copy)
 struct PathCamera {
     projection: Projection
@@ -176,16 +199,191 @@ fn path_intersect(triangle: PathTriangle, origin: Vec3, direction: Vec3) -> Opti
     .Some((distance, u, v))
 }
 
-fn path_nearest(triangles: Vec<PathTriangle>, origin: Vec3, direction: Vec3, max_distance: f64) -> Option<PathHit> {
+fn path_triangle_bounds(triangle: PathTriangle) -> Aabb {
+    Aabb {
+        min: Vec3 { x: std.f64.min(triangle.a.x, std.f64.min(triangle.b.x, triangle.c.x)), y: std.f64.min(triangle.a.y, std.f64.min(triangle.b.y, triangle.c.y)), z: std.f64.min(triangle.a.z, std.f64.min(triangle.b.z, triangle.c.z)) },
+        max: Vec3 { x: std.f64.max(triangle.a.x, std.f64.max(triangle.b.x, triangle.c.x)), y: std.f64.max(triangle.a.y, std.f64.max(triangle.b.y, triangle.c.y)), z: std.f64.max(triangle.a.z, std.f64.max(triangle.b.z, triangle.c.z)) },
+    }
+}
+
+fn path_centroid(triangles: Vec<PathTriangle>, index: u64, axis: u64) -> f64 {
+    let triangle = triangles[index]
+    let center = triangle.a.add(triangle.b).add(triangle.c).scale(1.0 / 3.0)
+    if axis == 0u64 { center.x } else if axis == 1u64 { center.y } else { center.z }
+}
+
+fn path_compare_indices(triangles: Vec<PathTriangle>, a: u64, b: u64, axis: u64) -> std.Ordering {
+    let ac = path_centroid(triangles, a, axis)
+    let bc = path_centroid(triangles, b, axis)
+    if ac < bc {
+        std.Ordering.Less
+    } else if ac > bc {
+        std.Ordering.Greater
+    } else if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn path_sort_indices(triangles: Vec<PathTriangle>, move indices: Vec<u64>, axis: u64) -> Vec<u64> {
+    if indices.len() <= 1u64 {
+        return indices
+    }
+    let middle = indices.len() / 2u64
+    let left = path_sort_indices(triangles, move indices[0..middle].to_vec(), axis)
+    let right = path_sort_indices(triangles, move indices[middle..indices.len()].to_vec(), axis)
+    let out = Vec.with_capacity<u64>(indices.len())
+    let li = 0u64
+    let ri = 0u64
+    while li < left.len() || ri < right.len() {
+        if ri >= right.len() || (li < left.len() && path_compare_indices(triangles, left[li], right[ri], axis) != std.Ordering.Greater) {
+            let _ = out.push(left[li])
+            li += 1u64
+        } else {
+            let _ = out.push(right[ri])
+            ri += 1u64
+        }
+    }
+    out
+}
+
+fn path_bvh_add(move bvh: PathBvh, triangles: Vec<PathTriangle>, move indices: Vec<u64>) -> (PathBvh, u64) {
+    let first = path_triangle_bounds(triangles[indices[0]].clone())
+    let bounds = first
+    let centroid_min = Vec3 { x: path_centroid(triangles, indices[0], 0u64), y: path_centroid(triangles, indices[0], 1u64), z: path_centroid(triangles, indices[0], 2u64) }
+    let centroid_max = centroid_min
+    for i in 1..indices.len() {
+        let index = indices[i]
+        bounds = bounds.union(path_triangle_bounds(triangles[index].clone()))
+        let center = Vec3 { x: path_centroid(triangles, index, 0u64), y: path_centroid(triangles, index, 1u64), z: path_centroid(triangles, index, 2u64) }
+        centroid_min.x = std.f64.min(centroid_min.x, center.x)
+        centroid_min.y = std.f64.min(centroid_min.y, center.y)
+        centroid_min.z = std.f64.min(centroid_min.z, center.z)
+        centroid_max.x = std.f64.max(centroid_max.x, center.x)
+        centroid_max.y = std.f64.max(centroid_max.y, center.y)
+        centroid_max.z = std.f64.max(centroid_max.z, center.z)
+    }
+    let node_index = bvh.nodes.len()
+    let _ = bvh.nodes.push(PathBvhNode { bounds, left: 0u64, right: 0u64, start: 0u64, count: 0u64 })
+    if indices.len() <= 4u64 {
+        let start = bvh.order.len()
+        for index in indices {
+            let _ = bvh.order.push(index)
+        }
+        bvh.nodes[node_index].start = start
+        bvh.nodes[node_index].count = bvh.order.len() - start
+        return (bvh, node_index)
+    }
+    let extent = centroid_max.sub(centroid_min)
+    let axis = if extent.x >= extent.y && extent.x >= extent.z { 0u64 } else if extent.y >= extent.z { 1u64 } else { 2u64 }
+    let sorted = path_sort_indices(triangles, move indices, axis)
+    let middle = sorted.len() / 2u64
+    let left_result = path_bvh_add(bvh, triangles, move sorted[0..middle].to_vec())
+    bvh = left_result.0
+    let left = left_result.1
+    let right_result = path_bvh_add(bvh, triangles, move sorted[middle..sorted.len()].to_vec())
+    bvh = right_result.0
+    let right = right_result.1
+    bvh.nodes[node_index].left = left
+    bvh.nodes[node_index].right = right
+    (bvh, node_index)
+}
+
+fn path_bvh_build(triangles: Vec<PathTriangle>) -> PathBvh {
+    if triangles.is_empty() {
+        return path_bvh_empty()
+    }
+    let indices = Vec.with_capacity<u64>(triangles.len())
+    for i in 0..triangles.len() {
+        let _ = indices.push(i)
+    }
+    let result = path_bvh_add(path_bvh_empty(), triangles, move indices)
+    result.0
+}
+
+fn path_axis(value: Vec3, axis: u64) -> f64 {
+    if axis == 0u64 { value.x } else if axis == 1u64 { value.y } else { value.z }
+}
+
+fn path_ray_bounds(bounds: Aabb, origin: Vec3, direction: Vec3, max_distance: f64) -> bool {
+    let near = 0.0
+    let far = max_distance
+    for axis in 0..3u64 {
+        let o = path_axis(origin, axis)
+        let d = path_axis(direction, axis)
+        let minimum = path_axis(bounds.min, axis) - 0.0000001
+        let maximum = path_axis(bounds.max, axis) + 0.0000001
+        if d == 0.0 {
+            if o < minimum || o > maximum {
+                return false
+            }
+        } else {
+            let a = (minimum - o) / d
+            let b = (maximum - o) / d
+            let axis_near = std.f64.min(a, b)
+            let axis_far = std.f64.max(a, b)
+            near = std.f64.max(near, axis_near)
+            far = std.f64.min(far, axis_far)
+            if far < near {
+                return false
+            }
+        }
+    }
+    far >= 0.0
+}
+
+fn path_nearest_linear(triangles: Vec<PathTriangle>, origin: Vec3, direction: Vec3, max_distance: f64, mut stats: PathStats) -> Option<PathHit> {
     let found: Option<PathHit> = .None
     let nearest = max_distance
     for i in 0..triangles.len() {
+        stats.triangle_tests += 1u64
         let hit = path_intersect(triangles[i].clone(), origin, direction)
         if hit is .Some(value) {
-            if value.0 < nearest {
+            if value.0 < nearest || (value.0 == nearest && found is .Some(existing) && i < existing.index) {
                 nearest = value.0
                 found = .Some(PathHit { index: i, distance: value.0, u: value.1, v: value.2 })
             }
+        }
+    }
+    found
+}
+
+fn path_nearest(triangles: Vec<PathTriangle>, bvh: PathBvh, use_bvh: bool, origin: Vec3, direction: Vec3, max_distance: f64, mut stats: PathStats) -> Option<PathHit> {
+    if !use_bvh || bvh.nodes.is_empty() {
+        return path_nearest_linear(triangles, origin, direction, max_distance, mut stats)
+    }
+    let found: Option<PathHit> = .None
+    let nearest = max_distance
+    let stack = Vec.filled<u64>(bvh.nodes.len() + 1u64, 0u64)
+    let top = 1u64
+    stack[0] = 0u64
+    while top > 0u64 {
+        top -= 1u64
+        let node = bvh.nodes[stack[top]]
+        stats.node_tests += 1u64
+        if !path_ray_bounds(node.bounds, origin, direction, nearest) {
+            continue
+        }
+        if node.count > 0u64 {
+            for position in node.start..node.start + node.count {
+                let index = bvh.order[position]
+                stats.triangle_tests += 1u64
+                let hit = path_intersect(triangles[index].clone(), origin, direction)
+                if hit is .Some(value) {
+                    if value.0 < nearest || (value.0 == nearest && found is .Some(existing) && index < existing.index) {
+                        nearest = value.0
+                        found = .Some(PathHit { index, distance: value.0, u: value.1, v: value.2 })
+                    }
+                }
+            }
+        } else {
+            stack[top] = node.right
+            top += 1u64
+            stack[top] = node.left
+            top += 1u64
         }
     }
     found
@@ -245,13 +443,13 @@ fn path_refract(direction: Vec3, normal: Vec3, ior: f64) -> (Vec3, Vec3, bool) {
     (refracted, surface, true)
 }
 
-fn path_trace(triangles: Vec<PathTriangle>, light: Light, initial: PathRay, options: RenderOptions, state: u64) -> (Vec3, u64) {
+fn path_trace(triangles: Vec<PathTriangle>, bvh: PathBvh, use_bvh: bool, light: Light, initial: PathRay, options: RenderOptions, state: u64, mut stats: PathStats) -> (Vec3, u64) {
     let radiance = zero_vec()
     let throughput = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
     let ray = initial
     let random = state
     for _ in 0..options.path_bounces {
-        let found = path_nearest(triangles, ray.origin, ray.direction, 1e20)
+        let found = path_nearest(triangles, bvh, use_bvh, ray.origin, ray.direction, 1e20, mut stats)
         if found is .None {
             radiance = radiance.add(path_mul(throughput, path_environment(ray.direction, options)))
             return (radiance, random)
@@ -288,7 +486,7 @@ fn path_trace(triangles: Vec<PathTriangle>, light: Light, initial: PathRay, opti
         let roughness = std.f64.clamp(material.roughness, 0.03, 1.0)
         if ndl > 0.0 && light.energy > 0.0 {
             let shadow_origin = position.add(normal.scale(PATHTRACE_EPSILON * 2.0))
-            let blocked = options.shadows && light.shadows && path_nearest(triangles, shadow_origin, light_direction, 1e20).is_some()
+            let blocked = options.shadows && light.shadows && path_nearest(triangles, bvh, use_bvh, shadow_origin, light_direction, 1e20, mut stats).is_some()
             if !blocked {
                 let direct = path_mul(material.base, light_color_vec(light)).scale(ndl * light.energy * (1.0 - 0.75 * metallic) * (1.0 - material.transmission))
                 radiance = radiance.add(path_mul(throughput, direct))
@@ -426,12 +624,20 @@ fn path_denoise(linear: Vec<f64>, width: u32, height: u32) -> Vec<f64> {
     out
 }
 
-pub fn pathtrace_render_scenes(scenes: Vec<Scene>, weights: Vec<f64>, request: CameraRequest, width: u32, height: u32, options: RenderOptions) -> image.Image fails { CameraError } {
+@overflow(wrap)
+fn path_pixel_seed(seed: u64, temporal: u64, index: u64) -> u64 {
+    seed ^ (temporal * 7919u64) ^ ((index + 1u64) * 0x9e3779b97f4a7c15u64)
+}
+
+fn pathtrace_render_internal(scenes: Vec<Scene>, weights: Vec<f64>, request: CameraRequest, width: u32, height: u32, options: RenderOptions, tile_size: u32, independent_pixels: bool, use_bvh: bool) -> (image.Image, PathStats) fails { CameraError } {
     check_render_options(options) catch {
         ShadingError.Invalid { message } => fail camera_invalid(message),
     }
     check_dimensions(width, height, 1u32) catch {
         _ => fail camera_invalid("invalid path-tracing output dimensions")
+    }
+    if tile_size == 0u32 {
+        fail camera_invalid("path-tracing tile size must be greater than zero")
     }
     if scenes.is_empty() || scenes.len() != weights.len() {
         fail camera_invalid("path tracing needs one positive weight per temporal scene")
@@ -453,24 +659,42 @@ pub fn pathtrace_render_scenes(scenes: Vec<Scene>, weights: Vec<f64>, request: C
     }
     let camera = path_camera(scenes[0].clone(), request, width, height)?
     let sums = Vec.filled<f64>(pixel_count * 3, 0.0)
+    let stats = PathStats { tiles: 0u64, node_tests: 0u64, triangle_tests: 0u64 }
+    let tile = tile_size.to_u64()
     for temporal in 0..scenes.len() {
         let triangles = path_triangles(scenes[temporal].clone())?
+        let bvh = if use_bvh { path_bvh_build(triangles.clone()) } else { path_bvh_empty() }
         let light = active_directional_light(scenes[temporal].clone())
         let random = options.path_seed ^ (temporal * 7919u64)
-        for y in 0..height.to_u64() {
-            for x in 0..width.to_u64() {
-                let index = y * width.to_u64() + x
-                for _ in 0..options.path_samples {
-                    let camera_ray = path_camera_ray(camera, width, height, x, y, options, random)
-                    let traced = path_trace(triangles, light, camera_ray.0, options, camera_ray.1)
-                    random = traced.1
-                    let weight = weights[temporal]
-                    let sample = path_sample_clamp(traced.0)
-                    sums[index * 3] += sample.x * weight
-                    sums[index * 3 + 1] += sample.y * weight
-                    sums[index * 3 + 2] += sample.z * weight
+        let tile_y = 0u64
+        while tile_y < height.to_u64() {
+            let tile_x = 0u64
+            while tile_x < width.to_u64() {
+                stats.tiles += 1u64
+                let y_end = std.num.min(tile_y + tile, height.to_u64())
+                let x_end = std.num.min(tile_x + tile, width.to_u64())
+                for y in tile_y..y_end {
+                    for x in tile_x..x_end {
+                        let index = y * width.to_u64() + x
+                        let pixel_random = if independent_pixels { path_pixel_seed(options.path_seed, temporal, index) } else { random }
+                        for _ in 0..options.path_samples {
+                            let camera_ray = path_camera_ray(camera, width, height, x, y, options, pixel_random)
+                            let traced = path_trace(triangles, bvh, use_bvh, light, camera_ray.0, options, camera_ray.1, mut stats)
+                            pixel_random = traced.1
+                            if !independent_pixels {
+                                random = pixel_random
+                            }
+                            let weight = weights[temporal]
+                            let sample = path_sample_clamp(traced.0)
+                            sums[index * 3] += sample.x * weight
+                            sums[index * 3 + 1] += sample.y * weight
+                            sums[index * 3 + 2] += sample.z * weight
+                        }
+                    }
                 }
+                tile_x += tile
             }
+            tile_y += tile
         }
     }
     let normalizer = weight_sum * options.path_samples.to_f64()
@@ -490,7 +714,21 @@ pub fn pathtrace_render_scenes(scenes: Vec<Scene>, weights: Vec<f64>, request: C
     let pixels = wave_postprocess(extensions, move pixels, width, height) catch {
         error => fail camera_invalid(wave_error_message(error)),
     }
-    image.Image { w: width, h: height, pixels }
+    (image.Image { w: width, h: height, pixels }, stats)
+}
+
+pub fn pathtrace_render_scenes(scenes: Vec<Scene>, weights: Vec<f64>, request: CameraRequest, width: u32, height: u32, options: RenderOptions) -> image.Image fails { CameraError } {
+    let tile_size = std.num.max(width, height)
+    let result = pathtrace_render_internal(scenes, weights, request, width, height, options, tile_size, false, false)?
+    result.0
+}
+
+pub fn pathtrace_render_tiled(move s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions, tile_size: u32, use_bvh: bool) -> (image.Image, PathStats) fails { CameraError } {
+    let scenes = Vec.new<Scene>()
+    let _ = scenes.push(move s)
+    let weights = Vec.new<f64>()
+    let _ = weights.push(1.0)
+    pathtrace_render_internal(scenes, weights, request, width, height, options, tile_size, true, use_bvh)?
 }
 
 pub fn pathtrace_encode(rendered: image.Image) -> Vec<u8> fails { CameraError } {
