@@ -259,7 +259,10 @@ fn motion_temporal_scenes(s: Scene, frame: u64, shutter: f64) -> (Vec<Scene>, Ve
             let b = motion_sample_scene(s.clone(), high)?
             motion_blend_scenes(a, b, time - std.f64.floor(time))?
         }
-        let expanded = particle_render_scene(blended, high) catch {
+        let prepared = wave_prepare_scene(blended, high) catch {
+            error => fail motion_invalid(wave_error_message(error)),
+        }
+        let expanded = particle_render_scene(prepared, high) catch {
             error => fail motion_invalid(particle_error_message(error)),
         }
         let _ = scenes.push(move expanded)
@@ -300,7 +303,10 @@ pub fn motion_render_png(
         return motion_render_path(move s, frame, request, width, height, options)?
     }
     let posed = motion_sample_scene(move s, frame)?
-    let expanded = particle_render_scene(posed, frame) catch {
+    let prepared = wave_prepare_scene(posed, frame) catch {
+        error => fail motion_invalid(wave_error_message(error)),
+    }
+    let expanded = particle_render_scene(prepared, frame) catch {
         error => fail motion_invalid(particle_error_message(error)),
     }
     render_png_with_options(expanded, view, width, height, options)?

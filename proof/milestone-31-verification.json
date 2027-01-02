@@ -1,0 +1,69 @@
+{
+  "atomic_error_unchanged": true,
+  "evaluated_examples": {
+    "copy_location": {
+      "evaluated": [
+        -4,
+        3,
+        0
+      ],
+      "offset": [
+        0,
+        3,
+        0
+      ],
+      "source": [
+        -4,
+        0,
+        0
+      ],
+      "stored": [
+        4,
+        0,
+        0
+      ]
+    },
+    "limit_distance": {
+      "distance": 4,
+      "evaluated": [
+        4,
+        0,
+        0
+      ],
+      "influence": 0.5,
+      "source": [
+        -4,
+        0,
+        0
+      ],
+      "stored": [
+        8,
+        0,
+        0
+      ]
+    },
+    "track_to": {
+      "source": [
+        -4,
+        0,
+        0
+      ],
+      "target": [
+        0,
+        4,
+        0
+      ],
+      "track_axis": "z"
+    }
+  },
+  "independent_workflows": 2,
+  "repeat_render_equal": true,
+  "sha256": {
+    ".history.json": "6715b248f73ba4d227e9418f80ea4e75f9f65cb184b75bf226482f4077107657",
+    "render.png": "5d14233d87dcff0a19d2349d4ae952d389934bfde9adc62c909ab3e69fa86385",
+    "repeat.png": "5d14233d87dcff0a19d2349d4ae952d389934bfde9adc62c909ab3e69fa86385",
+    "scene.json": "daa2c607f8d4334d6b2ae8c8903411d24e0be5563c4a75b2ef0d8a6ee19b584c",
+    "scene.obj": "267e43660d596a693f149eff51ff1272a5f252bc4201caccfac48484c83f4811"
+  },
+  "stored_base_transforms_unchanged_by_render": true
+}

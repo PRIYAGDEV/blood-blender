@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 563 tests
+   blood test      # 569 tests
    blood build     # produces blender.exe
    ```
 
@@ -950,6 +950,12 @@ This 512×384 fixed-seed path-traced render compares an untouched orange sphere 
 
 This 512×384 fixed-seed path-traced render shows an unchanged orange baseline, a non-uniformly deformed blue cube using corner-centered linear proportional falloff, and a green cube snapped to a 0.5-unit grid. Two fresh CLI workflows produced byte-identical scene, history, [OBJ](proof/milestone-30-proportional.obj), and PNG artifacts; repeat rendering and invalid-snap atomicity checks passed. Render SHA-256: `bbaebcdd18d51461d570b23a434f42071174348fe724906fec05c2534c33a3cd`; scene SHA-256: `37085c297eb55255a4d788deebf1995cf0a4e61dfaff7d03ef134ef727df6fff`. The reproducible input is [proof/milestone-30-proportional.scene.json](proof/milestone-30-proportional.scene.json), with comparisons in [the verification manifest](proof/milestone-30-verification.json). Blood checks pass with 563/563 tests, and the proportional MCP integration verifies two independent workflows, modelling post-processing, all four snap modes, and atomic errors.
 
+### Milestone 31 proof
+
+![Deterministic object constraints proof](proof/milestone-31-constraints.png)
+
+This 512×384 fixed-seed path-traced render shows copy-location, limit-distance, and track-to constraints evaluated at render time while the stored base transforms remain unchanged. The elongated purple cube makes the track-to rotation visible; the blue copy cube is offset above the orange source, and the green cube is blended halfway toward its distance clamp. Two fresh CLI workflows produced byte-identical scene, history, [OBJ](proof/milestone-31-constraints.obj), and PNG artifacts; repeat rendering and missing-reference atomicity checks passed. Render SHA-256: `5d14233d87dcff0a19d2349d4ae952d389934bfde9adc62c909ab3e69fa86385`; scene SHA-256: `daa2c607f8d4334d6b2ae8c8903411d24e0be5563c4a75b2ef0d8a6ee19b584c`. The reproducible input is [proof/milestone-31-constraints.scene.json](proof/milestone-31-constraints.scene.json), with comparisons in [the verification manifest](proof/milestone-31-verification.json). Blood checks pass with 569/569 tests, and the constraint MCP integration verifies two independent workflows, exact bytes, repeat rendering, dependency-cycle rejection, and atomic missing-reference errors.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -962,7 +968,7 @@ This 512×384 fixed-seed path-traced render shows an unchanged orange baseline, 
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
 | `physics body\|cloth\|bake <node>` | Configure fixed-step rigid bodies or pinned cloth, or bake a rigid body to linear transform keyframes |
-| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog`, `hair`/`fur`, `ocean`, `geometry`, `shader`, `sculpt`, source-preserving `retopo`, UV `paint`, and image-based `hdri` lighting |
+| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `constraint`, `fog`, `hair`/`fur`, `ocean`, `geometry`, `shader`, `sculpt`, source-preserving `retopo`, UV `paint`, and image-based `hdri` lighting |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |

@@ -171,7 +171,7 @@ fn collab_read_state(dir: str, config: CollabConfig) -> Option<CollabState> need
     let loaded = scene_from_json(scene_text) catch {
         _ => fail collab_error(.InvalidScene, "shared state contains an invalid scene")
     }
-    let prepared = wave_prepare_scene(loaded, 0u64) catch {
+    let prepared = wave_prepare_scene_unconstrained(loaded, 0u64) catch {
         _ => fail collab_error(.InvalidScene, "shared state contains an invalid feature extension")
     }
     let scene_json = scene_to_json(prepared)

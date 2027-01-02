@@ -1,0 +1,147 @@
+namespace blender
+
+fn constraint_test_transform(x: f64, y: f64, z: f64) -> Transform {
+    Transform {
+        pos: Vec3 { x, y, z }
+        rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    }
+}
+
+fn constraint_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "source", parent: .None, transform: constraint_test_transform(4.0, 1.0, 0.0), mesh: cube(1.0)?, material: .None })?
+    s.add(Node { name: "target", parent: .None, transform: default_transform(), mesh: cube(1.0)?, material: .None })?
+    s
+}
+
+fn constraint_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn constraint_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+fn constraint_test_args(items: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..items.len() {
+        let _ = out.push(items[i].clone())
+    }
+    out
+}
+
+test "constraint copy channels and influence are deterministic and idempotent" {
+    let s = constraint_test_scene()?
+    s.nodes[0].transform.rot_deg = Vec3 { x: 0.0, y: 20.0, z: 0.0 }
+    s.nodes[0].transform.scale = Vec3 { x: 2.0, y: 2.0, z: 2.0 }
+    let configured = constraint_set(s, "copy", constraint_test_data("{\"target\":\"target\",\"kind\":\"copy\",\"source\":\"source\"}")?)?
+    let first = constraints_apply_scene(configured.scene.clone())?
+    let second = constraints_apply_scene(first.clone())?
+    assert approx(first.nodes[1].transform.pos.x, 4.0, 0.0)
+    assert approx(first.nodes[1].transform.pos.y, 1.0, 0.0)
+    assert approx(first.nodes[1].transform.rot_deg.y, 20.0, 0.0)
+    assert approx(first.nodes[1].transform.scale.x, 2.0, 0.0)
+    assert scene_to_json(first) == scene_to_json(second)
+    let influenced = constraint_set(constraint_test_scene()?, "half", constraint_test_data("{\"target\":\"target\",\"kind\":\"copy_location\",\"source\":\"source\",\"influence\":0.5}")?)?
+    let half_first = constraints_apply_scene(influenced.scene.clone())?
+    let half_second = constraints_apply_scene(half_first.clone())?
+    assert approx(half_first.nodes[1].transform.pos.x, 2.0, 0.000000001)
+    assert approx(half_second.nodes[1].transform.pos.x, 2.0, 0.000000001)
+    assert scene_to_json(half_first) == scene_to_json(half_second)
+}
+
+test "track_to and limit_distance evaluate exact deterministic transforms" {
+    let tracking_scene = constraint_test_scene()?
+    tracking_scene.nodes[0].transform = constraint_test_transform(5.0, 0.0, 0.0)
+    let tracking = constraint_set(tracking_scene, "track", constraint_test_data("{\"target\":\"target\",\"kind\":\"track_to\",\"source\":\"source\"}")?)?
+    let tracked = constraints_apply_scene(tracking.scene)?
+    assert approx(tracked.nodes[1].transform.rot_deg.y, 90.0, 0.000000001)
+    assert approx(tracked.nodes[1].transform.rot_deg.x, 0.0, 0.000000001)
+    let limited_scene = constraint_test_scene()?
+    limited_scene.nodes[1].transform = constraint_test_transform(10.0, 0.0, 0.0)
+    limited_scene.nodes[0].transform = constraint_test_transform(0.0, 0.0, 0.0)
+    let limited = constraint_set(limited_scene, "limit", constraint_test_data("{\"target\":\"target\",\"kind\":\"limit_distance\",\"source\":\"source\",\"distance\":2,\"influence\":0.5}")?)?
+    let first = constraints_apply_scene(limited.scene.clone())?
+    let second = constraints_apply_scene(first.clone())?
+    assert approx(first.nodes[1].transform.pos.x, 6.0, 0.000000001)
+    assert approx(second.nodes[1].transform.pos.x, 6.0, 0.000000001)
+    assert scene_to_json(first) == scene_to_json(second)
+}
+
+test "constraint chains converge and cycles or missing references fail atomically" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "a", parent: .None, transform: default_transform(), mesh: cube(1.0)?, material: .None })?
+    s.add(Node { name: "b", parent: .None, transform: default_transform(), mesh: cube(1.0)?, material: .None })?
+    s.add(Node { name: "c", parent: .None, transform: constraint_test_transform(4.0, 0.0, 0.0), mesh: cube(1.0)?, material: .None })?
+    let first = constraint_set(s, "a_copy", constraint_test_data("{\"target\":\"a\",\"kind\":\"copy_location\",\"source\":\"b\"}")?)?
+    let chained = constraint_set(first.scene, "b_copy", constraint_test_data("{\"target\":\"b\",\"kind\":\"copy_location\",\"source\":\"c\"}")?)?
+    let evaluated = constraints_apply_scene(chained.scene.clone())?
+    assert approx(evaluated.nodes[0].transform.pos.x, 4.0, 0.0)
+    assert approx(evaluated.nodes[1].transform.pos.x, 4.0, 0.0)
+    let repeated = constraints_apply_scene(evaluated.clone())?
+    assert scene_to_json(evaluated) == scene_to_json(repeated)
+    let before = scene_to_json(chained.scene)
+    let cycle: Option<WaveOutcome> = try { constraint_set(chained.scene.clone(), "c_copy", constraint_test_data("{\"target\":\"c\",\"kind\":\"copy_location\",\"source\":\"a\"}")?)? }
+    assert cycle.is_none()
+    assert scene_to_json(chained.scene) == before
+    let missing: Option<WaveOutcome> = try { constraint_set(chained.scene, "missing", constraint_test_data("{\"target\":\"a\",\"kind\":\"copy_location\",\"source\":\"ghost\"}")?)? }
+    assert missing.is_none()
+}
+
+test "constraint render preparation is separate from stored base scene" {
+    let configured = constraint_set(constraint_test_scene()?, "copy", constraint_test_data("{\"target\":\"target\",\"kind\":\"copy_location\",\"source\":\"source\",\"influence\":0.5}")?)?
+    let stored = scene_to_json(configured.scene)
+    let unconstrained = wave_prepare_scene_unconstrained(configured.scene.clone(), 0)?
+    assert approx(unconstrained.nodes[1].transform.pos.x, 0.0, 0.0)
+    let prepared = wave_prepare_scene(configured.scene.clone(), 0)?
+    assert approx(prepared.nodes[1].transform.pos.x, 2.0, 0.000000001)
+    let repeated = wave_prepare_scene(prepared.clone(), 0)?
+    assert scene_to_json(prepared) == scene_to_json(repeated)
+    assert scene_to_json(configured.scene) == stored
+}
+
+test "constraint RPC persists definitions without mutating base transforms and rejects atomically" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(constraint_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"source\",\"kind\":\"cube\",\"pos\":[4,0,0]},{\"name\":\"target\",\"kind\":\"cube\"}]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let set = handle_line(constraint_test_rpc("2", "wave", "{\"feature\":\"constraint\",\"action\":\"set\",\"name\":\"follow\",\"data\":{\"target\":\"target\",\"kind\":\"copy_location\",\"source\":\"source\",\"influence\":0.5}}"), ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        let stored = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert approx(stored.nodes[1].transform.pos.x, 0.0, 0.0)
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let rendered = handle_line(constraint_test_rpc("3", "render", "{\"out\":\"constraint.png\",\"width\":64,\"height\":64,\"ssaa\":1}"), ".", DEFAULT_MAX_TRIS)
+        assert rendered.contains("\"ok\":true")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+        let listed = handle_line(constraint_test_rpc("4", "wave", "{\"feature\":\"constraint\",\"action\":\"list\"}"), ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("copy_location")
+        let rejected = handle_line(constraint_test_rpc("5", "wave", "{\"feature\":\"constraint\",\"action\":\"set\",\"name\":\"bad\",\"data\":{\"target\":\"target\",\"kind\":\"copy_location\",\"source\":\"ghost\"}}"), ".", DEFAULT_MAX_TRIS)
+        assert rejected.contains("\"ok\":false")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+    }
+}
+
+test "constraint CLI sets and renders with clean JSON errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let created = handle_line(constraint_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"source\",\"kind\":\"cube\",\"pos\":[4,0,0]},{\"name\":\"target\",\"kind\":\"cube\"}]}"), "cli", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        std.sys.Stdio.Capture.clear_stdout()
+        let set = dispatch(parse_args(constraint_test_args(["wave", "constraint", "set", "--name", "follow", "--target", "target", "--kind", "copy_location", "--source", "source", "--dir", "cli", "--json"])))
+        assert set == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"ok\":true")
+        std.sys.Stdio.Capture.clear_stdout()
+        let rendered = dispatch(parse_args(constraint_test_args(["render", "--out", "constraint.png", "--width", "64", "--height", "64", "--ssaa", "1", "--dir", "cli", "--json"])))
+        assert rendered == 0u8
+        let scene_before = std.sys.Fs.read_text("cli/scene.json")?
+        let history_before = std.sys.Fs.read_text("cli/.history.json")?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rejected = dispatch(parse_args(constraint_test_args(["wave", "constraint", "set", "--name", "bad", "--target", "target", "--kind", "bogus", "--source", "source", "--dir", "cli", "--json"])))
+        assert rejected == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("invalid_params")
+        assert std.sys.Fs.read_text("cli/scene.json")? == scene_before
+        assert std.sys.Fs.read_text("cli/.history.json")? == history_before
+    }
+}

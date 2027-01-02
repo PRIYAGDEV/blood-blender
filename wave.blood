@@ -246,6 +246,9 @@ pub fn wave_apply(move s: Scene, feature: str, action: str, name: str, data: std
         return WaveOutcome { scene: s, result, changed: false }
     }
     if action == "set" {
+        if feature == "constraint" {
+            return constraint_set(move s, name, data)?
+        }
         if feature == "fog" {
             return wave_fog_set(move s, name, data)?
         }
@@ -273,7 +276,7 @@ pub fn wave_apply(move s: Scene, feature: str, action: str, name: str, data: std
         if feature == "hdri" {
             return hdri_set(move s, name, data)?
         }
-        fail wave_invalid("unknown wave feature '$feature'; expected fog, hair, ocean, geometry, shader, sculpt, retopo, paint or hdri")
+        fail wave_invalid("unknown wave feature '$feature'; expected constraint, fog, hair, ocean, geometry, shader, sculpt, retopo, paint or hdri")
     }
     if action == "delete" {
         let index = wave_find(s, feature, name) ?? {
@@ -345,7 +348,7 @@ fn wave_fog(move pixels: Vec<u8>, width: u32, height: u32, data: std.json.Value)
     pixels
 }
 
-pub fn wave_prepare_scene(move s: Scene, frame: u64) -> Scene fails { WaveError } {
+fn wave_prepare_scene_impl(move s: Scene, frame: u64, evaluate_constraints: bool) -> Scene fails { WaveError } {
     let extensions = s.extensions.clone()
     for i in 0..extensions.len() {
         let extension = extensions[i].clone()
@@ -365,7 +368,18 @@ pub fn wave_prepare_scene(move s: Scene, frame: u64) -> Scene fails { WaveError 
             s = retopo_regenerate(move s, extension.name.clone(), extension.data.clone())?
         }
     }
+    if evaluate_constraints {
+        return constraints_apply_scene(move s)?
+    }
     s
+}
+
+pub fn wave_prepare_scene(move s: Scene, frame: u64) -> Scene fails { WaveError } {
+    wave_prepare_scene_impl(move s, frame, true)?
+}
+
+pub fn wave_prepare_scene_unconstrained(move s: Scene, frame: u64) -> Scene fails { WaveError } {
+    wave_prepare_scene_impl(move s, frame, false)?
 }
 
 pub fn wave_postprocess(extensions: Vec<WaveExtension>, move pixels: Vec<u8>, width: u32, height: u32) -> Vec<u8> fails { WaveError } {

@@ -1,0 +1,275 @@
+namespace blender
+
+pub const CONSTRAINT_MAX_COUNT: u64 = 64
+pub const CONSTRAINT_MAX_PASSES: u64 = 64
+
+pub struct ConstraintSpec {
+    pub target: str
+    pub kind: str
+    pub source: str
+    pub offset: Vec3
+    pub influence: f64
+    pub distance: f64
+    pub track_axis: str
+    pub base: Option<Transform> = .None
+}
+
+fn constraint_invalid(message: str) -> WaveError {
+    wave_invalid(message)
+}
+
+pub fn constraint_parse(data: std.json.Value) -> ConstraintSpec fails { WaveError } {
+    if !data.is_object() {
+        fail constraint_invalid("constraint data must be an object")
+    }
+    let target = wave_string(data, "target", "")?
+    let kind = wave_string(data, "kind", "copy_location")?
+    let source = wave_string(data, "source", "")?
+    let offset = wave_vec3(data, "offset", Vec3 { x: 0.0, y: 0.0, z: 0.0 })?
+    let influence = wave_number(data, "influence", 1.0)?
+    let distance = wave_number(data, "distance", 1.0)?
+    let track_axis = wave_string(data, "track_axis", "z")?
+    if target.is_empty() || source.is_empty() {
+        fail constraint_invalid("constraint target and source are required")
+    }
+    if target == source {
+        fail constraint_invalid("constraint target and source must differ")
+    }
+    if kind != "copy" && kind != "copy_location" && kind != "copy_rotation" && kind != "copy_scale" && kind != "track_to" && kind != "limit_distance" {
+        fail constraint_invalid("constraint kind must be copy, copy_location, copy_rotation, copy_scale, track_to or limit_distance")
+    }
+    if influence < 0.0 || influence > 1.0 {
+        fail constraint_invalid("constraint influence must be between 0 and 1")
+    }
+    if !std.f64.is_finite(distance) || distance <= 0.0 || distance > 1_000_000.0 {
+        fail constraint_invalid("constraint distance must be finite, greater than 0 and at most 1000000")
+    }
+    if track_axis != "z" && track_axis != "-z" {
+        fail constraint_invalid("constraint track_axis must be z or -z")
+    }
+    let base: Option<Transform> = .None
+    if data.get_view("base") is .Some(value) {
+        if !value.is_null() {
+        let transform = Transform {
+            pos: wave_vec3(value, "pos", Vec3 { x: 0.0, y: 0.0, z: 0.0 })?
+            rot_deg: wave_vec3(value, "rot_deg", Vec3 { x: 0.0, y: 0.0, z: 0.0 })?
+            scale: wave_vec3(value, "scale", Vec3 { x: 1.0, y: 1.0, z: 1.0 })?
+        }
+        if !transform.pos.is_finite() || !transform.rot_deg.is_finite() || !transform.scale.is_finite() {
+            fail constraint_invalid("constraint base transform must be finite")
+        }
+        base = .Some(transform)
+        }
+    }
+    ConstraintSpec { target, kind, source, offset, influence, distance, track_axis, base }
+}
+
+fn constraint_canonical(spec: ConstraintSpec) -> std.json.Value fails { WaveError } {
+    let target = json_escape(spec.target)
+    let kind = json_escape(spec.kind)
+    let source = json_escape(spec.source)
+    let track_axis = json_escape(spec.track_axis)
+    let offset = ""
+    push_json_vec3(mut offset, spec.offset)
+    let influence = format_f64(spec.influence)
+    let distance = format_f64(spec.distance)
+    let base = if spec.base is .Some(value) { transform_to_json(value) } else { "null" }
+    wave_json_value("{\"target\":\"$target\",\"kind\":\"$kind\",\"source\":\"$source\",\"offset\":$offset,\"influence\":$influence,\"distance\":$distance,\"track_axis\":\"$track_axis\",\"base\":$base}")?
+}
+
+fn constraints_collect(s: Scene) -> Vec<ConstraintSpec> fails { WaveError } {
+    let specs = Vec.new<ConstraintSpec>()
+    for i in 0..s.extensions.len() {
+        let extension = s.extensions[i].clone()
+        if extension.feature == "constraint" {
+            let _ = specs.push(constraint_parse(extension.data)?)
+        }
+    }
+    if specs.len() > CONSTRAINT_MAX_COUNT {
+        fail constraint_invalid("scene supports at most 64 constraints")
+    }
+    specs
+}
+
+fn constraints_validate_specs(s: Scene, specs: Vec<ConstraintSpec>) -> () fails { WaveError } {
+    for i in 0..specs.len() {
+        let spec = specs[i].clone()
+        if s.find(spec.target.clone()).is_none() {
+            fail WaveError.NotFound { message: "constraint target '${spec.target}' was not found" }
+        }
+        if s.find(spec.source.clone()).is_none() {
+            fail WaveError.NotFound { message: "constraint source '${spec.source}' was not found" }
+        }
+        for j in 0..i {
+            if specs[j].target == spec.target {
+                fail constraint_invalid("only one constraint per target is supported; use kind copy for combined channels")
+            }
+        }
+    }
+    for i in 0..specs.len() {
+        let start = specs[i].target.clone()
+        let current = specs[i].source.clone()
+        let visited = Vec.new<str>()
+        let depth = 0u64
+        while depth <= specs.len() {
+            if current == start || visited.contains(current) {
+                fail constraint_invalid("constraint dependency cycle involving '$start'")
+            }
+            let _ = visited.push(current.clone())
+            let next: Option<str> = .None
+            for j in 0..specs.len() {
+                if specs[j].target == current {
+                    next = .Some(specs[j].source.clone())
+                }
+            }
+            if next is .Some(value) {
+                current = value
+            } else {
+                break
+            }
+            depth += 1u64
+        }
+        if depth > specs.len() {
+            fail constraint_invalid("constraint dependency cycle involving '$start'")
+        }
+    }
+}
+
+fn constraint_track_rotation(direction: Vec3, axis: str) -> Vec3 fails { WaveError } {
+    let length = direction.length()
+    if length <= 1e-12 || !std.f64.is_finite(length) {
+        fail constraint_invalid("track_to source and target positions must differ")
+    }
+    let directed = if axis == "-z" { direction.scale(-1.0) } else { direction }
+    let horizontal = std.f64.sqrt(directed.x * directed.x + directed.z * directed.z)
+    let yaw = std.f64.atan2(directed.x, directed.z) * 180.0 / std.f64.PI
+    let pitch = -std.f64.atan2(directed.y, horizontal) * 180.0 / std.f64.PI
+    Vec3 { x: pitch, y: yaw, z: 0.0 }
+}
+
+fn constraint_evaluate(current: Transform, source: Transform, spec: ConstraintSpec) -> Transform fails { WaveError } {
+    let desired = current
+    if spec.kind == "copy" || spec.kind == "copy_location" {
+        desired.pos = source.pos.add(spec.offset)
+    }
+    if spec.kind == "copy" || spec.kind == "copy_rotation" {
+        desired.rot_deg = source.rot_deg.add(spec.offset)
+    }
+    if spec.kind == "copy" || spec.kind == "copy_scale" {
+        desired.scale = source.scale.add(spec.offset)
+    }
+    if spec.kind == "track_to" {
+        let anchor = source.pos.add(spec.offset)
+        desired.rot_deg = constraint_track_rotation(anchor.sub(current.pos), spec.track_axis)?
+    }
+    if spec.kind == "limit_distance" {
+        let anchor = source.pos.add(spec.offset)
+        let delta = current.pos.sub(anchor)
+        if delta.length() > spec.distance {
+            desired.pos = anchor.add(delta.normalized().scale(spec.distance))
+        }
+    }
+    let result = current
+    if spec.kind == "copy" || spec.kind == "copy_location" || spec.kind == "limit_distance" {
+        result.pos = lerp_vec3(current.pos, desired.pos, spec.influence)
+    }
+    if spec.kind == "copy" || spec.kind == "copy_rotation" || spec.kind == "track_to" {
+        result.rot_deg = lerp_vec3(current.rot_deg, desired.rot_deg, spec.influence)
+    }
+    if spec.kind == "copy" || spec.kind == "copy_scale" {
+        result.scale = lerp_vec3(current.scale, desired.scale, spec.influence)
+    }
+    if !result.pos.is_finite() || !result.rot_deg.is_finite() || !result.scale.is_finite() {
+        fail constraint_invalid("constraint produced a non-finite transform")
+    }
+    if (spec.kind == "copy" || spec.kind == "copy_scale") && (std.f64.abs(result.scale.x) <= 1e-12 || std.f64.abs(result.scale.y) <= 1e-12 || std.f64.abs(result.scale.z) <= 1e-12) {
+        fail constraint_invalid("constraint copy_scale produced a zero scale")
+    }
+    result
+}
+
+fn constraint_transform_equal(a: Transform, b: Transform) -> bool {
+    a.pos.x == b.pos.x && a.pos.y == b.pos.y && a.pos.z == b.pos.z
+        && a.rot_deg.x == b.rot_deg.x && a.rot_deg.y == b.rot_deg.y && a.rot_deg.z == b.rot_deg.z
+        && a.scale.x == b.scale.x && a.scale.y == b.scale.y && a.scale.z == b.scale.z
+}
+
+fn constraint_scene_equal(a: Scene, b: Scene) -> bool {
+    if a.nodes.len() != b.nodes.len() {
+        return false
+    }
+    let equal = true
+    for i in 0..a.nodes.len() {
+        if !constraint_transform_equal(a.nodes[i].transform, b.nodes[i].transform) {
+            equal = false
+        }
+    }
+    equal
+}
+
+fn constraints_initialize_base(move s: Scene) -> Scene fails { WaveError } {
+    for i in 0..s.extensions.len() {
+        if s.extensions[i].feature == "constraint" {
+            let spec = constraint_parse(s.extensions[i].data.clone())?
+            if spec.base.is_none() {
+                let target_index = s.find(spec.target.clone()) ?? {
+                    fail WaveError.NotFound { message: "constraint target '${spec.target}' was not found" }
+                }
+                let initialized = spec.clone()
+                initialized.base = .Some(s.nodes[target_index].transform)
+                s.extensions[i].data = constraint_canonical(initialized)?
+            }
+        }
+    }
+    s
+}
+
+pub fn constraints_apply_scene(move s: Scene) -> Scene fails { WaveError } {
+    let prepared = constraints_initialize_base(move s)?
+    let specs = constraints_collect(prepared.clone())?
+    if specs.is_empty() {
+        return prepared
+    }
+    constraints_validate_specs(prepared.clone(), specs.clone())?
+    let base = prepared.clone()
+    let working = prepared.clone()
+    let previous = prepared.clone()
+    let pass = 0u64
+    while pass < CONSTRAINT_MAX_PASSES {
+        for i in 0..specs.len() {
+            let spec = specs[i].clone()
+            let target_index = working.find(spec.target.clone()) ?? {
+                fail WaveError.NotFound { message: "constraint target '${spec.target}' was not found" }
+            }
+            let source_index = working.find(spec.source.clone()) ?? {
+                fail WaveError.NotFound { message: "constraint source '${spec.source}' was not found" }
+            }
+            let current = spec.base ?? base.nodes[target_index].transform
+            let source = working.nodes[source_index].transform
+            let next = constraint_evaluate(current, source, spec)?
+            working.nodes[target_index].transform = next
+        }
+        if constraint_scene_equal(working, previous) {
+            return working
+        }
+        previous = working.clone()
+        pass += 1u64
+    }
+    fail constraint_invalid("constraint evaluation did not converge after 64 passes")
+}
+
+pub fn constraint_set(move s: Scene, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
+    wave_validate_name(name)?
+    if wave_find(s, "constraint", name).is_some() {
+        fail constraint_invalid("constraint '$name' already exists; delete it before replacing it")
+    }
+    let spec = constraint_parse(data.clone())?
+    let specs = constraints_collect(s.clone())?
+    let candidate = specs.clone()
+    let _ = candidate.push(spec.clone())
+    constraints_validate_specs(s.clone(), candidate)?
+    let canonical = constraint_canonical(spec)?
+    let extension = WaveExtension { feature: "constraint", name: name.clone(), data: canonical }
+    let updated = wave_upsert(move s, extension.clone())?
+    WaveOutcome { scene: updated, result: std.json.encode(extension), changed: true }
+}
