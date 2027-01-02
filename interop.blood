@@ -1,0 +1,491 @@
+namespace blender
+
+@derive(Copy, std.Eq) pub enum ImportFormat {
+    Obj
+    Fbx
+    Usd
+    Blend
+}
+
+fn interop_invalid(message: str) -> FileFormatError {
+    FileFormatError.Invalid { message: message.clone() }
+}
+
+pub fn parse_import_format(path: str, explicit: Option<str>) -> Option<ImportFormat> {
+    if explicit is .Some(value) {
+        let lower = std.text.ascii_lower_str(value)
+        if lower == "obj" { return .Some(ImportFormat.Obj) }
+        if lower == "fbx" { return .Some(ImportFormat.Fbx) }
+        if lower == "usd" || lower == "usda" { return .Some(ImportFormat.Usd) }
+        if lower == "blend" { return .Some(ImportFormat.Blend) }
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".fbx") { return .Some(ImportFormat.Fbx) }
+    if lower.ends_with(".usd") || lower.ends_with(".usda") { return .Some(ImportFormat.Usd) }
+    if lower.ends_with(".blend") { return .Some(ImportFormat.Blend) }
+    .Some(ImportFormat.Obj)
+}
+
+fn interop_float(value: f64) -> str {
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, value)
+    out
+}
+
+fn interop_tokens(text: str) -> Vec<str> {
+    let normalized = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 44u8 || byte == 91u8 || byte == 93u8 || byte == 40u8 || byte == 41u8 {
+            normalized.push(" ")
+        } else {
+            normalized.push(text[i..i + 1].clone())
+        }
+    }
+    std.text.split_whitespace(normalized)
+}
+
+fn interop_numbers(text: str) -> Option<Vec<f64>> {
+    let tokens = interop_tokens(text)
+    let out = Vec.new<f64>()
+    for i in 0..tokens.len() {
+        let value = std.num.parse_f64(tokens[i]) ?? { return .None }
+        if !std.f64.is_finite(value) {
+            return .None
+        }
+        let _ = out.push(move value)
+    }
+    .Some(out)
+}
+
+fn interop_integers(text: str) -> Option<Vec<i64>> {
+    let tokens = interop_tokens(text)
+    let out = Vec.new<i64>()
+    for i in 0..tokens.len() {
+        let value = std.num.parse_i64(tokens[i]) ?? { return .None }
+        let _ = out.push(move value)
+    }
+    .Some(out)
+}
+
+fn interop_rhs(text: str) -> str {
+    let equals = text.find("=") ?? { return text.clone() }
+    text[equals + 1u64..text.len()].clone()
+}
+
+fn interop_quoted(text: str, wanted: u64) -> Option<str> {
+    let current = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 34u8 {
+            let start = i + 1u64
+            let end = start
+            while end < text.len() && text.byte(end) != 34u8 {
+                end += 1u64
+            }
+            if end >= text.len() {
+                return .None
+            }
+            if current == wanted {
+                return .Some(text[start..end].clone())
+            }
+            current += 1u64
+            i = end
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn interop_name(raw: str, prefix: str, fallback: str) -> str {
+    let name = if raw.starts_with(prefix) { raw[prefix.len()..raw.len()].clone() } else { raw }
+    if name.is_empty() { fallback } else { name }
+}
+
+fn interop_read_text(path: str, kind: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, FileFormatError } {
+    let bytes = std.sys.Fs.read(path)?
+    if kind == "FBX" && bytes.len() >= 18 && std.text.from_utf8_lossy(bytes[0..18].clone()) == "Kaydara FBX Binary" {
+        fail interop_invalid("binary FBX is not supported; export or convert to FBX ASCII 7.4")
+    }
+    if kind == "USD" && bytes.len() >= 8 && std.text.from_utf8_lossy(bytes[0..8].clone()) == "PXR-USDC" {
+        fail interop_invalid("binary USDC is not supported; provide ASCII USDA text")
+    }
+    std.text.from_utf8_slice(bytes) catch {
+        _ => fail interop_invalid("$kind '$path' is not valid UTF-8 text")
+    }
+}
+
+fn interop_validate(mesh: IndexedMesh, name: str) -> () fails { FileFormatError } {
+    if mesh.positions.is_empty() || mesh.triangles.is_empty() {
+        fail interop_invalid("$name has no exportable geometry")
+    }
+    mesh.validate() catch {
+        _ => fail interop_invalid("$name has invalid indices, non-finite values, degenerate faces, or too many triangles")
+    }
+}
+
+fn interop_mesh(name: str, values: Vec<f64>, indices: Vec<i64>, normal_values: Vec<f64>, uv_values: Vec<f64>, polygon_counts: Vec<i64>) -> IndexedMesh fails { FileFormatError } {
+    if values.is_empty() || values.len() % 3u64 != 0u64 {
+        fail interop_invalid("$name points must contain x,y,z triples")
+    }
+    let mesh = IndexedMesh.empty()
+    for i in 0..values.len() / 3u64 {
+        let _ = mesh.positions.push(Vec3 { x: values[i * 3u64], y: values[i * 3u64 + 1u64], z: values[i * 3u64 + 2u64] })
+        let _ = mesh.uvs.push(zero_vec())
+    }
+    if !polygon_counts.is_empty() {
+        let base = 0u64
+        for polygon in 0..polygon_counts.len() {
+            let count = polygon_counts[polygon]
+            if count < 3 || count > 1048576 {
+                fail interop_invalid("$name has an invalid polygon size at index $polygon")
+            }
+            let count_u = count.to_u64()
+            if base + count_u > indices.len() {
+                fail interop_invalid("$name polygon indices are truncated at index $polygon")
+            }
+            for corner in 1u64..count_u - 1u64 {
+                let a = indices[base]
+                let b = indices[base + corner]
+                let c = indices[base + corner + 1u64]
+                if a < 0 || b < 0 || c < 0 || a.to_u64() >= mesh.positions.len() || b.to_u64() >= mesh.positions.len() || c.to_u64() >= mesh.positions.len() {
+                    fail interop_invalid("$name polygon index is out of range at index $polygon")
+                }
+                let _ = mesh.triangles.push(Triangle { a: a.to_u32(), b: b.to_u32(), c: c.to_u32() })
+                if mesh.triangles.len() > DEFAULT_MAX_TRIS {
+                    fail interop_invalid("$name exceeds the triangle budget")
+                }
+            }
+            base += count_u
+        }
+        if base != indices.len() {
+            fail interop_invalid("$name polygon counts do not match its index array")
+        }
+    } else {
+        let polygon = Vec.new<i64>()
+        for i in 0..indices.len() {
+            let raw = indices[i]
+            let index = if raw < 0 { raw ^ -1i64 } else { raw }
+            if index < 0 || index.to_u64() >= mesh.positions.len() {
+                fail interop_invalid("$name has an out-of-range polygon index at $i")
+            }
+            let _ = polygon.push(move index)
+            if raw < 0 {
+                if polygon.len() < 3u64 {
+                    fail interop_invalid("$name has a polygon with fewer than three corners")
+                }
+                for corner in 1u64..polygon.len() - 1u64 {
+                    let _ = mesh.triangles.push(Triangle { a: polygon[0].to_u32(), b: polygon[corner].to_u32(), c: polygon[corner + 1u64].to_u32() })
+                    if mesh.triangles.len() > DEFAULT_MAX_TRIS {
+                        fail interop_invalid("$name exceeds the triangle budget")
+                    }
+                }
+                polygon.clear()
+            }
+        }
+        if !polygon.is_empty() {
+            fail interop_invalid("$name has an unterminated FBX polygon")
+        }
+    }
+    if mesh.triangles.is_empty() {
+        fail interop_invalid("$name contains no faces")
+    }
+    mesh.recompute_normals()
+    if normal_values.len() == mesh.positions.len() * 3u64 {
+        for i in 0..mesh.positions.len() {
+            let normal = Vec3 { x: normal_values[i * 3u64], y: normal_values[i * 3u64 + 1u64], z: normal_values[i * 3u64 + 2u64] }
+            if !normal.is_finite() {
+                fail interop_invalid("$name has a non-finite normal")
+            }
+            if normal.length() > 0.0 {
+                mesh.normals[i] = normal.normalized()
+            }
+        }
+    }
+    if uv_values.len() == mesh.positions.len() * 2u64 {
+        for i in 0..mesh.positions.len() {
+            mesh.uvs[i] = Vec3 { x: uv_values[i * 2u64], y: uv_values[i * 2u64 + 1u64], z: 0.0 }
+        }
+    }
+    interop_validate(mesh, name)?
+    mesh
+}
+
+pub fn parse_fbx(text: str) -> Vec<Node> fails { FileFormatError } {
+    let nodes = Vec.new<Node>()
+    let active = false
+    let depth = 0i64
+    let state = ""
+    let name = "mesh"
+    let values = Vec.new<f64>()
+    let indices = Vec.new<i64>()
+    let normals = Vec.new<f64>()
+    let uvs = Vec.new<f64>()
+    let lines = text.split("\n")
+    for line_index in 0..lines.len() {
+        let line = lines[line_index].trim()
+        if line.starts_with("Geometry:") {
+            if active {
+                fail interop_invalid("nested FBX Geometry blocks are not supported")
+            }
+            active = true
+            depth = 0i64
+            state = ""
+            values.clear()
+            indices.clear()
+            normals.clear()
+            uvs.clear()
+            let quoted = interop_quoted(line, 0) ?? interop_quoted(line, 1) ?? "mesh"
+            name = interop_name(quoted, "Geometry::", "mesh-${nodes.len() + 1u64}")
+        }
+        if !active {
+            continue
+        }
+        if line.starts_with("Vertices:") { state = "positions" }
+        if line.starts_with("PolygonVertices:") { state = "indices" }
+        if line.starts_with("Normals:") { state = "normals" }
+        if line.starts_with("UV:") { state = "uvs" }
+        if line.starts_with("a:") {
+            let payload = line[2..line.len()].clone()
+            if state == "indices" {
+                let parsed = interop_integers(payload) ?? { fail interop_invalid("FBX '$name' has invalid polygon indices") }
+                for i in 0..parsed.len() { let _ = indices.push(parsed[i]) }
+            } else {
+                let parsed = interop_numbers(payload) ?? { fail interop_invalid("FBX '$name' has invalid numeric array data") }
+                if state == "positions" {
+                    for i in 0..parsed.len() { let _ = values.push(parsed[i]) }
+                } else if state == "normals" {
+                    for i in 0..parsed.len() { let _ = normals.push(parsed[i]) }
+                } else if state == "uvs" {
+                    for i in 0..parsed.len() { let _ = uvs.push(parsed[i]) }
+                }
+            }
+        }
+        for i in 0..line.len() {
+            if line.byte(i) == 123u8 { depth += 1i64 }
+            if line.byte(i) == 125u8 { depth -= 1i64 }
+        }
+        if line.starts_with("}") {
+            state = ""
+        }
+        if depth <= 0 {
+            let mesh = interop_mesh(name, values, indices, normals, uvs, Vec.new<i64>())?
+            let _ = nodes.push(Node { name: name.clone(), parent: .None, transform: default_transform(), mesh: mesh, material: .None })
+            active = false
+            state = ""
+        }
+    }
+    if active {
+        fail interop_invalid("FBX Geometry '$name' is missing its closing brace")
+    }
+    if nodes.is_empty() {
+        fail interop_invalid("FBX contains no supported Geometry Mesh records")
+    }
+    nodes
+}
+
+pub fn parse_usda(text: str) -> Vec<Node> fails { FileFormatError } {
+    if !text.starts_with("#usda") {
+        fail interop_invalid("USD input must start with '#usda 1.0' ASCII text")
+    }
+    let nodes = Vec.new<Node>()
+    let active = false
+    let depth = 0i64
+    let state = ""
+    let name = "mesh"
+    let values = Vec.new<f64>()
+    let indices = Vec.new<i64>()
+    let counts = Vec.new<i64>()
+    let normals = Vec.new<f64>()
+    let uvs = Vec.new<f64>()
+    let lines = text.split("\n")
+    for line_index in 0..lines.len() {
+        let line = lines[line_index].trim()
+        if line.starts_with("def Mesh ") {
+            if active {
+                fail interop_invalid("nested USDA Mesh blocks are not supported")
+            }
+            active = true
+            depth = 0i64
+            state = ""
+            values.clear()
+            indices.clear()
+            counts.clear()
+            normals.clear()
+            uvs.clear()
+            name = interop_quoted(line, 0) ?? "mesh-${nodes.len() + 1u64}"
+        }
+        if !active {
+            continue
+        }
+        if line.starts_with("point3f[] points") { state = "positions" }
+        if line.starts_with("int[] faceVertexIndices") { state = "indices" }
+        if line.starts_with("int[] faceVertexCounts") { state = "counts" }
+        if line.starts_with("normal3f[] normals") { state = "normals" }
+        if line.starts_with("texCoord2f[] primvars:st") { state = "uvs" }
+        if state != "" && !line.starts_with("def ") {
+            if state == "indices" || state == "counts" {
+                let parsed = interop_integers(interop_rhs(line)) ?? { fail interop_invalid("USDA '$name' has invalid integer array data") }
+                if state == "indices" {
+                    for i in 0..parsed.len() { let _ = indices.push(parsed[i]) }
+                } else {
+                    for i in 0..parsed.len() { let _ = counts.push(parsed[i]) }
+                }
+            } else {
+                let parsed = interop_numbers(interop_rhs(line)) ?? { fail interop_invalid("USDA '$name' has invalid numeric array data") }
+                if state == "positions" {
+                    for i in 0..parsed.len() { let _ = values.push(parsed[i]) }
+                } else if state == "normals" {
+                    for i in 0..parsed.len() { let _ = normals.push(parsed[i]) }
+                } else if state == "uvs" {
+                    for i in 0..parsed.len() { let _ = uvs.push(parsed[i]) }
+                }
+            }
+        }
+        for i in 0..line.len() {
+            if line.byte(i) == 123u8 { depth += 1i64 }
+            if line.byte(i) == 125u8 { depth -= 1i64 }
+        }
+        if line == "]" || line.ends_with("]") {
+            state = ""
+        }
+        if depth <= 0 {
+            let mesh = interop_mesh(name, values, indices, normals, uvs, counts)?
+            let _ = nodes.push(Node { name: name.clone(), parent: .None, transform: default_transform(), mesh: mesh, material: .None })
+            active = false
+            state = ""
+        }
+    }
+    if active {
+        fail interop_invalid("USDA Mesh '$name' is missing its closing brace")
+    }
+    if nodes.is_empty() {
+        fail interop_invalid("USDA contains no supported def Mesh records")
+    }
+    nodes
+}
+
+fn interop_world_normal(world: Mat4, normal: Vec3) -> Vec3 {
+    Vec3 {
+        x: world.m[0] * normal.x + world.m[1] * normal.y + world.m[2] * normal.z,
+        y: world.m[4] * normal.x + world.m[5] * normal.y + world.m[6] * normal.z,
+        z: world.m[8] * normal.x + world.m[9] * normal.y + world.m[10] * normal.z,
+    }.normalized()
+}
+
+pub fn export_scene_fbx(s: Scene) -> str fails { SceneError, FileFormatError } {
+    let out = "; FBX 7.4.0 project file\n; blood-blender deterministic ASCII\nFBXHeaderExtension: {\n    FBXHeaderVersion: 1003\n    FBXVersion: 7400\n}\nObjects: {\n"
+    for i in 0..s.nodes.len() {
+        let name = s.nodes[i].name.clone()
+        let mesh = s.nodes[i].mesh.clone()
+        interop_validate(mesh, name)?
+        let world = s.world_transform(name)?
+        let geometry_id = 1000u64 + i * 2u64
+        let model_id = geometry_id + 1u64
+        out.push("    Geometry: $geometry_id, \"Geometry::${name}\", \"Mesh\" {\n")
+        out.push("        Vertices: *${mesh.positions.len() * 3u64} {\n            a: ")
+        for vertex in 0..mesh.positions.len() {
+            let point = world.transform_point(mesh.positions[vertex])
+            if vertex > 0u64 { out.push(",") }
+            out.push("${interop_float(point.x)},${interop_float(point.y)},${interop_float(point.z)}")
+        }
+        out.push("\n        }\n        PolygonVertices: *${mesh.triangles.len() * 3u64} {\n            a: ")
+        for triangle in 0..mesh.triangles.len() {
+            let t = mesh.triangles[triangle]
+            if triangle > 0u64 { out.push(",") }
+            let end = -t.c.to_i64() - 1i64
+            out.push("${t.a},${t.b},$end")
+        }
+        out.push("\n        }\n        LayerElementNormal: 0 {\n            Normals: *${mesh.positions.len() * 3u64} {\n                a: ")
+        for vertex in 0..mesh.positions.len() {
+            let source = if vertex < mesh.normals.len() { mesh.normals[vertex] } else { zero_vec() }
+            let normal = interop_world_normal(world, source)
+            if vertex > 0u64 { out.push(",") }
+            out.push("${interop_float(normal.x)},${interop_float(normal.y)},${interop_float(normal.z)}")
+        }
+        out.push("\n            }\n        }\n        LayerElementUV: 0 {\n            UV: *${mesh.positions.len() * 2u64} {\n                a: ")
+        for vertex in 0..mesh.positions.len() {
+            let uv = if vertex < mesh.uvs.len() { mesh.uvs[vertex] } else { zero_vec() }
+            if vertex > 0u64 { out.push(",") }
+            out.push("${interop_float(uv.x)},${interop_float(uv.y)}")
+        }
+        out.push("\n            }\n        }\n    }\n")
+        out.push("    Model: $model_id, \"Model::${name}\", \"Mesh\" {\n        Version: 232\n        Properties70: {\n            P: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",0,0,0\n            P: \"Lcl Rotation\", \"Lcl Rotation\", \"\", \"A\",0,0,0\n            P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",1,1,1\n        }\n    }\n")
+    }
+    out.push("}\nConnections: {\n")
+    for i in 0..s.nodes.len() {
+        let geometry_id = 1000u64 + i * 2u64
+        let model_id = geometry_id + 1u64
+        out.push("    C: \"OO\",$geometry_id,$model_id\n    C: \"OO\",$model_id,0\n")
+    }
+    out.push("}\n")
+    out
+}
+
+pub fn export_scene_usda(s: Scene) -> str fails { SceneError, FileFormatError } {
+    let out = "#usda 1.0\n(\n    defaultPrim = \"root\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\n\ndef Xform \"root\" {\n"
+    for i in 0..s.nodes.len() {
+        let name = s.nodes[i].name.clone()
+        let mesh = s.nodes[i].mesh.clone()
+        interop_validate(mesh, name)?
+        let world = s.world_transform(name)?
+        out.push("    def Mesh \"${name}\" {\n")
+        out.push("        int[] faceVertexCounts = [")
+        for triangle in 0..mesh.triangles.len() {
+            if triangle > 0u64 { out.push(",") }
+            out.push("3")
+        }
+        out.push("]\n        int[] faceVertexIndices = [")
+        for triangle in 0..mesh.triangles.len() {
+            let t = mesh.triangles[triangle]
+            if triangle > 0u64 { out.push(",") }
+            out.push("${t.a},${t.b},${t.c}")
+        }
+        out.push("]\n        point3f[] points = [")
+        for vertex in 0..mesh.positions.len() {
+            let point = world.transform_point(mesh.positions[vertex])
+            if vertex > 0u64 { out.push(",") }
+            out.push("(${interop_float(point.x)},${interop_float(point.y)},${interop_float(point.z)})")
+        }
+        out.push("]\n        normal3f[] normals = [")
+        for vertex in 0..mesh.positions.len() {
+            let source = if vertex < mesh.normals.len() { mesh.normals[vertex] } else { zero_vec() }
+            let normal = interop_world_normal(world, source)
+            if vertex > 0u64 { out.push(",") }
+            out.push("(${interop_float(normal.x)},${interop_float(normal.y)},${interop_float(normal.z)})")
+        }
+        out.push("]\n        texCoord2f[] primvars:st = [")
+        for vertex in 0..mesh.positions.len() {
+            let uv = if vertex < mesh.uvs.len() { mesh.uvs[vertex] } else { zero_vec() }
+            if vertex > 0u64 { out.push(",") }
+            out.push("(${interop_float(uv.x)},${interop_float(uv.y)})")
+        }
+        out.push("]\n    }\n")
+    }
+    out.push("}\n")
+    out
+}
+
+fn interop_import_name(base: str, imported: str, count: u64, index: u64) -> str {
+    let suffix = if imported.is_empty() { "mesh-${index + 1u64}" } else { imported }
+    if count == 1u64 && !base.is_empty() { return base.clone() }
+    if base.is_empty() { return suffix }
+    "${base}-${suffix}"
+}
+
+pub fn import_interop_scene(move s: Scene, path: str, name: str, format: ImportFormat) -> Scene needs { std.sys.Fs } fails { SceneError, FileFormatError, std.sys.IoError } {
+    let nodes = match format {
+        .Fbx => parse_fbx(interop_read_text(path, "FBX")?)?,
+        .Usd => parse_usda(interop_read_text(path, "USD")?)?,
+        .Blend => read_blend_nodes(path)?,
+        .Obj => fail interop_invalid("OBJ import uses the existing Wavefront importer"),
+    }
+    let count = nodes.len()
+    for i in 0..count {
+        let node = nodes[i].clone()
+        node.name = interop_import_name(name, node.name, count, i)
+        s.add(node)?
+    }
+    s
+}

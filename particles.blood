@@ -1,0 +1,419 @@
+namespace blender
+
+pub const PARTICLE_MAX_COUNT: u64 = 4096
+pub const PARTICLE_MAX_LIFETIME: u64 = 1000000
+pub const PARTICLE_FPS: f64 = 24.0
+pub const PARTICLE_GRAVITY: f64 = 9.81
+
+@derive(Show) pub enum ParticleError {
+    Invalid { message: str },
+    NotFound { message: str },
+    BudgetExceeded { wanted: u64, cap: u64 },
+}
+
+fn particle_invalid(message: str) -> ParticleError {
+    ParticleError.Invalid { message: message.clone() }
+}
+
+pub fn particle_error_kind(error: ParticleError) -> ErrorKind {
+    match error {
+        .Invalid { .. } => .InvalidParams,
+        .NotFound { .. } => .NotFound,
+        .BudgetExceeded { .. } => .BudgetExceeded,
+    }
+}
+
+pub fn particle_error_message(error: ParticleError) -> str {
+    match error {
+        .Invalid { message } => message.clone(),
+        .NotFound { message } => message.clone(),
+        .BudgetExceeded { wanted, cap } => "particle triangle budget exceeded: wanted $wanted cap $cap",
+    }
+}
+
+pub fn particle_default(name: str) -> ParticleEmitter {
+    ParticleEmitter {
+        name: name.clone()
+        kind: "point"
+        target: .None
+        origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        extent: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        count: 64
+        lifetime: 48
+        velocity: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        gravity: true
+        size_min: 0.05
+        size_max: 0.05
+        materials: Vec.new<str>()
+        seed: 1
+    }
+}
+
+pub fn particle_find(s: Scene, name: str) -> Option<u64> {
+    for i in 0..s.particles.len() {
+        if s.particles[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn particle_validate(s: Scene, emitter: ParticleEmitter) -> () fails { ParticleError } {
+    if emitter.name.is_empty() {
+        fail particle_invalid("particle emitter name must not be empty")
+    }
+    if emitter.kind != "point" && emitter.kind != "sphere" && emitter.kind != "box" && emitter.kind != "surface" {
+        fail particle_invalid("particle emitter kind must be point, sphere, box or surface")
+    }
+    if emitter.count == 0 || emitter.count > PARTICLE_MAX_COUNT {
+        fail particle_invalid("particle count must be between 1 and $PARTICLE_MAX_COUNT")
+    }
+    if emitter.lifetime == 0 || emitter.lifetime > PARTICLE_MAX_LIFETIME {
+        fail particle_invalid("particle lifetime must be between 1 and $PARTICLE_MAX_LIFETIME frames")
+    }
+    if !emitter.origin.is_finite() || !emitter.extent.is_finite() || !emitter.velocity.is_finite() {
+        fail particle_invalid("particle origin, extent and velocity must be finite")
+    }
+    if emitter.extent.x < 0.0 || emitter.extent.y < 0.0 || emitter.extent.z < 0.0 {
+        fail particle_invalid("particle extent must be non-negative")
+    }
+    if emitter.kind == "sphere" && emitter.extent.x == 0.0 {
+        fail particle_invalid("sphere particle emitter radius must be greater than 0")
+    }
+    if !std.f64.is_finite(emitter.size_min) || !std.f64.is_finite(emitter.size_max) || emitter.size_min <= 0.0 || emitter.size_max < emitter.size_min {
+        fail particle_invalid("particle sizes must be finite and satisfy 0 < size_min <= size_max")
+    }
+    if emitter.kind == "surface" {
+        let target = emitter.target ?? {
+            fail particle_invalid("surface particle emitter requires target")
+        }
+        let index = s.find(target) ?? {
+            fail ParticleError.NotFound { message: "particle surface target '$target' was not found" }
+        }
+        if s.nodes[index].mesh.triangles.is_empty() {
+            fail particle_invalid("particle surface target '$target' has no triangles")
+        }
+    } else if emitter.target is .Some(_) {
+        fail particle_invalid("particle target only applies to surface emitters")
+    }
+    for i in 0..emitter.materials.len() {
+        let material = emitter.materials[i].clone()
+        if s.find_material(material).is_none() {
+            fail ParticleError.NotFound { message: "particle material '$material' was not found" }
+        }
+    }
+}
+
+pub fn particle_upsert(move s: Scene, emitter: ParticleEmitter) -> Scene fails { ParticleError } {
+    particle_validate(s, emitter)?
+    if particle_find(s, emitter.name.clone()) is .Some(index) {
+        s.particles[index] = emitter.clone()
+    } else {
+        let _ = s.particles.push(move emitter.clone())
+    }
+    s
+}
+
+pub fn particle_remove(move s: Scene, name: str) -> Scene fails { ParticleError } {
+    let index = particle_find(s, name) ?? {
+        fail ParticleError.NotFound { message: "no particle emitter named '$name'" }
+    }
+    let _ = s.particles.remove(index) catch {
+        _ => fail ParticleError.NotFound { message: "no particle emitter named '$name'" }
+    }
+    s
+}
+
+@overflow(wrap)
+fn particle_random(state: u64) -> (u64, u64) {
+    let current = state
+    current ^= current >> 12
+    current ^= current << 25
+    current ^= current >> 27
+    let value = current * 2685821657736338717u64
+    (current, value)
+}
+
+fn particle_unit(state: u64) -> (u64, f64) {
+    let next = particle_random(state)
+    let value = (next.1 >> 11).to_f64() / 9007199254740992.0
+    (next.0, value)
+}
+
+fn particle_surface_origin(s: Scene, emitter: ParticleEmitter, state: u64) -> (u64, Vec3) fails { ParticleError } {
+    let target = emitter.target ?? {
+        fail particle_invalid("surface particle emitter requires target")
+    }
+    let node_index = s.find(target) ?? {
+        fail ParticleError.NotFound { message: "particle surface target '$target' was not found" }
+    }
+    let mesh = s.nodes[node_index].mesh
+    let pick = particle_unit(state)
+    let triangle_index = (pick.1 * mesh.triangles.len().to_f64()).to_u64()
+    let triangle_index = std.num.clamp(triangle_index, 0u64, mesh.triangles.len() - 1)
+    let first = particle_unit(pick.0)
+    let second = particle_unit(first.0)
+    let u = first.1
+    let v = second.1
+    let su = if u + v > 1.0 { 1.0 - u } else { u }
+    let sv = if u + v > 1.0 { 1.0 - v } else { v }
+    let tri = mesh.triangles[triangle_index]
+    let a = mesh.positions[tri.a.to_u64()]
+    let b = mesh.positions[tri.b.to_u64()]
+    let c = mesh.positions[tri.c.to_u64()]
+    let local = a.add(b.sub(a).scale(su)).add(c.sub(a).scale(sv))
+    let world = s.world_transform(target) catch {
+        _ => fail particle_invalid("could not resolve particle surface target transform")
+    }
+    (second.0, world.transform_point(local).add(emitter.origin))
+}
+
+fn particle_origin(s: Scene, emitter: ParticleEmitter, state: u64) -> (u64, Vec3) fails { ParticleError } {
+    if emitter.kind == "point" {
+        return (state, emitter.origin)
+    }
+    if emitter.kind == "surface" {
+        return particle_surface_origin(s, emitter, state)?
+    }
+    let first = particle_unit(state)
+    let second = particle_unit(first.0)
+    let third = particle_unit(second.0)
+    if emitter.kind == "box" {
+        let offset = Vec3 {
+            x: (first.1 * 2.0 - 1.0) * emitter.extent.x
+            y: (second.1 * 2.0 - 1.0) * emitter.extent.y
+            z: (third.1 * 2.0 - 1.0) * emitter.extent.z
+        }
+        return (third.0, emitter.origin.add(offset))
+    }
+    let fourth = particle_unit(third.0)
+    let y = first.1 * 2.0 - 1.0
+    let angle = second.1 * std.f64.TAU
+    let radial = std.f64.sqrt(std.f64.max(0.0, 1.0 - y * y))
+    let offset = Vec3 {
+        x: radial * std.f64.cos(angle) * emitter.extent.x
+        y: y * emitter.extent.x
+        z: radial * std.f64.sin(angle) * emitter.extent.x
+    }
+    (fourth.0, emitter.origin.add(offset))
+}
+
+pub fn particle_emit(s: Scene, emitter: ParticleEmitter, frame: u64) -> Vec<Particle> fails { ParticleError } {
+    particle_validate(s, emitter)?
+    let particles = Vec.new<Particle>()
+    if frame >= emitter.lifetime {
+        return particles
+    }
+    let seconds = frame.to_f64() / PARTICLE_FPS
+    let gravity = if emitter.gravity {
+        Vec3 { x: 0.0, y: -0.5 * PARTICLE_GRAVITY * seconds * seconds, z: 0.0 }
+    } else {
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    let motion = emitter.velocity.scale(seconds).add(gravity)
+    let state = emitter.seed
+    for i in 0..emitter.count {
+        let emitted = particle_origin(s, emitter, state)?
+        state = emitted.0
+        let size_sample = particle_unit(state)
+        state = size_sample.0
+        let material_sample = particle_unit(state)
+        state = material_sample.0
+        let size = emitter.size_min + (emitter.size_max - emitter.size_min) * size_sample.1
+        let material: Option<str> = if emitter.materials.is_empty() {
+            .None
+        } else {
+            let material_index = (material_sample.1 * emitter.materials.len().to_f64()).to_u64()
+            let material_index = std.num.clamp(material_index, 0u64, emitter.materials.len() - 1)
+            .Some(emitter.materials[material_index].clone())
+        }
+        let _ = particles.push(move Particle {
+            position: emitted.1.add(motion)
+            size
+            material
+        })
+    }
+    particles
+}
+
+fn particle_node_name(s: Scene, emitter_index: u64, particle_index: u64) -> str {
+    let name = "__particle__${emitter_index}__${particle_index}"
+    while s.find(name).is_some() {
+        name.push("_")
+    }
+    name
+}
+
+pub fn particle_render_scene(move s: Scene, frame: u64) -> Scene fails { ParticleError } {
+    if s.particles.is_empty() {
+        return s
+    }
+    let emitters = s.particles.clone()
+    let template = sphere(1.0, 8u32, 4u32) catch {
+        _ => fail particle_invalid("could not build particle instance mesh")
+    }
+    for emitter_index in 0..emitters.len() {
+        let emitted = particle_emit(s, emitters[emitter_index].clone(), frame)?
+        for particle_index in 0..emitted.len() {
+            let particle = emitted[particle_index].clone()
+            let name = particle_node_name(s, emitter_index, particle_index)
+            let mesh = template.clone()
+            if particle.material is .Some(material_name) {
+                if s.find_material(material_name) is .Some(material_index) {
+                    mesh.material_id = color_to_id(s.materials[material_index].base_color) catch {
+                        _ => 0u32
+                    }
+                }
+            }
+            let node = Node {
+                name
+                parent: .None
+                transform: Transform {
+                    pos: particle.position
+                    rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+                    scale: Vec3 { x: particle.size, y: particle.size, z: particle.size }
+                }
+                mesh
+                material: particle.material
+            }
+            s.add(node) catch {
+                SceneError.BudgetExceeded { wanted, cap } => fail ParticleError.BudgetExceeded { wanted, cap },
+                _ => fail particle_invalid("could not add particle instance to render scene"),
+            }
+        }
+    }
+    s.particles = Vec.new<ParticleEmitter>()
+    s
+}
+
+pub fn particle_to_json(emitter: ParticleEmitter) -> str {
+    let out = "{\"name\":"
+    push_json_string(mut out, emitter.name)
+    out.push(",\"kind\":")
+    push_json_string(mut out, emitter.kind)
+    out.push(",\"target\":")
+    if emitter.target is .Some(target) {
+        push_json_string(mut out, target)
+    } else {
+        out.push("null")
+    }
+    out.push(",\"origin\":")
+    push_json_vec3(mut out, emitter.origin)
+    out.push(",\"extent\":")
+    push_json_vec3(mut out, emitter.extent)
+    let count = emitter.count
+    let lifetime = emitter.lifetime
+    out.push(",\"count\":$count,\"lifetime\":$lifetime,\"velocity\":")
+    push_json_vec3(mut out, emitter.velocity)
+    let gravity = inspect_bool(emitter.gravity)
+    let size_min = format_f64(emitter.size_min)
+    let size_max = format_f64(emitter.size_max)
+    let seed = emitter.seed
+    out.push(",\"gravity\":$gravity,\"size_min\":$size_min,\"size_max\":$size_max,\"materials\":[")
+    for i in 0..emitter.materials.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        push_json_string(mut out, emitter.materials[i])
+    }
+    out.push("],\"seed\":$seed}")
+    out
+}
+
+pub fn particles_to_json(emitters: Vec<ParticleEmitter>) -> str {
+    let out = "["
+    for i in 0..emitters.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(particle_to_json(emitters[i]))
+    }
+    out.push("]")
+    out
+}
+
+fn particle_agent_error(error: ParticleError) -> AgentError {
+    AgentError {
+        kind: particle_error_kind(error),
+        message: particle_error_message(error),
+    }
+}
+
+fn particle_json_materials(value: std.json.Value, base: Vec<str>) -> Vec<str> fails { AgentError } {
+    if value.get_view("materials") is .Some(list) {
+        let count = agent_array_len(list, "particle materials")?
+        let materials = Vec.new<str>()
+        for i in 0..count {
+            let item = list.at_view(i) ?? { fail agent_invalid("invalid particle material at index $i") }
+            let name = agent_string_value(item, "particle material")?
+            if name.is_empty() {
+                fail agent_invalid("particle material names must not be empty")
+            }
+            let _ = materials.push(move name)
+        }
+        return materials
+    }
+    if value.get_view("material") is .Some(material) {
+        if material.is_null() {
+            return Vec.new<str>()
+        }
+        let name = agent_string_value(material, "particle material")?
+        let materials = Vec.new<str>()
+        let _ = materials.push(move name)
+        return materials
+    }
+    base.clone()
+}
+
+pub fn particle_from_json(value: std.json.Value, base: ParticleEmitter, s: Scene) -> ParticleEmitter fails { AgentError } {
+    agent_expect_object(value, "particle emitter")?
+    let name = agent_string_field(value, "name", base.name)?
+    let kind = if value.get_view("kind") is .Some(raw) {
+        agent_string_value(raw, "particle kind")?
+    } else {
+        agent_string_field(value, "emitter", base.kind)?
+    }
+    let target = if value.get_view("target") is .Some(raw) {
+        if raw.is_null() {
+            Option<str>.None
+        } else {
+            Option<str>.Some(agent_string_value(raw, "particle target")?)
+        }
+    } else {
+        base.target.clone()
+    }
+    let origin = if value.get_view("pos") is .Some(raw) {
+        agent_vec3(raw, base.origin, "particle pos")?
+    } else {
+        agent_vec3_field(value, "origin", base.origin)?
+    }
+    let extent = if value.get_view("extent") is .Some(raw) {
+        agent_vec3(raw, base.extent, "particle extent")?
+    } else if agent_optional_number_field(value, "radius")? is .Some(radius) {
+        Vec3 { x: radius, y: radius, z: radius }
+    } else {
+        base.extent.clone()
+    }
+    let size = agent_optional_number_field(value, "size")?
+    let default_min = size ?? base.size_min
+    let default_max = size ?? base.size_max
+    let emitter = ParticleEmitter {
+        name
+        kind
+        target
+        origin
+        extent
+        count: agent_u64_field(value, "count", base.count)?
+        lifetime: agent_u64_field(value, "lifetime", base.lifetime)?
+        velocity: agent_vec3_field(value, "velocity", base.velocity)?
+        gravity: agent_bool_field(value, "gravity", base.gravity)?
+        size_min: agent_number_field(value, "size_min", default_min)?
+        size_max: agent_number_field(value, "size_max", default_max)?
+        materials: particle_json_materials(value, base.materials.clone())?
+        seed: agent_u64_field(value, "seed", base.seed)?
+    }
+    particle_validate(s, emitter) catch {
+        error => fail particle_agent_error(error),
+    }
+    emitter
+}

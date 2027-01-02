@@ -1,0 +1,96 @@
+namespace blender
+
+pub const DEFAULT_IOR: f64 = 1.5
+pub const DEFAULT_THICKNESS: f64 = 0.35
+
+@derive(Show) pub enum RefractionError {
+    Invalid { message: str },
+}
+
+fn refraction_invalid(message: str) -> RefractionError {
+    RefractionError.Invalid { message: message.clone() }
+}
+
+pub fn refraction_error_message(error: RefractionError) -> str {
+    match error {
+        .Invalid { message } => message.clone(),
+    }
+}
+
+pub fn refraction_validate_values(transmission: f64, ior: f64, thickness: f64) -> () fails { RefractionError } {
+    if !std.f64.is_finite(transmission) || transmission < 0.0 || transmission > 1.0 {
+        fail refraction_invalid("transmission must be between 0 and 1")
+    }
+    if !std.f64.is_finite(ior) || ior < 1.0 || ior > 3.0 {
+        fail refraction_invalid("ior must be between 1 and 3")
+    }
+    if !std.f64.is_finite(thickness) || thickness < 0.0 || thickness > 16.0 {
+        fail refraction_invalid("thickness must be between 0 and 16")
+    }
+}
+
+@derive(Copy) pub struct RefractionPixel {
+    pub transmission: f64
+    pub offset_x: f64
+    pub offset_y: f64
+    pub tint: Vec3
+}
+
+pub fn empty_refraction_pixel() -> RefractionPixel {
+    RefractionPixel {
+        transmission: 0.0
+        offset_x: 0.0
+        offset_y: 0.0
+        tint: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+}
+
+pub fn refraction_pixel(normal: Vec3, view: Vec3, right: Vec3, up: Vec3, material: ResolvedMaterial, pixels_per_world: f64) -> RefractionPixel {
+    if material.transmission <= 0.0 {
+        return empty_refraction_pixel()
+    }
+    let n = normal.normalized()
+    let v = view.normalized()
+    let incident = v.scale(-1.0)
+    let cosine = std.f64.clamp(v.dot(n), 0.0, 1.0)
+    let eta = 1.0 / material.ior
+    let k = 1.0 - eta * eta * (1.0 - cosine * cosine)
+    let refracted = if k >= 0.0 {
+        incident.scale(eta).add(n.scale(eta * cosine - std.f64.sqrt(k)))
+    } else {
+        incident.sub(n.scale(2.0 * incident.dot(n)))
+    }
+    let scale = material.thickness * pixels_per_world
+    RefractionPixel {
+        transmission: material.transmission
+        offset_x: refracted.dot(right) * scale
+        offset_y: -refracted.dot(up) * scale
+        tint: material.base
+    }
+}
+
+fn refraction_channel(surface: u8, background: u8, tint: f64, transmission: f64) -> u8 {
+    let value = surface.to_f64() + background.to_f64() * std.f64.clamp(tint, 0.0, 1.0) * transmission
+    std.f64.clamp(value, 0.0, 255.0).round().to_u8()
+}
+
+pub fn apply_refraction(move pixels: Vec<u8>, source: Vec<u8>, records: Vec<RefractionPixel>, width: u32, height: u32) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    for y in 0..h {
+        for x in 0..w {
+            let index = y * w + x
+            let record = records[index]
+            if record.transmission > 0.0 {
+                let sample_x = std.num.clamp((x.to_f64() + 0.5 + record.offset_x).floor().to_i64(), 0, w.to_i64() - 1).to_u64()
+                let sample_y = std.num.clamp((y.to_f64() + 0.5 + record.offset_y).floor().to_i64(), 0, h.to_i64() - 1).to_u64()
+                let source_index = (sample_y * w + sample_x) * 4
+                let pixel_index = index * 4
+                pixels[pixel_index] = refraction_channel(pixels[pixel_index], source[source_index], record.tint.x, record.transmission)
+                pixels[pixel_index + 1] = refraction_channel(pixels[pixel_index + 1], source[source_index + 1], record.tint.y, record.transmission)
+                pixels[pixel_index + 2] = refraction_channel(pixels[pixel_index + 2], source[source_index + 2], record.tint.z, record.transmission)
+            }
+        }
+    }
+    pixels
+}

@@ -197,7 +197,73 @@ pub fn motion_sample_scene(move s: Scene, frame: u64) -> Scene fails { MotionErr
             }
         }
     }
-    s
+    let posed = rig_apply_pose(move s, frame)?
+    physics_apply_frame(move posed, frame)?
+}
+
+pub fn motion_blend_scenes(a: Scene, b: Scene, t: f64) -> Scene fails { MotionError } {
+    if a.nodes.len() != b.nodes.len() || !std.f64.is_finite(t) {
+        fail motion_invalid("could not blend incompatible temporal scenes")
+    }
+    let out = a.clone()
+    for i in 0..out.nodes.len() {
+        out.nodes[i].transform = interpolate_transform(a.nodes[i].transform, b.nodes[i].transform, t)
+        out.nodes[i].emission_scale = a.nodes[i].emission_scale + (b.nodes[i].emission_scale - a.nodes[i].emission_scale) * t
+        if a.nodes[i].mesh.positions.len() != b.nodes[i].mesh.positions.len() {
+            fail motion_invalid("could not blend temporal meshes with different topology")
+        }
+        for vertex in 0..out.nodes[i].mesh.positions.len() {
+            out.nodes[i].mesh.positions[vertex] = lerp_vec3(a.nodes[i].mesh.positions[vertex], b.nodes[i].mesh.positions[vertex], t)
+            if vertex < a.nodes[i].mesh.normals.len() && vertex < b.nodes[i].mesh.normals.len() && vertex < out.nodes[i].mesh.normals.len() {
+                out.nodes[i].mesh.normals[vertex] = lerp_vec3(a.nodes[i].mesh.normals[vertex], b.nodes[i].mesh.normals[vertex], t).normalized()
+            }
+            if vertex < a.nodes[i].mesh.uvs.len() && vertex < b.nodes[i].mesh.uvs.len() && vertex < out.nodes[i].mesh.uvs.len() {
+                out.nodes[i].mesh.uvs[vertex] = lerp_vec3(a.nodes[i].mesh.uvs[vertex], b.nodes[i].mesh.uvs[vertex], t)
+            }
+        }
+    }
+    out
+}
+
+fn motion_temporal_scenes(s: Scene, frame: u64, shutter: f64) -> (Vec<Scene>, Vec<f64>) fails { MotionError } {
+    let scenes = Vec.new<Scene>()
+    let weights = Vec.new<f64>()
+    let offsets = [-shutter, -shutter * 0.5, 0.0, shutter * 0.5, shutter]
+    let tap_weights = [1.0f64, 2.0f64, 3.0f64, 2.0f64, 1.0f64]
+    for tap in 0..5u64 {
+        let time = std.f64.max(frame.to_f64() + offsets[tap], 0.0)
+        let low = std.f64.floor(time).to_u64()
+        let high = std.f64.ceil(time).to_u64()
+        let a = motion_sample_scene(s.clone(), low)?
+        let blended = if high == low {
+            a
+        } else {
+            let b = motion_sample_scene(s.clone(), high)?
+            motion_blend_scenes(a, b, time - std.f64.floor(time))?
+        }
+        let expanded = particle_render_scene(blended, high) catch {
+            error => fail motion_invalid(particle_error_message(error)),
+        }
+        let _ = scenes.push(move expanded)
+        let _ = weights.push(tap_weights[tap])
+    }
+    (scenes, weights)
+}
+
+fn motion_render_path(move s: Scene, frame: u64, request: CameraRequest, width: u32, height: u32, options: RenderOptions) -> Vec<u8> fails { MotionError } {
+    if options.motion_blur && options.motion_shutter > 0.0 {
+        let temporal = motion_temporal_scenes(s, frame, options.motion_shutter)?
+        let rendered = pathtrace_render_scenes(temporal.0, temporal.1, request, width, height, options) catch {
+            CameraError.Invalid { message } => fail motion_invalid(message),
+        }
+        return pathtrace_encode(rendered) catch {
+            CameraError.Invalid { message } => fail motion_invalid(message),
+        }
+    }
+    let posed = motion_sample_scene(move s, frame)?
+    render_camera_png_frame(posed, request, width, height, options, frame) catch {
+        CameraError.Invalid { message } => fail motion_invalid(message),
+    }
 }
 
 pub fn motion_render_png(
@@ -208,8 +274,18 @@ pub fn motion_render_png(
     height: u32
     options: RenderOptions
 ) -> Vec<u8> fails { MotionError, MeshError } {
+    if options.path_tracing {
+        let camera = perspective_camera_for_scene(s.clone(), width, height) catch {
+            CameraError.Invalid { message } => fail motion_invalid(message),
+        }
+        let request = CameraRequest { projection: .Orthographic, view: view, camera: camera }
+        return motion_render_path(move s, frame, request, width, height, options)?
+    }
     let posed = motion_sample_scene(move s, frame)?
-    render_png_with_options(posed, view, width, height, options)?
+    let expanded = particle_render_scene(posed, frame) catch {
+        error => fail motion_invalid(particle_error_message(error)),
+    }
+    render_png_with_options(expanded, view, width, height, options)?
 }
 
 /// Render one animation frame through a resolved camera.
@@ -225,8 +301,11 @@ pub fn motion_render_camera_png(
     height: u32
     options: RenderOptions
 ) -> Vec<u8> fails { MotionError, MeshError } {
+    if options.path_tracing {
+        return motion_render_path(move s, frame, request, width, height, options)?
+    }
     let posed = motion_sample_scene(move s, frame)?
-    render_camera_png(posed, request, width, height, options) catch {
+    render_camera_png_frame(posed, request, width, height, options, frame) catch {
         CameraError.Invalid { message } => fail .InvalidCamera { message },
     }
 }

@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op import light inspect snapshot rollback keyframe render render-frame export serve proof-scene"
+const VERBS: str = "new add op import light particle rig physics inspect snapshot rollback keyframe render render-frame export serve proof-scene"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -121,6 +121,13 @@ fn cli_number_option(o: Options, key: str, fallback: f64) -> Option<f64> {
     .Some(fallback)
 }
 
+fn cli_u64_option(o: Options, key: str, fallback: u64) -> Option<u64> {
+    if o.get(key) is .Some(text) {
+        return .Some(std.num.parse_u64(text.trim()) ?? { return .None })
+    }
+    .Some(fallback)
+}
+
 fn cli_ssaa_option(o: Options, fallback: u32) -> Option<u32> {
     if o.get("ssaa") is .Some(text) {
         let value = std.num.parse_u64(text.trim()) ?? { return .None }
@@ -183,7 +190,7 @@ fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Opti
     shading_validate_options(o) catch {
         ShadingError.Invalid { .. } => return .None,
     }
-    .Some(RenderOptions {
+    let options = RenderOptions {
         shadows
         ssaa
         shadow_radius: cli_number_option(o, "shadow_radius", base.shadow_radius) ?? { return .None }
@@ -194,7 +201,23 @@ fn cli_render_options(o: Options, scene_settings: Option<SceneSettings>) -> Opti
         tone_map: cli_tone_map_option(o, base.tone_map) ?? { return .None }
         shadow_bias: cli_number_option(o, "shadow_bias", base.shadow_bias) ?? { return .None }
         legacy_lighting: legacy
-    })
+        bloom_threshold: cli_number_option(o, "bloom_threshold", base.bloom_threshold) ?? { return .None }
+        bloom_radius: cli_number_option(o, "bloom_radius", base.bloom_radius) ?? { return .None }
+        bloom_intensity: cli_number_option(o, "bloom_intensity", base.bloom_intensity) ?? { return .None }
+        path_tracing: cli_bool_option(o, "path_tracing", base.path_tracing) ?? { return .None }
+        path_samples: cli_u64_option(o, "path_samples", base.path_samples) ?? { return .None }
+        path_seed: cli_u64_option(o, "path_seed", base.path_seed) ?? { return .None }
+        path_bounces: cli_u64_option(o, "path_bounces", base.path_bounces) ?? { return .None }
+        denoise: cli_bool_option(o, "denoise", base.denoise) ?? { return .None }
+        motion_blur: cli_bool_option(o, "motion_blur", base.motion_blur) ?? { return .None }
+        motion_shutter: cli_number_option(o, "motion_shutter", base.motion_shutter) ?? { return .None }
+        dof_aperture: cli_number_option(o, "dof_aperture", base.dof_aperture) ?? { return .None }
+        dof_focus_distance: cli_number_option(o, "dof_focus_distance", base.dof_focus_distance) ?? { return .None }
+    }
+    check_render_options(options) catch {
+        ShadingError.Invalid { .. } => return .None,
+    }
+    .Some(options)
 }
 
 /// Render options with only `shadows` and `ssaa` set, every quality knob at its
@@ -216,6 +239,18 @@ pub fn legacy_options(shadows: bool, ssaa: u32) -> RenderOptions {
         tone_map: defaults.tone_map
         shadow_bias: defaults.shadow_bias
         legacy_lighting: defaults.legacy_lighting
+        bloom_threshold: defaults.bloom_threshold
+        bloom_radius: defaults.bloom_radius
+        bloom_intensity: defaults.bloom_intensity
+        path_tracing: defaults.path_tracing
+        path_samples: defaults.path_samples
+        path_seed: defaults.path_seed
+        path_bounces: defaults.path_bounces
+        denoise: defaults.denoise
+        motion_blur: defaults.motion_blur
+        motion_shutter: defaults.motion_shutter
+        dof_aperture: defaults.dof_aperture
+        dof_focus_distance: defaults.dof_focus_distance
     }
 }
 
@@ -391,7 +426,7 @@ fn parse_material_color(o: Options) -> u32 {
     16777216u32 + acc
 }
 
-fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError, PrimitiveError } {
+fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError, PrimitiveError, ModelError } {
     let m = if kind == "cube" {
         cube(o.num("size", 2.0))?
     } else if kind == "sphere" {
@@ -414,6 +449,17 @@ fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError, Primi
         }
         let profile = parse_lathe_profile(text)?
         lathe(profile, o.uint("segments", 24).to_u32())?
+    } else if kind == "curve" {
+        let text = o.get("points") ?? { fail model_invalid("curve requires points=x,y,z;x,y,z;...") }
+        let points = parse_model_points(text)?
+        curve_mesh(points, o.num("radius", 0.1), o.uint("segments", 12).to_u32())?
+    } else if kind == "text" {
+        let text = o.get("text") ?? { fail model_invalid("text requires text=...") }
+        text_mesh(text, o.num("size", 1.0), o.num("depth", 0.1))?
+    } else if kind == "metaball" {
+        let text = o.get("balls") ?? { fail model_invalid("metaball requires balls=x,y,z,radius;...") }
+        let balls = parse_metaballs(text)?
+        metaball_mesh(balls, o.uint("segments", 24).to_u32(), o.uint("rings", 12).to_u32(), o.uint("resolution", 24).to_u32())?
     } else {
         fail .BudgetExceeded { wanted: 0, cap: 0 }
     }
@@ -426,12 +472,12 @@ fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError, Primi
 
 fn run_add(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if cli.positional.len() < 2 {
-        return fail_with(.Usage, "add needs a primitive: add cube|sphere|cylinder|cone|pyramid|plane|capsule|lathe|torus --name N", cli.json, "null")
+        return fail_with(.Usage, "add needs a primitive: add cube|sphere|cylinder|cone|pyramid|plane|capsule|lathe|torus|curve|text|metaball --name N", cli.json, "null")
     }
     let kind = cli.positional[1].clone()
-    let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe" || kind == "torus"
+    let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe" || kind == "torus" || kind == "curve" || kind == "text" || kind == "metaball"
     if !known {
-        return fail_with(.Usage, "unknown primitive '$kind'. expected cube, sphere, cylinder, cone, pyramid, plane, capsule, lathe or torus", cli.json, "null")
+        return fail_with(.Usage, "unknown primitive '$kind'. expected cube, sphere, cylinder, cone, pyramid, plane, capsule, lathe, torus, curve, text or metaball", cli.json, "null")
     }
     let name = cli.opts.get("name") ?? kind.clone()
     let material_patch = material_patch_from_options(cli.opts) catch {
@@ -439,6 +485,7 @@ fn run_add(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let mesh = make_primitive(kind, cli.opts) catch {
         PrimitiveError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+        ModelError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         _ => return fail_with(.InvalidMesh, "could not build primitive '$kind'", cli.json, "null")
     }
     let s = load_scene(cli.dir, cli.max_tris) catch {
@@ -531,6 +578,26 @@ fn run_inspect(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with(report, cli.json, summary_json(s))
 }
 
+fn run_import_interop(cli: Cli, path: str, name: str, format: ImportFormat) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    let updated = import_interop_scene(s, path, name, format) catch {
+        FileFormatError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+        SceneError.DuplicateName { name } => return fail_with(.DuplicateName, "an object named '$name' already exists", cli.json, "null"),
+        SceneError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+        SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => return fail_with(.InvalidScene, "could not import scene", cli.json, "null"),
+        std.sys.IoError { .. } => return fail_with(.Io, "could not read '$path'", cli.json, "null"),
+    }
+    if !commit_scene_ok(cli.dir, move before_text, updated) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    let escaped_name = json_escape(name)
+    let escaped_path = json_escape(path)
+    ok_with("{\"imported\":\"$escaped_name\",\"path\":\"$escaped_path\"}", cli.json, summary_json(updated))
+}
+
 fn run_import(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let path = if cli.positional.len() > 1 {
         cli.positional[1].clone()
@@ -538,9 +605,15 @@ fn run_import(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         cli.opts.get("file") ?? ""
     }
     if path.is_empty() {
-        return fail_with(.Usage, "import needs an OBJ path: import <file.obj> [--name N]", cli.json, "null")
+        return fail_with(.Usage, "import needs a path: import <file> [--name N] [--format obj|fbx|usd|usda|blend]", cli.json, "null")
     }
     let name = cli.opts.get("name") ?? obj_default_name(path)
+    let format = parse_import_format(path, cli.opts.get("format")) ?? {
+        return fail_with(.Usage, "import format must be obj, fbx, usd, usda or blend", cli.json, "null")
+    }
+    if format != ImportFormat.Obj {
+        return run_import_interop(cli, path, name, format)
+    }
     let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
         return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
@@ -564,7 +637,7 @@ fn run_import(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 fn run_export(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let out = cli.opts.get("out") ?? "out.obj"
     let format = export_format_for_path(out, cli.opts.get("format")) ?? {
-        return fail_with(.Usage, "format must be obj, gltf, ply or stl", cli.json, "null")
+        return fail_with(.Usage, "format must be obj, gltf, ply, stl, fbx or usd/usda", cli.json, "null")
     }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
@@ -722,17 +795,36 @@ pub fn cli_camera_request(cli: Cli, s: Scene, width: u32, height: u32) -> Option
 /// Both projections go through the same option bundle, so shadows, SSAA and tone
 /// mapping behave identically. A mesh fault is folded into `CameraError` with an
 /// explicit message so callers have exactly one error type to handle.
-pub fn render_camera_png(s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions) -> Vec<u8> fails { CameraError } {
+pub fn render_camera_png_frame(move s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions, frame: u64) -> Vec<u8> fails { CameraError } {
+    let expanded = particle_render_scene(move s, frame) catch {
+        error => fail camera_invalid(particle_error_message(error)),
+    }
     let png: Option<Vec<u8>> = try {
-        match request.projection {
-            .Orthographic => render_png_with_options(s, request.view, width, height, options)?
-            .Perspective => render_perspective_png(s, request.camera, width, height, options)?
+        if options.path_tracing {
+            pathtrace_render_png(expanded, request, width, height, options)?
+        } else {
+            match request.projection {
+                .Orthographic => render_png_with_options(expanded, request.view, width, height, options)?
+                .Perspective => render_perspective_png(expanded, request.camera, width, height, options)?
+            }
         }
     }
     match png {
         .Some(bytes) => bytes,
         .None => fail camera_invalid("could not render scene: the mesh or the output dimensions were rejected"),
     }
+}
+
+pub fn render_camera_png(s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions) -> Vec<u8> fails { CameraError } {
+    if options.path_tracing && options.motion_blur && options.motion_shutter > 0.0 {
+        return motion_render_camera_png(s.clone(), 0u64, request, width, height, options) catch {
+            MotionError.Invalid { message } => fail camera_invalid(message),
+            MotionError.NotFound { message } => fail camera_invalid(message),
+            MotionError.InvalidCamera { message } => fail camera_invalid(message),
+            MeshError.IndexOutOfRange { .. } | MeshError.DegenerateTriangle { .. } | MeshError.NonFiniteVertex { .. } | MeshError.BudgetExceeded { .. } => fail camera_invalid("could not render temporal path-tracing scenes"),
+        }
+    }
+    render_camera_png_frame(s.clone(), request, width, height, options, 0)?
 }
 
 /// The `camera` half of a render response.
@@ -754,7 +846,19 @@ pub fn render_options_json(options: RenderOptions) -> str {
     let sky = id_to_color(options.sky_color)
     let ground = id_to_color(options.ground_color)
     let legacy = inspect_bool(options.legacy_lighting)
-    "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"exposure\":$exposure,\"shadow_bias\":$bias,\"tone_map\":\"$tone\",\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"legacy_lighting\":$legacy}"
+    let bloom_threshold = format_f64(options.bloom_threshold)
+    let bloom_radius = format_f64(options.bloom_radius)
+    let bloom_intensity = format_f64(options.bloom_intensity)
+    let path_tracing = inspect_bool(options.path_tracing)
+    let path_samples = options.path_samples
+    let path_seed = options.path_seed
+    let path_bounces = options.path_bounces
+    let denoise = inspect_bool(options.denoise)
+    let motion_blur = inspect_bool(options.motion_blur)
+    let motion_shutter = format_f64(options.motion_shutter)
+    let dof_aperture = format_f64(options.dof_aperture)
+    let dof_focus_distance = format_f64(options.dof_focus_distance)
+    "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"exposure\":$exposure,\"shadow_bias\":$bias,\"tone_map\":\"$tone\",\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"legacy_lighting\":$legacy,\"bloom_threshold\":$bloom_threshold,\"bloom_radius\":$bloom_radius,\"bloom_intensity\":$bloom_intensity,\"path_tracing\":$path_tracing,\"path_samples\":$path_samples,\"path_seed\":$path_seed,\"path_bounces\":$path_bounces,\"denoise\":$denoise,\"motion_blur\":$motion_blur,\"motion_shutter\":$motion_shutter,\"dof_aperture\":$dof_aperture,\"dof_focus_distance\":$dof_focus_distance}"
 }
 
 /// Write the sci-fi control-room proof scene.
@@ -789,14 +893,17 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
     let options = cli_render_options(cli.opts, Option<SceneSettings>.Some(s.settings.clone())) ?? {
-        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, and sky_color/ground_color use #rrggbb", cli.json, "null")
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, sky_color/ground_color use #rrggbb, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4, path_samples 1-32, path_bounces 1-6, motion_shutter 0-1, dof_aperture 0-1, dof_focus_distance >0; denoise/motion_blur/dof require path_tracing", cli.json, "null")
     }
     let request = cli_camera_request(cli, s, width, height) catch {
         CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
     } ?? {
         return fail_with(.Usage, CAMERA_ERROR, cli.json, "null")
     }
-    let png = render_camera_png(s, request, width, height, options) catch {
+    let textured = texture_load_scene(s.clone(), cli.dir) catch {
+        error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+    }
+    let png = render_camera_png(textured, request, width, height, options) catch {
         CameraError.Invalid { message } => return fail_with(.InvalidScene, message, cli.json, "null"),
     }
     make_parent_dirs(out) catch {
@@ -954,7 +1061,7 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let width = cli.opts.uint("width", 512).to_u32()
     let height = cli.opts.uint("height", 512).to_u32()
     let options = cli_render_options(cli.opts, Option<SceneSettings>.None) ?? {
-        return fail_with(.Usage, "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4", cli.json, "null")
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa 1/2/4, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4, path_samples 1-32, path_bounces 1-6, motion_shutter 0-1, dof_aperture 0-1, dof_focus_distance >0; denoise/motion_blur/dof require path_tracing", cli.json, "null")
     }
     let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
         return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
@@ -963,14 +1070,17 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     // exists only to reject a malformed flag before the scene is touched, so a
     // usage error still wins over a scene error.
     let options = cli_render_options(cli.opts, Option<SceneSettings>.Some(s.settings.clone())) ?? {
-        return fail_with(.Usage, "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4", cli.json, "null")
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa 1/2/4, bloom_threshold 0-1, bloom_radius 0-32 and bloom_intensity 0-4, path_samples 1-32, path_bounces 1-6, motion_shutter 0-1, dof_aperture 0-1, dof_focus_distance >0; denoise/motion_blur/dof require path_tracing", cli.json, "null")
     }
     let request = cli_camera_request(cli, s, width, height) catch {
         CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
     } ?? {
         return fail_with(.Usage, CAMERA_ERROR, cli.json, "null")
     }
-    let png = motion_render_camera_png(s.clone(), frame, request, width, height, options) catch {
+    let textured = texture_load_scene(s.clone(), cli.dir) catch {
+        error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+    }
+    let png = motion_render_camera_png(textured, frame, request, width, height, options) catch {
         MotionError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         MotionError.NotFound { message } => return fail_with(.NotFound, message, cli.json, "null"),
         MotionError.InvalidCamera { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
@@ -985,9 +1095,141 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let ssaa = options.ssaa
     let shadows = inspect_bool(options.shadows)
     let light = light_state_json(active_directional_light(s))
+    let quality = render_options_json(options)
     let escaped_out = json_escape(out)
     let view = camera_state_json(request)
-    ok_with("{\"rendered\":\"$escaped_out\",\"frame\":$frame,\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", cli.json, summary_json(s))
+    ok_with("{\"rendered\":\"$escaped_out\",\"frame\":$frame,\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light,\"quality\":$quality}", cli.json, summary_json(s))
+}
+
+fn cli_particle_materials(o: Options, base: Vec<str>) -> Option<Vec<str>> {
+    if o.get("materials") is .Some(text) {
+        let materials = Vec.new<str>()
+        let parts = text.split(",")
+        for i in 0..parts.len() {
+            let name = parts[i].trim()
+            if name.is_empty() {
+                return .None
+            }
+            let _ = materials.push(move name.clone())
+        }
+        return .Some(materials)
+    }
+    if o.get("material") is .Some(text) {
+        let materials = Vec.new<str>()
+        if text != "null" && !text.is_empty() {
+            let _ = materials.push(move text.clone())
+        }
+        return .Some(materials)
+    }
+    .Some(base.clone())
+}
+
+fn cli_particle_from_options(o: Options, base: ParticleEmitter) -> Option<ParticleEmitter> {
+    let kind = o.get("kind") ?? o.get("emitter") ?? base.kind.clone()
+    let target = if o.get("target") is .Some(text) {
+        if text == "null" || text.is_empty() {
+            Option<str>.None
+        } else {
+            Option<str>.Some(text.clone())
+        }
+    } else {
+        base.target.clone()
+    }
+    let origin = if o.get("origin") is .Some(text) {
+        parse_vec3(text) ?? { return .None }
+    } else if o.get("pos") is .Some(text) {
+        parse_vec3(text) ?? { return .None }
+    } else {
+        base.origin
+    }
+    let extent = if o.get("extent") is .Some(text) {
+        parse_vec3(text) ?? { return .None }
+    } else if o.get("radius") is .Some(_) {
+        let radius = cli_number_option(o, "radius", base.extent.x) ?? { return .None }
+        Vec3 { x: radius, y: radius, z: radius }
+    } else {
+        base.extent
+    }
+    let velocity = if o.get("velocity") is .Some(text) {
+        parse_vec3(text) ?? { return .None }
+    } else {
+        base.velocity
+    }
+    let size = if o.get("size") is .Some(_) {
+        cli_number_option(o, "size", base.size_min) ?? { return .None }
+    } else {
+        base.size_min
+    }
+    let size_max_default = if o.get("size") is .Some(_) { size } else { base.size_max }
+    .Some(ParticleEmitter {
+        name: base.name.clone()
+        kind
+        target
+        origin
+        extent
+        count: cli_u64_option(o, "count", base.count) ?? { return .None }
+        lifetime: cli_u64_option(o, "lifetime", base.lifetime) ?? { return .None }
+        velocity
+        gravity: cli_bool_option(o, "gravity", base.gravity) ?? { return .None }
+        size_min: cli_number_option(o, "size_min", size) ?? { return .None }
+        size_max: cli_number_option(o, "size_max", size_max_default) ?? { return .None }
+        materials: cli_particle_materials(o, base.materials.clone()) ?? { return .None }
+        seed: cli_u64_option(o, "seed", base.seed) ?? { return .None }
+    })
+}
+
+fn run_particle(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 2 {
+        return fail_with(.Usage, "particle needs set, list or delete", cli.json, "null")
+    }
+    let action = cli.positional[1].clone()
+    if action != "set" && action != "list" && action != "delete" {
+        return fail_with(.Usage, "unknown particle action '$action'; expected set, list or delete", cli.json, "null")
+    }
+    let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    if action == "list" {
+        let particles = particles_to_json(s.particles)
+        return ok_with(particles, cli.json, summary_json(s))
+    }
+    let name = if cli.positional.len() > 2 {
+        cli.positional[2].clone()
+    } else {
+        cli.opts.get("name") ?? ""
+    }
+    if name.is_empty() {
+        return fail_with(.Usage, "particle $action needs an emitter name", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    if action == "delete" {
+        let updated = particle_remove(s, name) catch {
+            error => return fail_with(particle_error_kind(error), particle_error_message(error), cli.json, "null")
+        }
+        if !commit_scene_ok(cli.dir, move before_text, updated) {
+            return fail_with(.Io, "could not save scene", cli.json, "null")
+        }
+        return ok_with("{\"deleted\":\"${json_escape(name)}\"}", cli.json, summary_json(updated))
+    }
+    let base = if particle_find(s, name.clone()) is .Some(index) {
+        s.particles[index].clone()
+    } else {
+        particle_default(name)
+    }
+    let emitter = cli_particle_from_options(cli.opts, base) ?? {
+        return fail_with(.InvalidParams, "invalid particle options; use finite vectors/numbers, non-negative integer count/lifetime/seed and comma-separated materials", cli.json, "null")
+    }
+    let updated = particle_upsert(s, emitter) catch {
+        error => return fail_with(particle_error_kind(error), particle_error_message(error), cli.json, "null")
+    }
+    if !commit_scene_ok(cli.dir, move before_text, updated) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    let index = particle_find(updated, name) ?? {
+        return fail_with(.InvalidScene, "could not read saved particle emitter", cli.json, "null")
+    }
+    let encoded = particle_to_json(updated.particles[index].clone())
+    ok_with("{\"emitter\":$encoded}", cli.json, summary_json(updated))
 }
 
 fn parse_boolean_mode(text: str) -> Option<BoolOp> {
@@ -1013,7 +1255,7 @@ fn boolean_resolution(o: Options) -> Option<u32> {
 }
 
 // Apply one operation to the named object, replacing its mesh in place.
-fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError, MaterialError, BooleanError } {
+fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError, MaterialError, BooleanError, ModelError } {
     let index = s.find(target) ?? {
         fail .NotFound { name: target.clone() }
     }
@@ -1049,10 +1291,22 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
     let local = node.mesh
     let updated = if op == "extrude" {
         extrude(local, o.num("distance", 0.1))?
+    } else if op == "solidify" {
+        extrude(local, o.num("thickness", 0.1))?
     } else if op == "subdivide" {
         subdivide(local, o.uint("levels", 1).to_u32())?
-    } else {
+    } else if op == "subsurface" {
+        subdivision_surface(local, o.uint("levels", 1).to_u32())?
+    } else if op == "decimate" {
+        decimate(local, o.num("ratio", 0.5))?
+    } else if op == "knife" {
+        knife(local, o.vec3("pos", zero3()), o.vec3("normal", Vec3 { x: 0.0, y: 1.0, z: 0.0 }))?
+    } else if op == "loopcut" {
+        loop_cut(local, o.get("axis") ?? "y", o.num("offset", 0.5))?
+    } else if op == "bevel" {
         bevel(local, o.num("amount", 0.05))?
+    } else {
+        fail model_invalid("unknown mesh operation '$op'")
     }
     let replaced = Node {
         name: node.name.clone()
@@ -1063,9 +1317,213 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         keyframes: node.keyframes.clone()
         easing: node.easing.clone()
         loop_mode: node.loop_mode.clone()
+        bones: node.bones.clone()
+        skin: node.skin.clone()
+        pose_keyframes: node.pose_keyframes.clone()
     }
     s.nodes[index] = replaced
     s
+}
+
+fn rig_vec_json(v: Vec3) -> str {
+    let out = ""
+    push_json_vec3(mut out, v)
+    out
+}
+
+fn run_rig(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 2 {
+        return fail_with(.Usage, "rig needs set, skin, pose or ik", cli.json, "null")
+    }
+    let action = cli.positional[1].clone()
+    if action == "ik" {
+        let result = rig_ik_two_bone(
+            cli.opts.vec3("root", zero3())
+            cli.opts.vec3("joint", Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+            cli.opts.vec3("end", Vec3 { x: 2.0, y: 0.0, z: 0.0 })
+            cli.opts.vec3("target", Vec3 { x: 2.0, y: 1.0, z: 0.0 })
+            cli.opts.vec3("bend", Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+        ) catch {
+            error => return fail_with(.InvalidParams, model_error_message(error), cli.json, "null"),
+        }
+        let joint = rig_vec_json(result.0)
+        let end = rig_vec_json(result.1)
+        return ok_with("{\"joint\":$joint,\"end\":$end}", cli.json, "null")
+    }
+    if action != "set" && action != "skin" && action != "pose" {
+        return fail_with(.Usage, "rig action must be set, skin, pose or ik", cli.json, "null")
+    }
+    let target = if cli.positional.len() > 2 { cli.positional[2].clone() } else { cli.opts.get("node") ?? cli.opts.get("target") ?? "" }
+    if target.is_empty() {
+        return fail_with(.InvalidParams, "rig $action needs a target node", cli.json, "null")
+    }
+    let bone_name = cli.opts.get("bone") ?? ""
+    if bone_name.is_empty() {
+        return fail_with(.InvalidParams, "rig $action needs --bone", cli.json, "null")
+    }
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let index = s.find(target.clone()) ?? {
+        return fail_with(.NotFound, "no object named '$target'", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    let node = s.nodes[index].clone()
+    let updated = if action == "set" {
+        let parent = cli.opts.get("parent")
+        rig_upsert_bone(mut node, Bone {
+            name: bone_name
+            parent: parent
+            head: cli.opts.vec3("head", zero3())
+            tail: cli.opts.vec3("tail", Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+        })?
+    } else if action == "skin" {
+        let vertex = cli.opts.uint("vertex", 0)
+        if vertex > 4294967295u64 {
+            return fail_with(.InvalidParams, "vertex must fit in u32", cli.json, "null")
+        }
+        rig_upsert_skin(mut node, SkinWeight { vertex: vertex.to_u32(), bone: bone_name, weight: cli.opts.num("weight", 1.0) })?
+    } else {
+        let frame = if cli.positional.len() > 3 {
+            std.num.parse_u64(cli.positional[3].trim()) ?? {
+                return fail_with(.InvalidParams, "frame must be a non-negative integer", cli.json, "null")
+            }
+        } else {
+            cli.opts.uint("frame", 0)
+        }
+        rig_upsert_pose(mut node, frame, BonePose {
+            name: bone_name
+            rot_deg: cli.opts.vec3("rot", zero3())
+            pos: cli.opts.vec3("pos", zero3())
+        })?
+    } catch {
+        error => return fail_with(.InvalidParams, model_error_message(error), cli.json, "null"),
+    }
+    s.nodes[index] = updated
+    if !commit_scene_ok(cli.dir, move before_text, s) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    ok_with("{\"updated\":\"${json_escape(target)}\",\"action\":\"$action\"}", cli.json, summary_json(s))
+}
+
+fn cli_physics_pinned(o: Options) -> Option<Vec<u32>> {
+    let out = Vec.new<u32>()
+    let text = o.get("pinned") ?? ""
+    if text.is_empty() {
+        return .Some(out)
+    }
+    let parts = text.split(",")
+    for part in parts {
+        let value = std.num.parse_u64(part.trim()) ?? { return .None }
+        if value > 4294967295u64 {
+            return .None
+        }
+        let _ = out.push(move value.to_u32())
+    }
+    .Some(out)
+}
+
+fn cli_physics_bake_frame(cli: Cli, index: u64, key: str, fallback: u64) -> Option<u64> {
+    let text = if cli.positional.len() > index {
+        cli.positional[index].clone()
+    } else {
+        cli.opts.get(key) ?? ""
+    }
+    if text.is_empty() {
+        return .Some(fallback)
+    }
+    let frame = std.num.parse_u64(text.trim()) ?? { return .None }
+    .Some(frame)
+}
+
+fn run_physics_bake(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let target = if cli.positional.len() > 2 { cli.positional[2].clone() } else { cli.opts.get("node") ?? "" }
+    if target.is_empty() {
+        return fail_with(.InvalidParams, "physics bake needs a node", cli.json, "null")
+    }
+    let start = cli_physics_bake_frame(cli, 3, "start", 0u64) ?? {
+        return fail_with(.InvalidParams, "start must be a non-negative integer", cli.json, "null")
+    }
+    if start > PHYSICS_MAX_FRAME {
+        return fail_with(.InvalidParams, "physics frame exceeds 100000", cli.json, "null")
+    }
+    let default_end = if start + 24u64 > PHYSICS_MAX_FRAME { PHYSICS_MAX_FRAME } else { start + 24u64 }
+    let end = cli_physics_bake_frame(cli, 4, "end", default_end) ?? {
+        return fail_with(.InvalidParams, "end must be a non-negative integer", cli.json, "null")
+    }
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    let updated = physics_bake_body(move s, target.clone(), start, end) catch {
+        error => return fail_motion_with(error, cli.json)
+    }
+    if !commit_scene_ok(cli.dir, move before_text, updated) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    let keys = end - start + 1u64
+    ok_with("{\"updated\":\"${json_escape(target)}\",\"action\":\"bake\",\"start\":$start,\"end\":$end,\"keys\":$keys}", cli.json, summary_json(updated))
+}
+
+fn run_physics(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 2 {
+        return fail_with(.Usage, "physics needs body, cloth or bake", cli.json, "null")
+    }
+    let action = cli.positional[1].clone()
+    if action != "body" && action != "cloth" && action != "bake" {
+        return fail_with(.Usage, "physics action must be body, cloth or bake", cli.json, "null")
+    }
+    if action == "bake" {
+        return run_physics_bake(cli)
+    }
+    let target = if cli.positional.len() > 2 { cli.positional[2].clone() } else { cli.opts.get("node") ?? "" }
+    if target.is_empty() {
+        return fail_with(.InvalidParams, "physics $action needs a node", cli.json, "null")
+    }
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    if s.find(target.clone()).is_none() {
+        return fail_with(.NotFound, "no object named '$target'", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    let updated = if action == "body" {
+        let gravity = cli_bool_option(cli.opts, "gravity", true) ?? {
+            return fail_with(.InvalidParams, "gravity expects a boolean", cli.json, "null")
+        }
+        let fixed = cli_bool_option(cli.opts, "fixed", false) ?? {
+            return fail_with(.InvalidParams, "fixed expects a boolean", cli.json, "null")
+        }
+        physics_upsert_body(move s, RigidBody {
+            node: target.clone()
+            mass: cli.opts.num("mass", 1.0)
+            velocity: cli.opts.vec3("velocity", zero3())
+            angular_velocity: cli.opts.vec3("angular_velocity", zero3())
+            gravity: gravity
+            restitution: cli.opts.num("restitution", 0.2)
+            fixed: fixed
+        })?
+    } else {
+        let pinned = cli_physics_pinned(cli.opts) ?? {
+            return fail_with(.InvalidParams, "pinned expects comma-separated u32 vertex indices", cli.json, "null")
+        }
+        let gravity = cli_bool_option(cli.opts, "gravity", true) ?? {
+            return fail_with(.InvalidParams, "gravity expects a boolean", cli.json, "null")
+        }
+        physics_upsert_cloth(move s, ClothSim {
+            node: target.clone()
+            pinned: pinned
+            gravity: gravity
+            damping: cli.opts.num("damping", 0.98)
+            stiffness: cli.opts.num("stiffness", 0.5)
+        })?
+    } catch {
+        error => return fail_with(.InvalidParams, model_error_message(error), cli.json, "null"),
+    }
+    if !commit_scene_ok(cli.dir, move before_text, updated) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    ok_with("{\"updated\":\"${json_escape(target)}\",\"action\":\"$action\"}", cli.json, summary_json(updated))
 }
 
 fn render_name_list(names: Vec<str>) -> str {
@@ -1090,9 +1548,9 @@ fn run_op(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let target = cli.positional[1].clone()
     let op = cli.positional[2].clone()
-    let known = op == "transform" || op == "extrude" || op == "subdivide" || op == "bevel" || op == "material" || op == "color" || op == "boolean"
+    let known = op == "transform" || op == "extrude" || op == "solidify" || op == "subdivide" || op == "subsurface" || op == "decimate" || op == "knife" || op == "loopcut" || op == "bevel" || op == "material" || op == "color" || op == "boolean"
     if !known {
-        return fail_with(.Usage, "unknown operation '$op'. expected transform, extrude, subdivide, bevel, material, color or boolean", cli.json, "null")
+        return fail_with(.Usage, "unknown operation '$op'. expected transform, extrude, solidify, subdivide, subsurface, decimate, knife, loopcut, bevel, material, color or boolean", cli.json, "null")
     }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
@@ -1104,6 +1562,7 @@ fn run_op(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         MeshError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
         MaterialError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         BooleanError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+        ModelError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         _ => return fail_with(.InvalidMesh, "could not apply '$op' to '$target'", cli.json, "null"),
     }
     let budget = try { updated.check_budget()? }
@@ -1168,6 +1627,12 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_add(cli)
     } else if verb == "light" {
         run_light(cli)
+    } else if verb == "rig" {
+        run_rig(cli)
+    } else if verb == "physics" {
+        run_physics(cli)
+    } else if verb == "particle" {
+        run_particle(cli)
     } else if verb == "inspect" {
         run_inspect(cli)
     } else if verb == "export" {

@@ -12,29 +12,34 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 
 ## Available tools (`ServerName: "blood-blender_studio"`)
 
-### Scene & Batch (Schema v2)
+### Scene & Batch (Schema v10)
 - `open_viewport` — open/refresh the single side-pane studio (`{ dir?, view?, size? }`)
 - `scene_new` — create or reset `scene.json` (`{ dir? }`)
-- `scene_create` — **1-call atomic scene build** (`{ objects?, materials?, lights?, camera?, units?, max_tris?, dir? }`)
-- `scene_patch` — incremental upsert/remove (`{ objects?, materials?, lights?, camera?, remove_objects?, remove_materials?, remove_lights?, dir? }`)
+- `scene_create` — **1-call atomic scene build** (`{ objects?, materials?, lights?, particles?, camera?, settings?, units?, max_tris?, dir? }`)
+- `scene_patch` — incremental upsert/remove (`{ objects?, materials?, lights?, particles?, camera?, settings?, remove_objects?, remove_materials?, remove_lights?, remove_particles?, dir? }`)
 - `scene_diff` — diff current scene or explicit `{ before, after }`
 - `scene_auto_layout` — `grid`, `align`, or `snap_to_ground` (`{ mode, columns?, gap?, axis?, align?, at?, ground?, objects?, dir? }`)
 - `scene_undo` / `scene_redo` / `scene_history` — persistent undo/redo across calls (`.history.json`)
 
 ### Modeling, Materials & Lighting
-- `scene_add` — add any primitive: `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus` with TRS (`pos`/`rot`/`scale`) & PBR (`color`, `metallic`, `roughness`, `emission`, `alpha`)
-- `scene_op` — `transform`, `extrude`, `subdivide`, `bevel`, `material`, `color`, `boolean` (`union`/`difference`/`intersection`)
+- `scene_add` — add any primitive: `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus`, `curve`, `text`, `metaball` with TRS (`pos`/`rot`/`scale`), PBR/refraction (`color`, `metallic`, `roughness`, `emission`, `alpha`, `transmission`, `ior`, `thickness`), and PNG textures (`texture`, `normal_texture`, `bump_texture`, `texture_repeat`, `texture_offset`, `normal_strength`, `bump_strength`)
+- `scene_op` — `transform`, `extrude`, `solidify`, `subdivide`, `subsurface`, `decimate`, `knife`, `loopcut`, `bevel`, `material`, `color`, `boolean` (`union`/`difference`/`intersection`); `material` accepts the same PBR/refraction and PNG texture controls
+- Curve input uses `points: "x,y,z;..."` and `radius`; text uses `text`, `size`, `depth`; metaballs use `balls: "x,y,z,radius;..."`, `segments`, `rings`, `resolution`
+- Nested material records in `scene_create`/`scene_patch` accept `texture: { image, normal_image, bump_image, repeat, offset, normal_strength, bump_strength }`; image paths are relative to `dir`
 - `scene_light` — set active directional light (`direction`, `intensity`/`energy`, `color`, `shadows`)
 
 ### Inspection, Rendering & Animation
 - `scene_inspect` — AABBs, world AABBs, topology flags (`watertight`/`oriented`/`manifold`), and pairwise AABB overlap warnings
-- `scene_render` — render `front`/`side`/`top`/`iso` PNG with `ssaa` (`1|2|4`) and `shadows` (`true|false`)
+- `scene_render` — render PNG with `ssaa` (`1|2|4`), `shadows`, perspective/quality controls, deterministic post-tone-mapping `bloom_threshold` (0..1), `bloom_radius` (0..32), `bloom_intensity` (0..4), or opt-in `path_tracing` with `path_samples` (1..32), `path_seed`, `path_bounces` (1..6), `denoise`, and `dof_aperture`/`dof_focus_distance`
 - `scene_keyframe` — `set`, `list`, or `delete` animation keyframes with easing & loop modes
-- `scene_render_frame` — render deterministic frame `N` of the scene animation (`{ frame, out?, view?, width?, height?, ssaa?, shadows?, dir? }`)
+- `scene_render_frame` — render deterministic frame `N` of the scene animation, rig poses, physics, and particle ages, with optional bloom and the same path-tracing/DOF controls as `scene_render`, plus `motion_blur` and `motion_shutter` (0..1) for five-tap temporal accumulation; path effects require `path_tracing: true` and total primary work is capped at 4,000,000 samples
+- `scene_rig` — `set` bones, `skin` vertex weights, `pose` bone keyframes, or `ik` deterministic two-bone IK; supports parented FK and normalized multi-weight skinning
+- `scene_particle` — `set`, `list`, or `delete` a seeded emitter (`kind: point|sphere|box|surface`, `count`, `lifetime`, `velocity`, `gravity`, `size_min`/`size_max`, `materials`, `seed`); particles render as instanced spheres
+- `scene_physics` — `body` configures fixed-24-fps semi-implicit Euler point-body ground physics (`mass`, `velocity`, `angular_velocity`, `gravity`, `restitution`, `fixed`); `cloth` configures deterministic Verlet cloth (`pinned`, `gravity`, `damping`, `stiffness`); `bake` writes inclusive `start..end` rigid-body transforms to linear keyframes and removes the live body to prevent double evaluation
 
 ### Files & Snapshots
-- `scene_import` — import Wavefront `.obj` into the scene (`{ path, name?, dir? }`)
-- `scene_export` — export `obj`, `gltf`, `ply`, or `stl` (`{ out?, format?, dir? }`)
+- `scene_import` — import OBJ, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian BLEND classic `MVert`/`MLoop`/`MPoly` meshes (`{ path, name?, format?: obj|fbx|usd|usda|blend, dir? }`); binary FBX/USDC, compressed/big-endian BLEND, and newer attribute-only meshes return clean errors
+- `scene_export` — export `obj`, `gltf`, `ply`, `stl`, `fbx`, or `usd`/`usda` (`{ out?, format?, dir? }`); FBX/USDA are deterministic world-space ASCII geometry with per-vertex normals and UVs
 - `scene_snapshot` / `scene_rollback` — save/list/restore named snapshots
 
 ## Best-practice workflow

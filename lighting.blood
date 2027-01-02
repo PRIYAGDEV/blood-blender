@@ -93,12 +93,16 @@ pub fn quality_scene_settings() -> SceneSettings {
         roll_deg: defaults.roll_deg
         near: defaults.near
         far: defaults.far
+        bloom_threshold: preset.bloom_threshold
+        bloom_radius: preset.bloom_radius
+        bloom_intensity: preset.bloom_intensity
     }
 }
 
 /// Reject settings that cannot render. Every message names the key and the
 /// accepted range, so a caller can fix its own payload without reading source.
 pub fn check_scene_settings(settings: SceneSettings) -> () fails { ShadingError } {
+    check_bloom_values(settings.bloom_threshold, settings.bloom_radius, settings.bloom_intensity)?
     if !std.f64.is_finite(settings.shadow_radius) || settings.shadow_radius < 0.0 || settings.shadow_radius > 32.0 {
         fail .Invalid { message: "shadow_radius must be a number between 0 and 32 texels" }
     }
@@ -145,6 +149,9 @@ pub fn settings_to_render_options(settings: SceneSettings, shadows: bool, ssaa: 
         tone_map: settings.tone_map
         shadow_bias: settings.shadow_bias
         legacy_lighting: settings.legacy_lighting
+        bloom_threshold: settings.bloom_threshold
+        bloom_radius: settings.bloom_radius
+        bloom_intensity: settings.bloom_intensity
     }
 }
 

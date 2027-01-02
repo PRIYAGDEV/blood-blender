@@ -23,6 +23,28 @@ pub struct Node {
     pub metallic_override: Option<f64> = .None
     pub roughness_override: Option<f64> = .None
     pub alpha_override: Option<f64> = .None
+    pub bones: Vec<Bone> = []
+    pub skin: Vec<SkinWeight> = []
+    pub pose_keyframes: Vec<PoseKeyframe> = []
+}
+
+pub struct TextureAsset {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+pub struct TextureMapping {
+    pub image: Option<str>
+    pub normal_image: Option<str>
+    pub bump_image: Option<str>
+    pub repeat: Vec3
+    pub offset: Vec3
+    pub normal_strength: f64
+    pub bump_strength: f64
+    pub base_asset: TextureAsset
+    pub normal_asset: TextureAsset
+    pub bump_asset: TextureAsset
 }
 
 pub struct Material {
@@ -32,6 +54,32 @@ pub struct Material {
     pub roughness: f64
     pub emission: f64
     pub alpha: f64
+    pub transmission: f64 = 0.0
+    pub ior: f64 = DEFAULT_IOR
+    pub thickness: f64 = DEFAULT_THICKNESS
+    pub texture: Option<TextureMapping> = .None
+}
+
+pub struct ParticleEmitter {
+    pub name: str
+    pub kind: str
+    pub target: Option<str>
+    pub origin: Vec3
+    pub extent: Vec3
+    pub count: u64
+    pub lifetime: u64
+    pub velocity: Vec3
+    pub gravity: bool
+    pub size_min: f64
+    pub size_max: f64
+    pub materials: Vec<str>
+    pub seed: u64
+}
+
+pub struct Particle {
+    pub position: Vec3
+    pub size: f64
+    pub material: Option<str>
 }
 
 pub struct Light {
@@ -79,6 +127,9 @@ pub struct SceneSettings {
     pub roll_deg: f64 = 0.0
     pub near: f64 = DEFAULT_NEAR
     pub far: f64 = DEFAULT_FAR
+    pub bloom_threshold: f64 = 0.85
+    pub bloom_radius: f64 = 4.0
+    pub bloom_intensity: f64 = 0.0
 }
 
 pub fn default_scene_settings() -> SceneSettings {
@@ -96,6 +147,9 @@ pub fn default_scene_settings() -> SceneSettings {
         roll_deg: 0.0
         near: DEFAULT_NEAR
         far: DEFAULT_FAR
+        bloom_threshold: 0.85
+        bloom_radius: 4.0
+        bloom_intensity: 0.0
     }
 }
 
@@ -108,9 +162,12 @@ pub struct Scene {
     pub lights: Vec<Light>
     pub camera: SceneCamera
     pub settings: SceneSettings
+    pub particles: Vec<ParticleEmitter> = []
+    pub bodies: Vec<RigidBody> = []
+    pub cloth: Vec<ClothSim> = []
 }
 
-pub const SCENE_SCHEMA_VERSION: u64 = 4
+pub const SCENE_SCHEMA_VERSION: u64 = 10
 const MAX_PARENT_DEPTH: u64 = 64
 
 /// Which projection a render should use. Kept as a value rather than a pair of
@@ -168,6 +225,9 @@ pub fn Scene.new(max_tris: u64) -> Scene {
         lights: Vec.new<Light>()
         camera: default_scene_camera()
         settings: default_scene_settings()
+        particles: Vec.new<ParticleEmitter>()
+        bodies: Vec.new<RigidBody>()
+        cloth: Vec.new<ClothSim>()
     }
 }
 

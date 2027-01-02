@@ -9,6 +9,7 @@ const BACKGROUND_B: u8 = 36u8
 @derive(Copy) struct Vertex {
     p: ScreenPoint
     world: Vec3
+    uv: Vec3
 }
 
 @derive(Copy) pub struct RenderOptions {
@@ -30,6 +31,18 @@ const BACKGROUND_B: u8 = 36u8
     /// ambient, no environment term, no tone mapping. Defaulted on so that
     /// `blender render` stays byte-identical until a scene opts in.
     pub legacy_lighting: bool = true
+    pub bloom_threshold: f64 = 0.85
+    pub bloom_radius: f64 = 4.0
+    pub bloom_intensity: f64 = 0.0
+    pub path_tracing: bool = false
+    pub path_samples: u64 = 16u64
+    pub path_seed: u64 = 1u64
+    pub path_bounces: u64 = 3u64
+    pub denoise: bool = false
+    pub motion_blur: bool = false
+    pub motion_shutter: f64 = 0.5
+    pub dof_aperture: f64 = 0.0
+    pub dof_focus_distance: f64 = 5.0
 }
 
 /// Packed id of pure white: the base tag plus rgb 0xFFFFFF.
@@ -63,6 +76,18 @@ pub fn default_render_options() -> RenderOptions {
         tone_map: .Fiction
         shadow_bias: SHADOW_DEFAULT_BIAS_TEXELS
         legacy_lighting: true
+        bloom_threshold: 0.85
+        bloom_radius: 4.0
+        bloom_intensity: 0.0
+        path_tracing: false
+        path_samples: 16u64
+        path_seed: 1u64
+        path_bounces: 3u64
+        denoise: false
+        motion_blur: false
+        motion_shutter: 0.5
+        dof_aperture: 0.0
+        dof_focus_distance: 5.0
     }
 }
 
@@ -168,12 +193,14 @@ fn write_pixel(move pixels: Vec<u8>, index: u64, color: (u8, u8, u8)) -> Vec<u8>
 fn raster_triangle(
     move pixels: Vec<u8>
     move depths: Vec<f64>
+    mut records: Vec<RefractionPixel>
     a: Vertex
     b: Vertex
     c: Vertex
     camera: Camera
     light: Light
     material: ResolvedMaterial
+    texture: Option<TextureMapping>
     shadow_map: ShadowMap
     shadows: bool
     options: RenderOptions
@@ -208,8 +235,13 @@ fn raster_triangle(
                 let index = y.to_u64() * width + x.to_u64()
                 if depth > depths[index] {
                     let world = a.world.scale(wa).add(b.world.scale(wb)).add(c.world.scale(wc))
+                    let uv = a.uv.scale(wa).add(b.uv.scale(wb)).add(c.uv.scale(wc))
                     let shadowed = shadows && light.shadows && shadow_pcf(shadow_map, world, face, shadow_sample.radius, shadow_sample.normal_offset)
-                    let color = shade_surface_with_options(face, camera.forward, camera.depth_fraction(depth), light, material, shadowed, options)
+                    let normal = texture_fragment_normal(face, TextureVertex { world: a.world, uv: a.uv }, TextureVertex { world: b.world, uv: b.uv }, TextureVertex { world: c.world, uv: c.uv }, texture, uv)
+                    let textured = material
+                    textured.base = texture_base_color(material.base, texture, uv)
+                    records[index] = refraction_pixel(normal, camera.forward, camera.right, camera.up, textured, camera.scale)
+                    let color = shade_surface_with_options(normal, camera.forward, camera.depth_fraction(depth), light, textured, shadowed, options)
                     depths[index] = depth
                     pixels = write_pixel(move pixels, index * 4, color)
                 }
@@ -234,6 +266,7 @@ fn raster_node(
     offset_y: f64
     move pixels: Vec<u8>
     move depths: Vec<f64>
+    mut records: Vec<RefractionPixel>
     width: u64
     height: u64
 ) -> (Vec<u8>, Vec<f64>) fails { MeshError } {
@@ -241,6 +274,7 @@ fn raster_node(
     mesh.validate_topology()?
     let world = world_matrix(s, s.nodes[node_index].name.clone())?
     let material = resolved_material(s, node_index)
+    let texture = resolved_texture(s, node_index)
     let transformed = Vec.with_capacity<Vertex>(mesh.positions.len())
     for i in 0..mesh.positions.len() {
         let point = world.transform_point(mesh.positions[i])
@@ -251,19 +285,22 @@ fn raster_node(
             y: projected.y + offset_y
             depth: projected.depth
         }
-        let _ = transformed.push(move Vertex { p, world: point })
+        let uv = if i < mesh.uvs.len() { mesh.uvs[i] } else { zero_vec() }
+        let _ = transformed.push(move Vertex { p, world: point, uv })
     }
     for i in 0..mesh.triangles.len() {
         let t = mesh.triangles[i]
         let result = raster_triangle(
             move pixels
             move depths
+            mut records
             transformed[t.a.to_u64()]
             transformed[t.b.to_u64()]
             transformed[t.c.to_u64()]
             camera
             light
             material
+            texture
             shadow_map
             shadows
             options
@@ -298,27 +335,64 @@ fn render_sample(
         pixels[i * 4 + 2] = BACKGROUND_B
     }
     let depths = Vec.filled<f64>(pixel_count, std.f64.NEG_INFINITY)
+    let records = Vec.filled<RefractionPixel>(pixel_count, empty_refraction_pixel())
     let w = width.to_u64()
     let h = height.to_u64()
+    let refractive = false
     for i in 0..s.nodes.len() {
-        let result = raster_node(
-            s
-            i
-            camera
-            light
-            shadow_map
-            shadows
-            options
-            shadow_sample
-            offset_x
-            offset_y
-            move pixels
-            move depths
-            w
-            h
-        )?
-        pixels = result.0
-        depths = result.1
+        if resolved_material(s, i).transmission > 0.0 {
+            refractive = true
+        }
+    }
+    for i in 0..s.nodes.len() {
+        if !refractive || resolved_material(s, i).transmission <= 0.0 {
+            let result = raster_node(
+                s
+                i
+                camera
+                light
+                shadow_map
+                shadows
+                options
+                shadow_sample
+                offset_x
+                offset_y
+                move pixels
+                move depths
+                mut records
+                w
+                h
+            )?
+            pixels = result.0
+            depths = result.1
+        }
+    }
+    if refractive {
+        let source = pixels.clone()
+        for i in 0..s.nodes.len() {
+            if resolved_material(s, i).transmission > 0.0 {
+                let result = raster_node(
+                    s
+                    i
+                    camera
+                    light
+                    shadow_map
+                    shadows
+                    options
+                    shadow_sample
+                    offset_x
+                    offset_y
+                    move pixels
+                    move depths
+                    mut records
+                    w
+                    h
+                )?
+                pixels = result.0
+                depths = result.1
+            }
+        }
+        return apply_refraction(move pixels, source, records, width, height)
     }
     pixels
 }
@@ -342,6 +416,25 @@ pub fn shadow_sample_options(options: RenderOptions) -> ShadowSampleOptions {
 /// `render_with_options` (instead of only in the CLI) means the CLI and the
 /// JSON-RPC surface reject exactly the same values.
 pub fn check_render_options(options: RenderOptions) -> () fails { ShadingError } {
+    check_bloom_values(options.bloom_threshold, options.bloom_radius, options.bloom_intensity)?
+    if options.path_samples < 1u64 || options.path_samples > 32u64 {
+        fail .Invalid { message: "path_samples must be an integer between 1 and 32" }
+    }
+    if options.path_bounces < 1u64 || options.path_bounces > 6u64 {
+        fail .Invalid { message: "path_bounces must be an integer between 1 and 6" }
+    }
+    if !std.f64.is_finite(options.motion_shutter) || options.motion_shutter < 0.0 || options.motion_shutter > 1.0 {
+        fail .Invalid { message: "motion_shutter must be a number between 0 and 1" }
+    }
+    if !std.f64.is_finite(options.dof_aperture) || options.dof_aperture < 0.0 || options.dof_aperture > 1.0 {
+        fail .Invalid { message: "dof_aperture must be a number between 0 and 1 world units" }
+    }
+    if !std.f64.is_finite(options.dof_focus_distance) || options.dof_focus_distance <= 0.0 {
+        fail .Invalid { message: "dof_focus_distance must be a finite number greater than 0" }
+    }
+    if !options.path_tracing && (options.denoise || options.motion_blur || options.dof_aperture > 0.0) {
+        fail .Invalid { message: "denoise, motion_blur and dof_aperture require path_tracing" }
+    }
     if !std.f64.is_finite(options.shadow_radius) || options.shadow_radius < 0.0 || options.shadow_radius > 32.0 {
         fail .Invalid { message: "shadow_radius must be a number between 0 and 32 texels" }
     }
@@ -359,6 +452,9 @@ pub fn check_render_options(options: RenderOptions) -> () fails { ShadingError }
 }
 
 pub fn render_with_options(s: Scene, v: View, width: u32, height: u32, options: RenderOptions) -> image.Image fails { MeshError } {
+    check_render_options(options) catch {
+        ShadingError.Invalid { .. } => fail invalid_input(),
+    }
     check_dimensions(width, height, options.ssaa)?
     let pixel_count = width.to_u64() * height.to_u64()
     let view_camera = Camera.new(v, width, height, scene_bounds(s)?)
@@ -390,6 +486,7 @@ pub fn render_with_options(s: Scene, v: View, width: u32, height: u32, options: 
         pixels[i * 4 + 2] = ((sums[i * 3 + 2] + sample_count / 2) / sample_count).to_u8()
         pixels[i * 4 + 3] = 255u8
     }
+    let pixels = apply_bloom(move pixels, width, height, options)
     image.Image { w: width, h: height, pixels }
 }
 

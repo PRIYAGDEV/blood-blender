@@ -1,0 +1,188 @@
+namespace blender
+
+fn path_test_material(name: str, color: str) -> Material {
+    Material { name: name.clone(), base_color: color.clone(), metallic: 0.0, roughness: 0.45, emission: 0.0, alpha: 1.0 }
+}
+
+fn path_test_scene() -> Scene fails { SceneError, MeshError, LightError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add_material(path_test_material("ground", "#334455"))?
+    s.add_material(path_test_material("red", "#ff5533"))?
+    let glass = path_test_material("glass", "#ffffff")
+    glass.roughness = 0.08
+    glass.transmission = 0.9
+    glass.ior = 1.45
+    s.add_material(glass)?
+    let ground_transform = default_transform()
+    ground_transform.pos = Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+    s.add(Node { name: "ground", parent: .None, transform: ground_transform, mesh: plane(8.0, 1u32)?, material: .Some("ground") })?
+    let cube_transform = default_transform()
+    cube_transform.pos = Vec3 { x: -1.2, y: 0.0, z: 0.0 }
+    s.add(Node { name: "cube", parent: .None, transform: cube_transform, mesh: cube(1.2)?, material: .Some("red") })?
+    let glass_transform = default_transform()
+    glass_transform.pos = Vec3 { x: 1.4, y: 0.0, z: 0.0 }
+    s.add(Node { name: "glass", parent: .None, transform: glass_transform, mesh: sphere(0.7, 12u32, 6u32)?, material: .Some("glass") })?
+    set_directional_light(mut s, .None, Vec3 { x: -0.5, y: -1.0, z: -0.3 }, 1.5, "#fff2df", true)?
+    s.camera.pos = Vec3 { x: 4.0, y: 3.0, z: 6.0 }
+    s.camera.target = zero_vec()
+    s
+}
+
+fn path_test_options() -> RenderOptions {
+    let options = legacy_options(true, 1u32)
+    options.path_tracing = true
+    options.path_samples = 2u64
+    options.path_seed = 42u64
+    options.path_bounces = 2u64
+    options.tone_map = .Aces
+    options.legacy_lighting = false
+    options
+}
+
+fn path_test_request(s: Scene, width: u32, height: u32) -> CameraRequest fails { CameraError } {
+    CameraRequest { projection: .Perspective, view: .Iso, camera: perspective_camera_for_scene(s, width, height)? }
+}
+
+fn path_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "path triangle intersections and Snell refraction are deterministic" {
+    let material = ResolvedMaterial { base: Vec3 { x: 1.0, y: 1.0, z: 1.0 }, metallic: 0.0, roughness: 0.5, emission: 0.0 }
+    let triangle = PathTriangle {
+        a: Vec3 { x: -1.0, y: -1.0, z: 0.0 }
+        b: Vec3 { x: 1.0, y: -1.0, z: 0.0 }
+        c: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        na: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        nb: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        nc: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        ua: zero_vec()
+        ub: zero_vec()
+        uc: zero_vec()
+        material
+        texture: .None
+    }
+    let hit = path_intersect(triangle, Vec3 { x: 0.0, y: 0.0, z: 2.0 }, Vec3 { x: 0.0, y: 0.0, z: -1.0 }) ?? { assert false }
+    assert approx(hit.0, 2.0, 0.000001)
+    let refracted = path_refract(Vec3 { x: 0.0, y: 0.0, z: -1.0 }, Vec3 { x: 0.0, y: 0.0, z: 1.0 }, 1.5)
+    assert refracted.2
+    assert refracted.0.z < 0.0
+    let internal = Vec3 { x: 0.9, y: 0.0, z: 0.4358898943540672 }.normalized()
+    let reflected = path_refract(internal, Vec3 { x: 0.0, y: 0.0, z: 1.0 }, 1.5)
+    assert !reflected.2
+}
+
+test "path tracing is seeded repeatable and denoising changes pixels" {
+    let s = path_test_scene()?
+    let request = path_test_request(s.clone(), 32u32, 32u32)?
+    let options = path_test_options()
+    let first = pathtrace_render_png(s.clone(), request, 32u32, 32u32, options)?
+    let second = pathtrace_render_png(s.clone(), request, 32u32, 32u32, options)?
+    assert first == second
+    let different = options
+    different.path_seed = 43u64
+    let reseeded = pathtrace_render_png(s.clone(), request, 32u32, 32u32, different)?
+    assert first != reseeded
+    let filtered = options
+    filtered.denoise = true
+    let denoised = pathtrace_render_png(s.clone(), request, 32u32, 32u32, filtered)?
+    let repeated = pathtrace_render_png(s, request, 32u32, 32u32, filtered)?
+    assert denoised == repeated
+    assert first != denoised
+}
+
+test "depth of field is deterministic and effects require path tracing" {
+    let s = path_test_scene()?
+    let request = path_test_request(s.clone(), 32u32, 32u32)?
+    let sharp_options = path_test_options()
+    sharp_options.denoise = true
+    let sharp = pathtrace_render_png(s.clone(), request, 32u32, 32u32, sharp_options)?
+    let lens = sharp_options
+    lens.dof_aperture = 0.12
+    lens.dof_focus_distance = 5.5
+    let blurred = pathtrace_render_png(s.clone(), request, 32u32, 32u32, lens)?
+    let repeated = pathtrace_render_png(s.clone(), request, 32u32, 32u32, lens)?
+    assert blurred == repeated
+    assert sharp != blurred
+    let invalid = legacy_options(true, 1u32)
+    invalid.dof_aperture = 0.1
+    let rejected: Option<Vec<u8>> = try { render_camera_png(s, request, 32u32, 32u32, invalid)? }
+    assert rejected.is_none()
+}
+
+test "temporal blends and motion blur match on repeated frames" {
+    let s = path_test_scene()?
+    let index = s.find("cube") ?? { assert false }
+    let first = s.nodes[index].transform
+    first.pos = Vec3 { x: -2.0, y: 0.0, z: 0.0 }
+    let last = s.nodes[index].transform
+    last.pos = Vec3 { x: 2.0, y: 0.0, z: 0.0 }
+    s = motion_set_keyframe(move s, "cube", 0u64, first, .Some("linear"), .Some("once"))?
+    s = motion_set_keyframe(move s, "cube", 12u64, last, .Some("linear"), .Some("once"))?
+    let a = motion_sample_scene(s.clone(), 0u64)?
+    let b = motion_sample_scene(s.clone(), 12u64)?
+    let blended = motion_blend_scenes(a, b, 0.5)?
+    assert approx(blended.nodes[index].transform.pos.x, 0.0, 0.000001)
+    let request = path_test_request(s.clone(), 32u32, 32u32)?
+    let options = path_test_options()
+    options.denoise = true
+    options.motion_blur = true
+    options.motion_shutter = 0.75
+    let first_png = motion_render_camera_png(s.clone(), 6u64, request, 32u32, 32u32, options)?
+    let second_png = motion_render_camera_png(s.clone(), 6u64, request, 32u32, 32u32, options)?
+    assert first_png == second_png
+    let still = options
+    still.motion_blur = false
+    let still_png = motion_render_camera_png(s.clone(), 6u64, request, 32u32, 32u32, still)?
+    assert first_png != still_png
+    let zero = options
+    zero.motion_shutter = 0.0
+    let zero_png = motion_render_camera_png(s, 6u64, request, 32u32, 32u32, zero)?
+    assert zero_png == still_png
+}
+
+test "orthographic path tracing and work limits fail cleanly" {
+    let s = path_test_scene()?
+    let camera = perspective_camera_for_scene(s.clone(), 16u32, 16u32)?
+    let request = CameraRequest { projection: .Orthographic, view: .Iso, camera: camera }
+    let options = path_test_options()
+    options.path_samples = 1u64
+    let first = pathtrace_render_png(s.clone(), request, 16u32, 16u32, options)?
+    let second = pathtrace_render_png(s.clone(), request, 16u32, 16u32, options)?
+    assert first == second
+    let excessive = options
+    excessive.path_samples = 32u64
+    let rejected: Option<Vec<u8>> = try { pathtrace_render_png(s.clone(), request, 512u32, 512u32, excessive)? }
+    assert rejected.is_none()
+    let invalid = options
+    invalid.path_samples = 0u64
+    let invalid_result: Option<Vec<u8>> = try { pathtrace_render_png(s, request, 16u32, 16u32, invalid)? }
+    assert invalid_result.is_none()
+}
+
+test "path tracing RPC renders repeatedly and rejects invalid options" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(path_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"ground\",\"kind\":\"plane\",\"size\":8,\"pos\":[0,-1,0]},{\"name\":\"cube\",\"kind\":\"cube\",\"size\":1.2,\"pos\":[-1,0,0]}]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let key0 = handle_line(path_test_rpc("2", "keyframe_set", "{\"node\":\"cube\",\"frame\":0,\"pos\":[-2,0,0]}"), ".", DEFAULT_MAX_TRIS)
+        assert key0.contains("\"ok\":true")
+        let key1 = handle_line(path_test_rpc("3", "keyframe_set", "{\"node\":\"cube\",\"frame\":12,\"pos\":[2,0,0]}"), ".", DEFAULT_MAX_TRIS)
+        assert key1.contains("\"ok\":true")
+        let request = path_test_rpc("4", "render_frame", "{\"frame\":6,\"out\":\"path.png\",\"width\":32,\"height\":32,\"ssaa\":1,\"projection\":\"perspective\",\"camera_pos\":[4,3,6],\"look_at\":[0,0,0],\"path_tracing\":true,\"path_samples\":2,\"path_seed\":7,\"path_bounces\":2,\"denoise\":true,\"motion_blur\":true,\"motion_shutter\":0.5,\"dof_aperture\":0.05,\"dof_focus_distance\":5,\"tone_map\":\"aces\"}")
+        let first = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        assert first.contains("\"path_tracing\":true")
+        assert first.contains("\"path_seed\":7")
+        let png = std.sys.Fs.read("path.png")?
+        let before = std.sys.Fs.read_text("scene.json")?
+        let second = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert second.contains("\"ok\":true")
+        assert png == std.sys.Fs.read("path.png")?
+        assert before == std.sys.Fs.read_text("scene.json")?
+        let invalid = handle_line(path_test_rpc("5", "render_frame", "{\"frame\":6,\"path_tracing\":true,\"path_samples\":0}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        let missing_path = handle_line(path_test_rpc("6", "render_frame", "{\"frame\":6,\"denoise\":true}"), ".", DEFAULT_MAX_TRIS)
+        assert missing_path.contains("\"ok\":false")
+        assert before == std.sys.Fs.read_text("scene.json")?
+    }
+}

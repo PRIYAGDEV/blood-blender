@@ -1,0 +1,295 @@
+namespace blender
+
+fn texture_test_rgba(pixels: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(pixels.len())
+    for value in pixels {
+        let _ = out.push(value)
+    }
+    out
+}
+
+fn texture_test_image(width: u32, height: u32, pixels: Vec<u8>) -> image.Image {
+    image.Image { w: width, h: height, pixels: pixels.clone() }
+}
+
+fn texture_test_write_png(path: str, width: u32, height: u32, pixels: Vec<u8>) -> () needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    let encoded = image.png.encode(texture_test_image(width, height, pixels))?
+    std.sys.Fs.write(path, encoded)?
+}
+
+fn texture_test_mapping() -> TextureMapping {
+    let mapping = default_texture_mapping()
+    mapping.image = .Some("albedo.png")
+    mapping.normal_image = .Some("normal.png")
+    mapping.bump_image = .Some("bump.png")
+    mapping.repeat = Vec3 { x: 2.0, y: 3.0, z: 1.0 }
+    mapping.offset = Vec3 { x: 0.25, y: -0.5, z: 0.0 }
+    mapping.normal_strength = 1.5
+    mapping.bump_strength = 0.75
+    mapping
+}
+
+fn texture_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add_material(Material {
+        name: "textured"
+        base_color: "#ffffff"
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha: 1.0
+        texture: .Some(texture_test_mapping())
+    })?
+    s.add(Node {
+        name: "cube"
+        parent: .None
+        transform: default_transform()
+        mesh: cube(2.0)?
+        material: .Some("textured")
+    })?
+    s
+}
+
+fn texture_test_write_assets() -> () needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    texture_test_write_png("albedo.png", 2u32, 2u32, texture_test_rgba([
+        255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    ]))?
+    texture_test_write_png("normal.png", 1u32, 1u32, texture_test_rgba([128u8, 128u8, 255u8, 255u8]))?
+    texture_test_write_png("bump.png", 2u32, 2u32, texture_test_rgba([
+        0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+        64u8, 64u8, 64u8, 255u8, 192u8, 192u8, 192u8, 255u8,
+    ]))?
+}
+
+fn texture_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "texture sampling wraps repeat offset and addresses png rows from the bottom" {
+    let asset = TextureAsset {
+        width: 2u32
+        height: 2u32
+        pixels: texture_test_rgba([
+            255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+            0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+        ])
+    }
+    let mapping = default_texture_mapping()
+    let bottom_left = texture_sample(asset, mapping, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let top_left = texture_sample(asset, mapping, Vec3 { x: 0.0, y: 0.75, z: 0.0 })
+    assert bottom_left.z == 1.0
+    assert top_left.x == 1.0
+    mapping.repeat = Vec3 { x: 2.0, y: 1.0, z: 1.0 }
+    mapping.offset = Vec3 { x: 0.25, y: 0.0, z: 0.0 }
+    let wrapped = texture_sample(asset, mapping, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let expected = texture_sample(asset, default_texture_mapping(), Vec3 { x: 0.25, y: 0.0, z: 0.0 })
+    assert wrapped.x == expected.x && wrapped.y == expected.y && wrapped.z == expected.z
+    let negative = texture_sample(asset, default_texture_mapping(), Vec3 { x: -0.25, y: -0.25, z: 0.0 })
+    let positive = texture_sample(asset, default_texture_mapping(), Vec3 { x: 0.75, y: 0.75, z: 0.0 })
+    assert negative.x == positive.x && negative.y == positive.y && negative.z == positive.z
+}
+
+test "texture base color multiplies material color and missing assets are an exact bypass" {
+    let asset = TextureAsset { width: 1u32, height: 1u32, pixels: texture_test_rgba([128u8, 64u8, 255u8, 255u8]) }
+    let mapping = default_texture_mapping()
+    mapping.image = .Some("albedo.png")
+    mapping.base_asset = asset
+    let base = Vec3 { x: 1.0, y: 0.5, z: 0.25 }
+    let sampled = texture_base_color(base, .Some(mapping), Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    assert approx(sampled.x, 128.0 / 255.0, 0.000000001)
+    assert approx(sampled.y, 0.5 * 64.0 / 255.0, 0.000000001)
+    assert approx(sampled.z, 0.25, 0.000000001)
+    let unloaded = default_texture_mapping()
+    unloaded.image = .Some("missing.png")
+    let bypassed = texture_base_color(base, .Some(unloaded), Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    assert bypassed.x == base.x && bypassed.y == base.y && bypassed.z == base.z
+}
+
+test "texture schema v7 round trip excludes runtime pixels and legacy scenes default to none" {
+    let s = texture_test_scene()?
+    let encoded = scene_to_json(s.clone())
+    assert encoded.contains("\"schema_version\":10")
+    assert encoded.contains("\"image\":\"albedo.png\"")
+    assert encoded.contains("\"normal_image\":\"normal.png\"")
+    assert encoded.contains("\"bump_image\":\"bump.png\"")
+    assert encoded.contains("\"repeat\":{\"x\":2,\"y\":3,\"z\":1}")
+    assert !encoded.contains("base_asset")
+    assert !encoded.contains("pixels")
+    let restored = scene_from_json(encoded.clone())?
+    let mapping = restored.materials[0].texture ?? default_texture_mapping()
+    assert mapping.image == .Some("albedo.png")
+    assert mapping.repeat.x == 2.0 && mapping.repeat.y == 3.0
+    assert mapping.offset.y == -0.5
+    assert mapping.normal_strength == 1.5 && mapping.bump_strength == 0.75
+    assert mapping.base_asset.width == 0
+    assert scene_to_json(restored) == encoded
+    let legacy = scene_from_json("{\"schema_version\":7,\"max_tris\":1000,\"units\":\"m\",\"nodes\":[],\"materials\":[{\"name\":\"old\",\"base_color\":\"#ffffff\",\"metallic\":0,\"roughness\":0.5,\"emission\":0,\"alpha\":1}]}")?
+    assert legacy.materials[0].texture is .None
+}
+
+test "texture material options patch and clear individual images" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "cube", parent: .None, transform: default_transform(), mesh: cube(1.0)?, material: .None })?
+    let options = Options.new()
+    let _ = options.keys.push("texture")
+    let _ = options.values.push("albedo.png")
+    let _ = options.keys.push("normal_texture")
+    let _ = options.values.push("normal.png")
+    let _ = options.keys.push("texture_repeat")
+    let _ = options.values.push("2,3,1")
+    let patch = material_patch_from_options(options)?
+    apply_material_patch(mut s, 0, patch)?
+    let mapping = s.materials[0].texture ?? default_texture_mapping()
+    assert mapping.image == .Some("albedo.png")
+    assert mapping.normal_image == .Some("normal.png")
+    assert mapping.repeat.y == 3.0
+    let clear = Options.new()
+    let _ = clear.keys.push("normal_texture")
+    let _ = clear.values.push("null")
+    apply_material_patch(mut s, 0, material_patch_from_options(clear)?)?
+    let cleared = s.materials[0].texture ?? default_texture_mapping()
+    assert cleared.image == .Some("albedo.png")
+    assert cleared.normal_image == Option<str>.None
+}
+
+test "texture mapping validation rejects invalid ranges and empty paths" {
+    let mapping = default_texture_mapping()
+    mapping.repeat = Vec3 { x: 0.0, y: 1.0, z: 1.0 }
+    let repeat: Option<()> = try { texture_validate_mapping(mapping)? }
+    assert repeat.is_none()
+    let normal = default_texture_mapping()
+    normal.normal_strength = 4.1
+    let strength: Option<()> = try { texture_validate_mapping(normal)? }
+    assert strength.is_none()
+    let empty = default_texture_mapping()
+    empty.image = .Some("")
+    let path: Option<()> = try { texture_validate_mapping(empty)? }
+    assert path.is_none()
+}
+
+test "texture normal and bump maps perturb a tangent basis deterministically" {
+    let face = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let a = TextureVertex { world: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, uv: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    let b = TextureVertex { world: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, uv: Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+    let c = TextureVertex { world: Vec3 { x: 0.0, y: 1.0, z: 0.0 }, uv: Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+    let uv = Vec3 { x: 0.5, y: 0.5, z: 0.0 }
+    let flat = default_texture_mapping()
+    flat.normal_image = .Some("normal.png")
+    flat.normal_asset = TextureAsset { width: 1u32, height: 1u32, pixels: texture_test_rgba([128u8, 128u8, 255u8, 255u8]) }
+    let normal = texture_fragment_normal(face, a, b, c, .Some(flat), uv)
+    assert approx(normal.x, face.x, 0.01)
+    assert approx(normal.y, face.y, 0.01)
+    assert approx(normal.z, face.z, 0.001)
+    let tilted = default_texture_mapping()
+    tilted.normal_image = .Some("normal.png")
+    tilted.normal_asset = TextureAsset { width: 1u32, height: 1u32, pixels: texture_test_rgba([255u8, 128u8, 255u8, 255u8]) }
+    let tilted_normal = texture_fragment_normal(face, a, b, c, .Some(tilted), uv)
+    assert std.f64.abs(tilted_normal.x) > 0.1
+    let bump = default_texture_mapping()
+    bump.bump_image = .Some("bump.png")
+    bump.bump_asset = TextureAsset { width: 2u32, height: 1u32, pixels: texture_test_rgba([0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8]) }
+    let bumped = texture_fragment_normal(face, a, b, c, .Some(bump.clone()), uv)
+    let repeated = texture_fragment_normal(face, a, b, c, .Some(bump), uv)
+    assert bumped.x.to_bits() == repeated.x.to_bits() && bumped.y.to_bits() == repeated.y.to_bits() && bumped.z.to_bits() == repeated.z.to_bits()
+    assert std.f64.abs(bumped.x) + std.f64.abs(bumped.y) > 0.000001
+}
+
+test "textured near clipping interpolates uv at the clip plane" {
+    let camera = perspective_camera(
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        Option<f64>.Some(45.0)
+        Option<f64>.None
+        0.0
+        0.1
+        100.0
+        64u32
+        64u32
+    )?
+    let basis = camera.basis(64u32, 64u32)
+    let a = ClipVertex { world: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, uv: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    let b = ClipVertex { world: Vec3 { x: 1.0, y: 0.0, z: -2.0 }, uv: Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+    let c = ClipVertex { world: Vec3 { x: 0.0, y: 1.0, z: -2.0 }, uv: Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+    let pieces = clip_textured_near(a, b, c, basis)
+    assert pieces.0.len() == 3
+    let found = false
+    for vertex in pieces.0 {
+        let depth = vertex.world.sub(basis.eye).dot(basis.forward)
+        if std.f64.abs(depth - basis.near - CLIP_EPSILON) < 0.000001 {
+            found = vertex.uv.x > 0.0 && vertex.uv.x < 1.0 || vertex.uv.y > 0.0 && vertex.uv.y < 1.0
+        }
+    }
+    assert found
+}
+
+test "texture RPC loads scene relative pngs and renders identical bytes" {
+    provide { std.sys.MemFs } {
+        texture_test_write_assets()?
+        let created = handle_line(texture_test_rpc("1", "create_scene", r##"{"materials":[{"name":"textured","base_color":"#ffffff","texture":{"image":"albedo.png","normal_image":"normal.png","bump_image":"bump.png","repeat":[2,3,1],"offset":[0.25,-0.5,0],"normal_strength":1.5,"bump_strength":0.75}}],"objects":[{"name":"cube","kind":"cube","size":2,"material":"textured"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let stored = std.sys.Fs.read_text("scene.json")?
+        assert !stored.contains("base_asset")
+        let request = texture_test_rpc("2", "render", "{\"out\":\"textured.png\",\"width\":64,\"height\":64,\"ssaa\":1,\"shadows\":false}")
+        let first_response = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert first_response.contains("\"ok\":true")
+        let first = std.sys.Fs.read("textured.png")?
+        let second_response = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert second_response.contains("\"ok\":true")
+        let second = std.sys.Fs.read("textured.png")?
+        assert first == second
+        let plain = handle_line(texture_test_rpc("3", "scene_patch", r##"{"materials":[{"name":"textured","texture":null}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert plain.contains("\"ok\":true")
+        let plain_response = handle_line(texture_test_rpc("4", "render", "{\"out\":\"plain.png\",\"width\":64,\"height\":64,\"ssaa\":1,\"shadows\":false}"), ".", DEFAULT_MAX_TRIS)
+        assert plain_response.contains("\"ok\":true")
+        assert first != std.sys.Fs.read("plain.png")?
+    }
+}
+
+test "texture orthographic and perspective renders are deterministic and textured" {
+    provide { std.sys.MemFs } {
+        texture_test_write_assets()?
+        let s = texture_load_scene(texture_test_scene()?, ".")?
+        let options = legacy_options(false, 1u32)
+        let first = render_png_with_options(s.clone(), .Iso, 64u32, 64u32, options)?
+        let second = render_png_with_options(s.clone(), .Iso, 64u32, 64u32, options)?
+        assert first == second
+        let plain_scene = texture_test_scene()?
+        plain_scene.materials[0].texture = .None
+        let plain = render_png_with_options(plain_scene, .Iso, 64u32, 64u32, options)?
+        assert first != plain
+        let camera = perspective_camera(
+            Vec3 { x: 4.0, y: 3.0, z: 4.0 }
+            Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+            Option<f64>.Some(45.0)
+            Option<f64>.None
+            0.0
+            DEFAULT_NEAR
+            DEFAULT_FAR
+            64u32
+            64u32
+        )?
+        let perspective_first = render_perspective_png(s.clone(), camera, 64u32, 64u32, options)?
+        let perspective_second = render_perspective_png(s.clone(), camera, 64u32, 64u32, options)?
+        assert perspective_first == perspective_second
+        assert perspective_first != first
+    }
+}
+
+test "texture render errors are actionable json and do not crash" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("bad.png", "not a png")?
+        let created = handle_line(texture_test_rpc("1", "create_scene", r##"{"materials":[{"name":"bad","base_color":"#ffffff","texture":{"image":"bad.png"}}],"objects":[{"name":"cube","kind":"cube","material":"bad"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let response = handle_line(texture_test_rpc("2", "render", "{\"out\":\"bad-render.png\",\"width\":32,\"height\":32}"), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"ok\":false")
+        assert response.contains("not a PNG")
+        let missing = handle_line(texture_test_rpc("3", "scene_patch", r##"{"materials":[{"name":"bad","texture":{"image":"missing.png"}}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert missing.contains("\"ok\":true")
+        let missing_response = handle_line(texture_test_rpc("4", "render", "{\"out\":\"missing-render.png\",\"width\":32,\"height\":32}"), ".", DEFAULT_MAX_TRIS)
+        assert missing_response.contains("\"ok\":false")
+        assert missing_response.contains("could not read texture")
+    }
+}

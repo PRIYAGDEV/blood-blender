@@ -192,7 +192,7 @@ fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
     let o = Options.new()
     let keys = o.keys
     let values = o.values
-    let numeric_keys = ["size", "radius", "height", "distance", "major_radius", "minor_radius", "amount", "metallic", "roughness", "emission"]
+    let numeric_keys = ["size", "radius", "height", "depth", "distance", "major_radius", "minor_radius", "amount", "ratio", "offset", "metallic", "roughness", "emission", "transmission", "ior", "thickness", "normal_strength", "bump_strength"]
     for key in numeric_keys {
         if object.get_view(key) is .Some(value) {
             let number = agent_number_value(value, key)?
@@ -219,12 +219,27 @@ fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
         let _ = keys.push(move "color")
         let _ = values.push(move color)
     }
-    let string_keys = ["mode", "with"]
+    let string_keys = ["mode", "with", "axis", "points", "balls", "text", "texture", "normal_texture", "bump_texture"]
     for key in string_keys {
         if object.get_view(key) is .Some(value) {
-            let text = agent_string_value(value, key)?
+            let text = if value.is_null() && (key == "texture" || key == "normal_texture" || key == "bump_texture") {
+                "null"
+            } else {
+                agent_string_value(value, key)?
+            }
             let _ = keys.push(move key.clone())
             let _ = values.push(move text)
+        }
+    }
+    let texture_vector_keys = ["texture_repeat", "texture_offset", "normal"]
+    for key in texture_vector_keys {
+        if object.get_view(key) is .Some(value) {
+            let vector = agent_vec3(value, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, key)?
+            let x = format_f64(vector.x)
+            let y = format_f64(vector.y)
+            let z = format_f64(vector.z)
+            let _ = keys.push(move key.clone())
+            let _ = values.push(move "$x,$y,$z")
         }
     }
     if object.get_view("profile") is .Some(value) {
@@ -261,6 +276,10 @@ fn agent_material(value: std.json.Value, base: Material) -> Material fails { Age
         roughness: agent_number_field(value, "roughness", base.roughness)?
         emission: agent_number_field(value, "emission", base.emission)?
         alpha: agent_number_field(value, "alpha", base.alpha)?
+        transmission: agent_number_field(value, "transmission", base.transmission)?
+        ior: agent_number_field(value, "ior", base.ior)?
+        thickness: agent_number_field(value, "thickness", base.thickness)?
+        texture: agent_texture_field(value, base.texture.clone())?
     }
     if material.name.is_empty() {
         fail agent_invalid("material name must not be empty")
@@ -271,6 +290,9 @@ fn agent_material(value: std.json.Value, base: Material) -> Material fails { Age
     agent_unit_interval(material.alpha, "alpha")?
     if material.emission < 0.0 {
         fail agent_invalid("emission must be non-negative")
+    }
+    refraction_validate_values(material.transmission, material.ior, material.thickness) catch {
+        error => fail agent_invalid(refraction_error_message(error)),
     }
     material
 }
@@ -380,6 +402,9 @@ pub fn agent_settings(value: std.json.Value, base: SceneSettings) -> SceneSettin
         roll_deg: agent_number_field(value, "roll_deg", start.roll_deg)?
         near: agent_number_field(value, "near", start.near)?
         far: agent_number_field(value, "far", start.far)?
+        bloom_threshold: agent_number_field(value, "bloom_threshold", start.bloom_threshold)?
+        bloom_radius: agent_number_field(value, "bloom_radius", start.bloom_radius)?
+        bloom_intensity: agent_number_field(value, "bloom_intensity", start.bloom_intensity)?
     }
     check_scene_settings(settings) catch {
         ShadingError.Invalid { message } => fail agent_invalid(message),
@@ -402,11 +427,11 @@ fn agent_transform(value: std.json.Value, base: Transform) -> Transform fails { 
 }
 
 fn agent_known_kind(kind: str) -> bool {
-    kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe" || kind == "torus"
+    kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe" || kind == "torus" || kind == "curve" || kind == "text" || kind == "metaball"
 }
 
 fn agent_has_geometry_options(value: std.json.Value) -> bool {
-    let keys = ["size", "radius", "height", "segments", "rings", "divisions", "profile"]
+    let keys = ["size", "radius", "height", "segments", "rings", "divisions", "profile", "points", "balls", "text", "depth", "resolution"]
     for key in keys {
         if value.get_view(key) is .Some(_) {
             return true
@@ -417,6 +442,10 @@ fn agent_has_geometry_options(value: std.json.Value) -> bool {
 
 fn agent_has_pbr(value: std.json.Value) -> bool {
     value.get_view("metallic") is .Some(_) || value.get_view("roughness") is .Some(_) || value.get_view("emission") is .Some(_)
+        || value.get_view("transmission") is .Some(_) || value.get_view("ior") is .Some(_) || value.get_view("thickness") is .Some(_)
+        || value.get_view("texture") is .Some(_) || value.get_view("normal_texture") is .Some(_) || value.get_view("bump_texture") is .Some(_)
+        || value.get_view("texture_repeat") is .Some(_) || value.get_view("texture_offset") is .Some(_)
+        || value.get_view("normal_strength") is .Some(_) || value.get_view("bump_strength") is .Some(_)
 }
 
 fn agent_apply_pbr(mut s: Scene, node_index: u64, value: std.json.Value) -> () fails { AgentError } {
@@ -471,6 +500,7 @@ fn agent_node(value: std.json.Value, base: Option<Node>, s: Scene) -> Node fails
     } else {
         make_primitive(kind, options) catch {
             PrimitiveError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
+            ModelError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
             _ => fail AgentError { kind: .InvalidMesh, message: "could not build primitive '$kind'" }
         }
     }
@@ -544,7 +574,23 @@ fn agent_scene_error(error: SceneError) -> AgentError {
 
 fn agent_validate_scene(s: Scene) -> () fails { AgentError } {
     s.check_budget() catch { error => fail agent_scene_error(error) }
+    physics_validate(s.clone()) catch {
+        error => fail agent_invalid(model_error_message(error)),
+    }
+    for i in 0..s.materials.len() {
+        refraction_validate_values(s.materials[i].transmission, s.materials[i].ior, s.materials[i].thickness) catch {
+            error => fail agent_invalid(refraction_error_message(error)),
+        }
+        if s.materials[i].texture is .Some(mapping) {
+            texture_validate_mapping(mapping) catch {
+                TextureError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
+            }
+        }
+    }
     for i in 0..s.nodes.len() {
+        rig_validate_node(s.nodes[i].clone()) catch {
+            error => fail agent_invalid(model_error_message(error)),
+        }
         if s.nodes[i].material is .Some(material) {
             if s.find_material(material).is_none() {
                 fail agent_invalid("object '${s.nodes[i].name}' references unknown material '$material'")
@@ -552,6 +598,11 @@ fn agent_validate_scene(s: Scene) -> () fails { AgentError } {
         }
         let name = s.nodes[i].name.clone()
         let _ = s.world_transform(name) catch { error => fail agent_scene_error(error) }
+    }
+    for i in 0..s.particles.len() {
+        particle_validate(s, s.particles[i].clone()) catch {
+            error => fail particle_agent_error(error),
+        }
     }
 }
 
@@ -587,6 +638,9 @@ pub fn agent_create_scene(params: std.json.Value, max_tris: u64) -> Scene fails 
     if params.get_view("camera") is .Some(camera) {
         s.camera = agent_camera(camera, s.camera)?
     }
+    if params.get_view("settings") is .Some(settings) {
+        s.settings = agent_settings(settings, s.settings)?
+    }
     let objects: Option<view std.json.Value> = if params.get_view("objects") is .Some(list) {
         .Some(list)
     } else {
@@ -599,6 +653,18 @@ pub fn agent_create_scene(params: std.json.Value, max_tris: u64) -> Scene fails 
             let node = agent_node(value, .None, s)?
             s.add(node) catch { error => fail agent_scene_error(error) }
             agent_apply_pbr(mut s, s.nodes.len() - 1, value)?
+        }
+    }
+    if params.get_view("particles") is .Some(list) {
+        let count = agent_array_len(list, "particles")?
+        for i in 0..count {
+            let value = list.at_view(i) ?? { fail agent_invalid("invalid particle emitter at index $i") }
+            let emitter = particle_from_json(value, particle_default(""), s)?
+            if particle_find(s, emitter.name.clone()) is .Some(index) {
+                s.particles[index] = emitter
+            } else {
+                let _ = s.particles.push(move emitter)
+            }
         }
     }
     agent_validate_scene(s)?
@@ -681,6 +747,14 @@ fn agent_light_records(s: Scene) -> Vec<AgentDiffRecord> {
     records
 }
 
+fn agent_particle_records(s: Scene) -> Vec<AgentDiffRecord> {
+    let records = Vec.new<AgentDiffRecord>()
+    for i in 0..s.particles.len() {
+        let _ = records.push(move AgentDiffRecord { name: s.particles[i].name.clone(), json: particle_to_json(s.particles[i].clone()) })
+    }
+    records
+}
+
 pub fn agent_diff_json(before: Scene, after: Scene) -> str {
     let changed = if scene_to_json(before) == scene_to_json(after) { "false" } else { "true" }
     let camera_changed = if camera_to_json(before.camera) == camera_to_json(after.camera) { "false" } else { "true" }
@@ -689,7 +763,8 @@ pub fn agent_diff_json(before: Scene, after: Scene) -> str {
     let objects = agent_record_diff(agent_node_records(before), agent_node_records(after))
     let materials = agent_record_diff(agent_material_records(before), agent_material_records(after))
     let lights = agent_record_diff(agent_light_records(before), agent_light_records(after))
-    "{\"changed\":$changed,\"objects\":$objects,\"materials\":$materials,\"lights\":$lights,\"camera_changed\":$camera_changed,\"units_changed\":$units_changed,\"max_tris_changed\":$budget_changed}"
+    let particles = agent_record_diff(agent_particle_records(before), agent_particle_records(after))
+    "{\"changed\":$changed,\"objects\":$objects,\"materials\":$materials,\"lights\":$lights,\"particles\":$particles,\"camera_changed\":$camera_changed,\"units_changed\":$units_changed,\"max_tris_changed\":$budget_changed}"
 }
 
 fn agent_string_list(value: std.json.Value, context: str) -> Vec<str> fails { AgentError } {
@@ -728,11 +803,21 @@ pub fn agent_patch_scene(move s: Scene, params: std.json.Value) -> Scene fails {
     if root.get_view("camera") is .Some(camera) {
         s.camera = agent_camera(camera, s.camera)?
     }
+    if root.get_view("settings") is .Some(settings) {
+        s.settings = agent_settings(settings, s.settings)?
+    }
     if root.get_view("remove_objects") is .Some(list) {
         let names = agent_string_list(list, "remove_objects")?
         for name in names {
             let index = s.find(name) ?? { fail agent_missing("cannot remove missing object '$name'") }
             let _ = s.nodes.remove(index) catch { _ => fail agent_missing("cannot remove object '$name'") }
+        }
+    }
+    if root.get_view("remove_particles") is .Some(list) {
+        let names = agent_string_list(list, "remove_particles")?
+        for name in names {
+            let index = particle_find(s, name) ?? { fail agent_missing("cannot remove missing particle emitter '$name'") }
+            let _ = s.particles.remove(index) catch { _ => fail agent_missing("cannot remove particle emitter '$name'") }
         }
     }
     if root.get_view("remove_materials") is .Some(list) {
@@ -820,6 +905,28 @@ pub fn agent_patch_scene(move s: Scene, params: std.json.Value) -> Scene fails {
             }
             let node_index = if existing is .Some(index) { index } else { s.nodes.len() - 1 }
             agent_apply_pbr(mut s, node_index, value)?
+        }
+    }
+    if root.get_view("particles") is .Some(list) {
+        let count = agent_array_len(list, "particles")?
+        for i in 0..count {
+            let value = list.at_view(i) ?? { fail agent_invalid("invalid particle emitter at index $i") }
+            let name = agent_string_field(value, "name", "")?
+            if name.is_empty() {
+                fail agent_invalid("particle patch name must not be empty")
+            }
+            let existing = particle_find(s, name)
+            let base = if existing is .Some(index) {
+                s.particles[index].clone()
+            } else {
+                particle_default(name)
+            }
+            let emitter = particle_from_json(value, base, s)?
+            if existing is .Some(index) {
+                s.particles[index] = emitter
+            } else {
+                let _ = s.particles.push(move emitter)
+            }
         }
     }
     agent_validate_scene(s)?

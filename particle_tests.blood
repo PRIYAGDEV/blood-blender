@@ -1,0 +1,277 @@
+namespace blender
+
+fn particle_test_emitter(name: str, kind: str) -> ParticleEmitter {
+    let emitter = particle_default(name)
+    emitter.kind = kind.clone()
+    emitter.count = 4
+    emitter.lifetime = 48
+    emitter.velocity = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    emitter.gravity = false
+    emitter.size_min = 0.1
+    emitter.size_max = 0.1
+    emitter
+}
+
+fn particle_test_material(name: str, color: str) -> Material {
+    Material {
+        name: name.clone()
+        base_color: color.clone()
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha: 1.0
+    }
+}
+
+fn particle_test_surface_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add_material(particle_test_material("red", "#ff0000"))?
+    s.add_material(particle_test_material("blue", "#0000ff"))?
+    s.add(Node {
+        name: "target"
+        parent: .None
+        transform: Transform {
+            pos: Vec3 { x: 10.0, y: 0.0, z: 0.0 }
+            rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        }
+        mesh: cube(2.0)?
+        material: .Some("red")
+    })?
+    s
+}
+
+fn particle_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "point particles honor velocity lifetime and gravity" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let emitter = particle_test_emitter("points", "point")
+    emitter.origin = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+    emitter.velocity = Vec3 { x: 2.0, y: 0.0, z: 0.0 }
+    emitter.lifetime = 2
+    let born = particle_emit(s, emitter, 0)?
+    assert born.len() == 4
+    for i in 0..born.len() {
+        assert born[i].position.x == 1.0
+        assert born[i].position.y == 2.0
+        assert born[i].position.z == 3.0
+    }
+    let moved = particle_emit(s, emitter, 1)?
+    assert approx(moved[0].position.x, 1.0 + 2.0 / 24.0, 1e-12)
+    assert particle_emit(s, emitter, 2)?.is_empty()
+    emitter.velocity = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    emitter.lifetime = 48
+    emitter.gravity = true
+    let falling = particle_emit(s, emitter, 24)?
+    assert approx(falling[0].position.y, 2.0 - 0.5 * 9.81, 1e-12)
+    emitter.gravity = false
+    let floating = particle_emit(s, emitter, 24)?
+    assert floating[0].position.y == 2.0
+}
+
+test "sphere particles are seeded deterministic and have per-particle size and material" {
+    let s = particle_test_surface_scene()?
+    let emitter = particle_test_emitter("sphere", "sphere")
+    emitter.count = 32
+    emitter.extent = Vec3 { x: 2.0, y: 2.0, z: 2.0 }
+    emitter.size_min = 0.1
+    emitter.size_max = 0.3
+    let _ = emitter.materials.push(move "red")
+    let _ = emitter.materials.push(move "blue")
+    emitter.seed = 42
+    let first = particle_emit(s, emitter, 0)?
+    let second = particle_emit(s, emitter, 0)?
+    assert first.len() == 32
+    for i in 0..first.len() {
+        let distance = first[i].position.length()
+        assert approx(distance, 2.0, 1e-9)
+        assert first[i].size >= 0.1 && first[i].size <= 0.3
+        assert first[i].material == .Some("red") || first[i].material == .Some("blue")
+        assert first[i].position.x.to_bits() == second[i].position.x.to_bits()
+        assert first[i].position.y.to_bits() == second[i].position.y.to_bits()
+        assert first[i].position.z.to_bits() == second[i].position.z.to_bits()
+        assert first[i].size.to_bits() == second[i].size.to_bits()
+        assert first[i].material == second[i].material
+    }
+    emitter.seed = 43
+    let different = particle_emit(s, emitter, 0)?
+    assert different[0].position.x.to_bits() != first[0].position.x.to_bits() || different[0].position.y.to_bits() != first[0].position.y.to_bits()
+}
+
+test "box particles stay inside deterministic half extents" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let emitter = particle_test_emitter("box", "box")
+    emitter.count = 64
+    emitter.origin = Vec3 { x: 3.0, y: 4.0, z: 5.0 }
+    emitter.extent = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+    emitter.seed = 99
+    let particles = particle_emit(s, emitter, 0)?
+    for i in 0..particles.len() {
+        assert std.f64.abs(particles[i].position.x - 3.0) <= 1.0
+        assert std.f64.abs(particles[i].position.y - 4.0) <= 2.0
+        assert std.f64.abs(particles[i].position.z - 5.0) <= 3.0
+    }
+}
+
+test "surface particles sample the transformed target mesh deterministically" {
+    let s = particle_test_surface_scene()?
+    let emitter = particle_test_emitter("surface", "surface")
+    emitter.target = .Some("target")
+    emitter.count = 64
+    emitter.seed = 7
+    let first = particle_emit(s, emitter, 0)?
+    let second = particle_emit(s, emitter, 0)?
+    let bounds = s.world_aabb("target")?
+    for i in 0..first.len() {
+        assert bounds.contains(first[i].position)
+        assert first[i].position.is_finite()
+        assert first[i].position.x.to_bits() == second[i].position.x.to_bits()
+        assert first[i].position.y.to_bits() == second[i].position.y.to_bits()
+        assert first[i].position.z.to_bits() == second[i].position.z.to_bits()
+        let ax = std.f64.abs(first[i].position.x - 10.0)
+        let ay = std.f64.abs(first[i].position.y)
+        let az = std.f64.abs(first[i].position.z)
+        assert approx(ax, 1.0, 1e-9) || approx(ay, 1.0, 1e-9) || approx(az, 1.0, 1e-9)
+    }
+}
+
+test "particle render expansion instances spheres without mutating the stored scene" {
+    let s = particle_test_surface_scene()?
+    let emitter = particle_test_emitter("instances", "point")
+    emitter.count = 3
+    let _ = s.particles.push(move emitter)
+    let base_tris = s.total_tris()
+    let expanded = particle_render_scene(s.clone(), 0)?
+    assert s.particles.len() == 1
+    assert expanded.particles.is_empty()
+    assert expanded.nodes.len() == s.nodes.len() + 3
+    assert expanded.total_tris() == base_tris + 3 * 48
+    let expired = particle_render_scene(s.clone(), 48)?
+    assert expired.nodes.len() == s.nodes.len()
+    assert expired.total_tris() == base_tris
+}
+
+test "particle scene JSON round trips and legacy scenes default to no emitters" {
+    let s = particle_test_surface_scene()?
+    let emitter = particle_test_emitter("stored", "box")
+    emitter.extent = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+    emitter.seed = 123
+    let _ = emitter.materials.push(move "blue")
+    let _ = s.particles.push(move emitter)
+    let encoded = scene_to_json(s)
+    assert encoded.contains("\"schema_version\":10")
+    assert encoded.contains("\"particles\":[")
+    let restored = scene_from_json(encoded)?
+    assert restored.particles.len() == 1
+    assert restored.particles[0].name == "stored"
+    assert restored.particles[0].seed == 123
+    assert restored.particles[0].materials[0] == "blue"
+    assert scene_to_json(restored) == encoded
+    let legacy = scene_from_json("{\"schema_version\":4,\"max_tris\":1000,\"units\":\"m\",\"nodes\":[]}")?
+    assert legacy.particles.is_empty()
+}
+
+test "particle validation returns actionable errors" {
+    let s = particle_test_surface_scene()?
+    let invalid = particle_test_emitter("bad", "point")
+    invalid.count = 0
+    let count_error: Option<()> = try { particle_validate(s, invalid)? }
+    assert count_error.is_none()
+    let missing = particle_test_emitter("missing", "surface")
+    missing.target = .Some("ghost")
+    let target_error: Option<()> = try { particle_validate(s, missing)? }
+    assert target_error.is_none()
+    let material = particle_test_emitter("material", "point")
+    let _ = material.materials.push(move "ghost")
+    let material_error: Option<()> = try { particle_validate(s, material)? }
+    assert material_error.is_none()
+}
+
+test "particle CLI options are strict and preserve emitter fields" {
+    let cli = parse_args(args_of(["particle", "set", "p", "--kind", "box", "--count", "12", "--lifetime", "30", "--extent", "1,2,3", "--velocity", "4,5,6", "--gravity", "off", "--size_min", "0.2", "--size_max", "0.4", "--materials", "red,blue", "--seed", "77"]))
+    let emitter = cli_particle_from_options(cli.opts, particle_default("p")) ?? {
+        assert false
+        return
+    }
+    assert emitter.kind == "box"
+    assert emitter.count == 12
+    assert emitter.lifetime == 30
+    assert emitter.extent.y == 2.0
+    assert emitter.velocity.z == 6.0
+    assert !emitter.gravity
+    assert emitter.size_min == 0.2
+    assert emitter.size_max == 0.4
+    assert emitter.materials.len() == 2
+    assert emitter.seed == 77
+    let bad = parse_args(args_of(["particle", "set", "p", "--count", "nope"]))
+    assert cli_u64_option(bad.opts, "count", 64).is_none()
+}
+
+test "particle RPC persists emits renders and rejects invalid changes atomically" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(particle_test_rpc("1", "create_scene", r##"{"materials":[{"name":"red","base_color":"#ff0000"}],"objects":[{"name":"target","kind":"cube","material":"red"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let set = handle_line(particle_test_rpc("2", "particle_set", r##"{"name":"emit","kind":"surface","target":"target","count":3,"lifetime":24,"velocity":[0,1,0],"gravity":false,"size":0.1,"material":"red","seed":5}"##), ".", DEFAULT_MAX_TRIS)
+        assert set.contains("\"ok\":true")
+        assert set.contains("\"seed\":5")
+        let listed = handle_line(particle_test_rpc("3", "particle_list", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert listed.contains("\"name\":\"emit\"")
+        let before = std.sys.Fs.read_text("scene.json")?
+        let first = handle_line(particle_test_rpc("4", "render_frame", "{\"frame\":12,\"out\":\"particle.png\",\"width\":32,\"height\":32,\"ssaa\":1}"), ".", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        let first_png = std.sys.Fs.read("particle.png")?
+        let second = handle_line(particle_test_rpc("4", "render_frame", "{\"frame\":12,\"out\":\"particle.png\",\"width\":32,\"height\":32,\"ssaa\":1}"), ".", DEFAULT_MAX_TRIS)
+        assert second.contains("\"ok\":true")
+        assert first_png == std.sys.Fs.read("particle.png")?
+        assert std.sys.Fs.read_text("scene.json")? == before
+        let invalid = handle_line(particle_test_rpc("5", "particle_set", "{\"name\":\"emit\",\"count\":0}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert invalid.contains("\"code\":\"invalid_params\"")
+        assert std.sys.Fs.read_text("scene.json")? == before
+        let removed = handle_line(particle_test_rpc("6", "particle_delete", "{\"name\":\"emit\"}"), ".", DEFAULT_MAX_TRIS)
+        assert removed.contains("\"ok\":true")
+        assert scene_from_json(std.sys.Fs.read_text("scene.json")?)?.particles.is_empty()
+    }
+}
+
+test "particle batch create patch and removal are atomic" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(particle_test_rpc("1", "create_scene", r##"{"materials":[{"name":"red","base_color":"#ff0000"}],"objects":[{"name":"target","kind":"cube","material":"red"}],"particles":[{"name":"batch","kind":"surface","target":"target","count":2,"material":"red","seed":9}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let stored = scene_from_json(std.sys.Fs.read_text("scene.json")?)?
+        assert stored.particles.len() == 1
+        assert stored.particles[0].count == 2
+        let patched = handle_line(particle_test_rpc("2", "scene_patch", "{\"particles\":[{\"name\":\"batch\",\"count\":5}]}"), ".", DEFAULT_MAX_TRIS)
+        assert patched.contains("\"ok\":true")
+        let updated = scene_from_json(std.sys.Fs.read_text("scene.json")?)?
+        assert updated.particles[0].count == 5
+        assert updated.particles[0].kind == "surface"
+        assert updated.particles[0].seed == 9
+        let before = std.sys.Fs.read_text("scene.json")?
+        let invalid = handle_line(particle_test_rpc("3", "scene_patch", "{\"particles\":[{\"name\":\"batch\",\"target\":\"ghost\"}]}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert std.sys.Fs.read_text("scene.json")? == before
+        let removed = handle_line(particle_test_rpc("4", "scene_patch", "{\"remove_particles\":[\"batch\"]}"), ".", DEFAULT_MAX_TRIS)
+        assert removed.contains("\"ok\":true")
+        assert scene_from_json(std.sys.Fs.read_text("scene.json")?)?.particles.is_empty()
+    }
+}
+
+test "particle PNG rendering is byte-identical on repeat" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let emitter = particle_test_emitter("png", "sphere")
+    emitter.count = 4
+    emitter.size_min = 0.15
+    emitter.size_max = 0.25
+    emitter.seed = 1234
+    let _ = s.particles.push(move emitter)
+    let first = motion_render_png(s.clone(), 0, View.Iso, 32u32, 32u32, legacy_options(false, 1u32))?
+    let second = motion_render_png(s.clone(), 0, View.Iso, 32u32, 32u32, legacy_options(false, 1u32))?
+    assert first == second
+    let changed = s.clone()
+    changed.particles[0].seed = 4321
+    let third = motion_render_png(changed, 0, View.Iso, 32u32, 32u32, legacy_options(false, 1u32))?
+    assert first != third
+}

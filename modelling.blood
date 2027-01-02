@@ -1,0 +1,569 @@
+namespace blender
+
+@derive(Show) pub enum ModelError {
+    Invalid { message: str },
+}
+
+fn model_invalid(message: str) -> ModelError {
+    ModelError.Invalid { message: message.clone() }
+}
+
+pub fn model_error_message(error: ModelError) -> str {
+    match error {
+        .Invalid { message } => message.clone(),
+    }
+}
+
+fn model_uv(m: IndexedMesh, index: u32) -> Vec3 {
+    if index.to_u64() < m.uvs.len() { m.uvs[index.to_u64()] } else { zero_vec() }
+}
+
+pub fn subdivision_surface(m: IndexedMesh, levels: u32) -> IndexedMesh fails { MeshError } {
+    m.validate()?
+    guard_budget(projected_triangles(m.triangles.len(), levels))?
+    let current = copy_mesh(m)
+    while current.uvs.len() < current.positions.len() {
+        let _ = current.uvs.push(move zero_vec())
+    }
+    for _ in 0..levels {
+        let divided = subdivide_once(current)
+        let sums = Vec.filled<Vec3>(divided.positions.len(), zero_vec())
+        let counts = Vec.filled<u64>(divided.positions.len(), 0u64)
+        for i in 0..divided.triangles.len() {
+            let t = divided.triangles[i]
+            let edges = [(t.a, t.b), (t.b, t.c), (t.c, t.a)]
+            for edge in edges {
+                let a = edge.0.to_u64()
+                let b = edge.1.to_u64()
+                sums[a] = sums[a].add(divided.positions[b])
+                sums[b] = sums[b].add(divided.positions[a])
+                counts[a] += 1u64
+                counts[b] += 1u64
+            }
+        }
+        for i in 0..divided.positions.len() {
+            if counts[i] > 0u64 {
+                let average = sums[i].scale(1.0 / counts[i].to_f64())
+                divided.positions[i] = divided.positions[i].scale(0.35).add(average.scale(0.65))
+            }
+        }
+        divided.recompute_normals()
+        current = divided
+    }
+    current.validate()?
+    current
+}
+
+fn decimate_edge(m: IndexedMesh) -> ((u32, u32), f64) {
+    let best = ((0u32, 0u32), std.f64.INFINITY)
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let edges = [(t.a, t.b), (t.b, t.c), (t.c, t.a)]
+        for edge in edges {
+            let key = edge_key(edge.0, edge.1)
+            if key.0 == key.1 {
+                continue
+            }
+            let delta = m.positions[key.1.to_u64()].sub(m.positions[key.0.to_u64()])
+            let distance = delta.dot(delta)
+            if distance < best.1 || (distance == best.1 && (key.0 < best.0.0 || (key.0 == best.0.0 && key.1 < best.0.1))) {
+                best = (key, distance)
+            }
+        }
+    }
+    best
+}
+
+fn compact_decimated(m: IndexedMesh) -> IndexedMesh {
+    let out = IndexedMesh.empty()
+    out.material_id = m.material_id
+    let mapping = Vec.filled<u32>(m.positions.len(), 4294967295u32)
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let indices = [t.a, t.b, t.c]
+        for index in indices {
+            let at = index.to_u64()
+            if mapping[at] == 4294967295u32 {
+                mapping[at] = out.positions.len().to_u32()
+                let _ = out.positions.push(move m.positions[at])
+                let _ = out.uvs.push(move model_uv(m, index))
+            }
+        }
+    }
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let _ = out.triangles.push(move Triangle { a: mapping[t.a.to_u64()], b: mapping[t.b.to_u64()], c: mapping[t.c.to_u64()] })
+    }
+    out.recompute_normals()
+    out
+}
+
+pub fn decimate(m: IndexedMesh, ratio: f64) -> IndexedMesh fails { MeshError, ModelError } {
+    m.validate()?
+    if !std.f64.is_finite(ratio) || ratio <= 0.0 || ratio > 1.0 {
+        fail model_invalid("decimate ratio must be greater than 0 and at most 1")
+    }
+    if m.triangles.len() > 4096u64 {
+        fail MeshError.BudgetExceeded { wanted: m.triangles.len(), cap: 4096u64 }
+    }
+    if ratio == 1.0 {
+        return copy_mesh(m)
+    }
+    let target = std.f64.max((m.triangles.len().to_f64() * ratio).floor(), 1.0).to_u64()
+    let current = copy_mesh(m)
+    while current.triangles.len() > target {
+        let edge = decimate_edge(current)
+        if !std.f64.is_finite(edge.1) {
+            break
+        }
+        let a = edge.0.0
+        let b = edge.0.1
+        current.positions[a.to_u64()] = midpoint(current.positions[a.to_u64()], current.positions[b.to_u64()])
+        let blended_uv = midpoint_uv(model_uv(current, a), model_uv(current, b))
+        while current.uvs.len() <= a.to_u64() {
+            let _ = current.uvs.push(move zero_vec())
+        }
+        current.uvs[a.to_u64()] = blended_uv
+        let triangles = Vec.new<Triangle>()
+        for i in 0..current.triangles.len() {
+            let t = current.triangles[i]
+            let ta = if t.a == b { a } else { t.a }
+            let tb = if t.b == b { a } else { t.b }
+            let tc = if t.c == b { a } else { t.c }
+            if ta == tb || tb == tc || tc == ta {
+                continue
+            }
+            let pa = current.positions[ta.to_u64()]
+            let pb = current.positions[tb.to_u64()]
+            let pc = current.positions[tc.to_u64()]
+            if pb.sub(pa).cross(pc.sub(pa)).length() <= 1e-12 {
+                continue
+            }
+            let _ = triangles.push(move Triangle { a: ta, b: tb, c: tc })
+        }
+        if triangles.is_empty() {
+            break
+        }
+        current.triangles = triangles
+    }
+    let out = compact_decimated(current)
+    out.validate()?
+    out
+}
+
+@derive(Copy) struct ModelVertex {
+    world: Vec3
+    uv: Vec3
+}
+
+fn model_clip(poly: Vec<ModelVertex>, distances: Vec<f64>, positive: bool) -> Vec<ModelVertex> {
+    let out = Vec.new<ModelVertex>()
+    if poly.is_empty() {
+        return out
+    }
+    for i in 0..poly.len() {
+        let j = (i + 1u64) % poly.len()
+        let a_inside = if positive { distances[i] >= 0.0 } else { distances[i] <= 0.0 }
+        let b_inside = if positive { distances[j] >= 0.0 } else { distances[j] <= 0.0 }
+        if a_inside {
+            let _ = out.push(poly[i])
+        }
+        if a_inside != b_inside {
+            let denominator = distances[i] - distances[j]
+            let t = if std.f64.abs(denominator) > 1e-15 { distances[i] / denominator } else { 0.0 }
+            let _ = out.push(ModelVertex {
+                world: poly[i].world.add(poly[j].world.sub(poly[i].world).scale(t)),
+                uv: poly[i].uv.add(poly[j].uv.sub(poly[i].uv).scale(t)),
+            })
+        }
+    }
+    out
+}
+
+fn model_append_poly(mut out: IndexedMesh, poly: Vec<ModelVertex>) -> () {
+    if poly.len() < 3 {
+        return
+    }
+    for i in 1..poly.len() - 1 {
+        let vertices = [poly[0], poly[i], poly[i + 1]]
+        let pa = vertices[0].world
+        let pb = vertices[1].world
+        let pc = vertices[2].world
+        if pb.sub(pa).cross(pc.sub(pa)).length() <= 1e-12 {
+            continue
+        }
+        let a = out.positions.len().to_u32()
+        let _ = out.positions.push(move pa)
+        let _ = out.uvs.push(move vertices[0].uv)
+        let _ = out.positions.push(move pb)
+        let _ = out.uvs.push(move vertices[1].uv)
+        let _ = out.positions.push(move pc)
+        let _ = out.uvs.push(move vertices[2].uv)
+        let _ = out.triangles.push(move Triangle { a, b: a + 1u32, c: a + 2u32 })
+    }
+}
+
+pub fn knife(m: IndexedMesh, point: Vec3, normal: Vec3) -> IndexedMesh fails { MeshError, ModelError } {
+    m.validate()?
+    if !point.is_finite() || !normal.is_finite() || normal.length() <= 1e-12 {
+        fail model_invalid("knife requires a finite point and a non-zero finite normal")
+    }
+    guard_budget(m.triangles.len() * 4)?
+    let direction = normal.normalized()
+    let out = IndexedMesh.empty()
+    out.material_id = m.material_id
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let indices = [t.a, t.b, t.c]
+        let poly = Vec.new<ModelVertex>()
+        let distances = Vec.new<f64>()
+        for index in indices {
+            let at = index.to_u64()
+            let world = m.positions[at]
+            let _ = poly.push(ModelVertex { world, uv: model_uv(m, index) })
+            let _ = distances.push(world.sub(point).dot(direction))
+        }
+        model_append_poly(mut out, model_clip(poly.clone(), distances.clone(), true))
+        model_append_poly(mut out, model_clip(poly, distances, false))
+    }
+    out.recompute_normals()
+    out.validate()?
+    out
+}
+
+pub fn loop_cut(m: IndexedMesh, axis: str, offset: f64) -> IndexedMesh fails { MeshError, ModelError } {
+    if !std.f64.is_finite(offset) || offset <= 0.0 || offset >= 1.0 {
+        fail model_invalid("loopcut offset must be between 0 and 1")
+    }
+    let bounds = m.aabb()
+    let center = bounds.min.add(bounds.max).scale(0.5)
+    let point = center
+    let normal = if axis == "x" {
+        point.x = bounds.min.x + (bounds.max.x - bounds.min.x) * offset
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    } else if axis == "y" {
+        point.y = bounds.min.y + (bounds.max.y - bounds.min.y) * offset
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    } else if axis == "z" {
+        point.z = bounds.min.z + (bounds.max.z - bounds.min.z) * offset
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    } else {
+        fail model_invalid("loopcut axis must be x, y or z")
+    }
+    knife(m, point, normal)?
+}
+
+pub fn parse_model_points(text: str) -> Vec<Vec3> fails { ModelError } {
+    let points = Vec.new<Vec3>()
+    let parts = text.split(";")
+    for part in parts {
+        let values = part.trim().split(",")
+        if values.len() != 3 {
+            fail model_invalid("points must use x,y,z;x,y,z;...")
+        }
+        let x = std.num.parse_f64(values[0].trim()) ?? { fail model_invalid("point x must be a number") }
+        let y = std.num.parse_f64(values[1].trim()) ?? { fail model_invalid("point y must be a number") }
+        let z = std.num.parse_f64(values[2].trim()) ?? { fail model_invalid("point z must be a number") }
+        let point = Vec3 { x, y, z }
+        if !point.is_finite() {
+            fail model_invalid("curve points must be finite")
+        }
+        let _ = points.push(move point)
+    }
+    if points.len() < 2 {
+        fail model_invalid("curve requires at least two points")
+    }
+    points
+}
+
+fn model_outward(move m: IndexedMesh) -> IndexedMesh {
+    let volume: f64 = 0.0
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let a = m.positions[t.a.to_u64()]
+        let b = m.positions[t.b.to_u64()]
+        let c = m.positions[t.c.to_u64()]
+        volume += a.dot(b.cross(c)) / 6.0
+    }
+    if volume < 0.0 {
+        for i in 0..m.triangles.len() {
+            let t = m.triangles[i]
+            m.triangles[i] = Triangle { a: t.a, b: t.c, c: t.b }
+        }
+    }
+    m.recompute_normals()
+    m
+}
+
+fn curve_frame(tangent: Vec3) -> (Vec3, Vec3) {
+    let direction = unit_or_up(tangent)
+    let helper = if std.f64.abs(direction.y) < 0.9 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+    let u = direction.cross(helper).normalized()
+    let v = direction.cross(u).normalized()
+    (u, v)
+}
+
+pub fn curve_mesh(points: Vec<Vec3>, radius: f64, segments: u32) -> IndexedMesh fails { MeshError, ModelError } {
+    if points.len() < 2 || !std.f64.is_finite(radius) || radius <= 0.0 || segments < 3u32 {
+        fail model_invalid("curve requires two points, a positive radius and at least 3 segments")
+    }
+    guard_budget((points.len() - 1u64) * segments.to_u64() * 4 + segments.to_u64() * 2)?
+    let out = IndexedMesh.empty()
+    for i in 0..points.len() {
+        let before = if i == 0 { points[0] } else { points[i - 1u64] }
+        let after = if i + 1u64 == points.len() { points[i] } else { points[i + 1u64] }
+        let tangent = after.sub(before)
+        if tangent.length() <= 1e-12 {
+            fail model_invalid("curve consecutive points must differ")
+        }
+        let frame = curve_frame(tangent)
+        for seg in 0..segments {
+            let angle = std.f64.TAU * seg.to_f64() / segments.to_f64()
+            let offset = frame.0.scale(radius * std.f64.cos(angle)).add(frame.1.scale(radius * std.f64.sin(angle)))
+            let _ = out.positions.push(move points[i].add(offset))
+            let _ = out.uvs.push(move Vec3 { x: seg.to_f64() / segments.to_f64(), y: i.to_f64() / (points.len() - 1u64).to_f64(), z: 0.0 })
+        }
+    }
+    for i in 0..points.len() - 1u64 {
+        for seg in 0..segments {
+            let next = (seg + 1u32) % segments
+            let a = (i * segments.to_u64() + seg.to_u64()).to_u32()
+            let b = (i * segments.to_u64() + next.to_u64()).to_u32()
+            let c = ((i + 1u64) * segments.to_u64() + next.to_u64()).to_u32()
+            let d = ((i + 1u64) * segments.to_u64() + seg.to_u64()).to_u32()
+            let _ = out.triangles.push(move Triangle { a, b, c })
+            let _ = out.triangles.push(move Triangle { a, b: c, c: d })
+        }
+    }
+    let first_center = out.positions.len().to_u32()
+    let _ = out.positions.push(move points[0])
+    let _ = out.uvs.push(move Vec3 { x: 0.5, y: 0.0, z: 0.0 })
+    let last_center = out.positions.len().to_u32()
+    let _ = out.positions.push(move points[points.len() - 1u64])
+    let _ = out.uvs.push(move Vec3 { x: 0.5, y: 1.0, z: 0.0 })
+    for seg in 0..segments {
+        let next = (seg + 1u32) % segments
+        let last_ring = (points.len() - 1u64) * segments.to_u64()
+        let _ = out.triangles.push(move Triangle { a: first_center, b: next, c: seg })
+        let _ = out.triangles.push(move Triangle { a: last_center, b: (last_ring + seg.to_u64()).to_u32(), c: (last_ring + next.to_u64()).to_u32() })
+    }
+    let result = model_outward(move out)
+    result.validate()?
+    result
+}
+
+fn model_glyph(code: u8) -> [u8; 7] {
+    match code {
+        65u8 => [14, 17, 17, 31, 17, 17, 17],
+        66u8 => [30, 17, 17, 30, 17, 17, 30],
+        67u8 => [14, 17, 16, 16, 16, 17, 14],
+        68u8 => [30, 17, 17, 17, 17, 17, 30],
+        69u8 => [31, 16, 16, 30, 16, 16, 31],
+        70u8 => [31, 16, 16, 30, 16, 16, 16],
+        71u8 => [14, 17, 16, 23, 17, 17, 15],
+        72u8 => [17, 17, 17, 31, 17, 17, 17],
+        73u8 => [14, 4, 4, 4, 4, 4, 14],
+        74u8 => [7, 2, 2, 2, 2, 18, 12],
+        75u8 => [17, 18, 20, 24, 20, 18, 17],
+        76u8 => [16, 16, 16, 16, 16, 16, 31],
+        77u8 => [17, 27, 21, 21, 17, 17, 17],
+        78u8 => [17, 25, 21, 19, 17, 17, 17],
+        79u8 => [14, 17, 17, 17, 17, 17, 14],
+        80u8 => [30, 17, 17, 30, 16, 16, 16],
+        81u8 => [14, 17, 17, 17, 21, 18, 13],
+        82u8 => [30, 17, 17, 30, 20, 18, 17],
+        83u8 => [15, 16, 16, 14, 1, 1, 30],
+        84u8 => [31, 4, 4, 4, 4, 4, 4],
+        85u8 => [17, 17, 17, 17, 17, 17, 14],
+        86u8 => [17, 17, 17, 17, 17, 10, 4],
+        87u8 => [17, 17, 17, 21, 21, 21, 10],
+        88u8 => [17, 17, 10, 4, 10, 17, 17],
+        89u8 => [17, 17, 10, 4, 4, 4, 4],
+        90u8 => [31, 1, 2, 4, 8, 16, 31],
+        48u8 => [14, 17, 19, 21, 25, 17, 14],
+        49u8 => [4, 12, 4, 4, 4, 4, 14],
+        50u8 => [14, 17, 1, 2, 4, 8, 31],
+        51u8 => [30, 1, 1, 14, 1, 1, 30],
+        52u8 => [2, 6, 10, 18, 31, 2, 2],
+        53u8 => [31, 16, 16, 30, 1, 1, 30],
+        54u8 => [14, 16, 16, 30, 17, 17, 14],
+        55u8 => [31, 1, 2, 4, 8, 8, 8],
+        56u8 => [14, 17, 17, 14, 17, 17, 14],
+        57u8 => [14, 17, 17, 15, 1, 1, 14],
+        45u8 => [0, 0, 0, 31, 0, 0, 0],
+        46u8 => [0, 0, 0, 0, 0, 12, 12],
+        95u8 => [0, 0, 0, 0, 0, 0, 31],
+        _ => [0, 0, 0, 0, 0, 0, 0],
+    }
+}
+
+fn model_glyph_supported(code: u8) -> bool {
+    code == 32u8 || code == 45u8 || code == 46u8 || code == 95u8 || (code >= 48u8 && code <= 57u8) || (code >= 65u8 && code <= 90u8)
+}
+
+fn model_append_mesh(mut out: IndexedMesh, source: IndexedMesh) -> () {
+    let offset = out.positions.len().to_u32()
+    for i in 0..source.positions.len() {
+        let _ = out.positions.push(move source.positions[i])
+        let _ = out.uvs.push(move model_uv(source, i.to_u32()))
+    }
+    for i in 0..source.triangles.len() {
+        let t = source.triangles[i]
+        let _ = out.triangles.push(move Triangle { a: t.a + offset, b: t.b + offset, c: t.c + offset })
+    }
+}
+
+pub fn text_mesh(text: str, size: f64, depth: f64) -> IndexedMesh fails { MeshError, ModelError } {
+    if text.is_empty() || text.len() > 64u64 || !std.f64.is_finite(size) || size <= 0.0 || !std.f64.is_finite(depth) || depth <= 0.0 {
+        fail model_invalid("text requires 1..64 bytes and positive finite size and depth")
+    }
+    let pixels: u64 = 0
+    for i in 0..text.len() {
+        let raw = text.byte(i)
+        let code = if raw >= 97u8 && raw <= 122u8 { raw - 32u8 } else { raw }
+        if !model_glyph_supported(code) {
+            fail model_invalid("text supports A-Z, a-z, 0-9, space, dash, dot and underscore")
+        }
+        if code == 32u8 {
+            continue
+        }
+        let rows = model_glyph(code)
+        for row in rows {
+            for col in 0..5u64 {
+                if row & [16u8, 8u8, 4u8, 2u8, 1u8][col] != 0u8 {
+                    pixels += 1u64
+                }
+            }
+        }
+    }
+    guard_budget(pixels * 12u64)?
+    let out = IndexedMesh.empty()
+    let cell = size / 7.0
+    let total_width = text.len().to_f64() * 6.0 * cell
+    for i in 0..text.len() {
+        let raw = text.byte(i)
+        let code = if raw >= 97u8 && raw <= 122u8 { raw - 32u8 } else { raw }
+        if code == 32u8 {
+            continue
+        }
+        let rows = model_glyph(code)
+        for row in 0..7u64 {
+            for col in 0..5u64 {
+                if rows[row] & [16u8, 8u8, 4u8, 2u8, 1u8][col] != 0u8 {
+                    let x = (i.to_f64() * 6.0 + col.to_f64()) * cell - total_width * 0.5
+                    let y = (3.0 - row.to_f64()) * cell
+                    let glyph = cube(1.0)?
+                    let placed = transform(glyph, Vec3 { x, y, z: 0.0 }, zero_vec(), Vec3 { x: cell * 0.9, y: cell * 0.9, z: depth })
+                    model_append_mesh(mut out, placed)
+                }
+            }
+        }
+    }
+    out.recompute_normals()
+    out.validate()?
+    out
+}
+
+pub struct Metaball {
+    pub center: Vec3
+    pub radius: f64
+}
+
+pub fn parse_metaballs(text: str) -> Vec<Metaball> fails { ModelError } {
+    let balls = Vec.new<Metaball>()
+    let parts = text.split(";")
+    for part in parts {
+        let values = part.trim().split(",")
+        if values.len() != 4 {
+            fail model_invalid("balls must use x,y,z,radius;...")
+        }
+        let x = std.num.parse_f64(values[0].trim()) ?? { fail model_invalid("metaball x must be a number") }
+        let y = std.num.parse_f64(values[1].trim()) ?? { fail model_invalid("metaball y must be a number") }
+        let z = std.num.parse_f64(values[2].trim()) ?? { fail model_invalid("metaball z must be a number") }
+        let radius = std.num.parse_f64(values[3].trim()) ?? { fail model_invalid("metaball radius must be a number") }
+        let center = Vec3 { x, y, z }
+        if !center.is_finite() || !std.f64.is_finite(radius) || radius <= 0.0 {
+            fail model_invalid("metaball centers must be finite and radii positive")
+        }
+        let _ = balls.push(move Metaball { center, radius })
+    }
+    if balls.is_empty() || balls.len() > 64u64 {
+        fail model_invalid("metaball requires 1..64 balls")
+    }
+    balls
+}
+
+fn metaball_field(balls: Vec<Metaball>, origin: Vec3, direction: Vec3, distance: f64) -> f64 {
+    let point = origin.add(direction.scale(distance))
+    let value: f64 = 0.0
+    for i in 0..balls.len() {
+        let delta = point.sub(balls[i].center)
+        let squared = delta.dot(delta)
+        if squared <= 1e-20 {
+            return 1e20
+        }
+        value += balls[i].radius * balls[i].radius / squared
+    }
+    value
+}
+
+fn metaball_distance(balls: Vec<Metaball>, origin: Vec3, direction: Vec3, iterations: u32) -> f64 {
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    for i in 0..balls.len() {
+        high = std.f64.max(high, origin.sub(balls[i].center).length() + balls[i].radius * 2.0 + 1.0)
+    }
+    for _ in 0..iterations {
+        let mid = (low + high) * 0.5
+        if metaball_field(balls, origin, direction, mid) > 1.0 {
+            low = mid
+        } else {
+            high = mid
+        }
+    }
+    (low + high) * 0.5
+}
+
+pub fn metaball_mesh(balls: Vec<Metaball>, segments: u32, rings: u32, iterations: u32) -> IndexedMesh fails { MeshError, ModelError } {
+    if balls.is_empty() || segments < 3u32 || rings < 2u32 || iterations < 4u32 || iterations > 64u32 {
+        fail model_invalid("metaball requires balls, segments >= 3, rings >= 2 and resolution 4..64")
+    }
+    guard_budget(segments.to_u64() * rings.to_u64() * 2)?
+    let origin = balls[0].center
+    let out = IndexedMesh.empty()
+    let top = metaball_distance(balls, origin, Vec3 { x: 0.0, y: 1.0, z: 0.0 }, iterations)
+    let _ = out.positions.push(move origin.add(Vec3 { x: 0.0, y: top, z: 0.0 }))
+    let _ = out.uvs.push(move Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let bottom = metaball_distance(balls, origin, Vec3 { x: 0.0, y: -1.0, z: 0.0 }, iterations)
+    let _ = out.positions.push(move origin.add(Vec3 { x: 0.0, y: -bottom, z: 0.0 }))
+    let _ = out.uvs.push(move Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    for ring in 1..rings {
+        let band = sphere_ring(1.0, rings, ring)
+        for seg in 0..segments {
+            let radial = ring_point(band.0, seg, segments)
+            let direction = Vec3 { x: radial.x, y: band.1, z: radial.z }.normalized()
+            let distance = metaball_distance(balls, origin, direction, iterations)
+            let _ = out.positions.push(move origin.add(direction.scale(distance)))
+            let _ = out.uvs.push(move Vec3 { x: seg.to_f64() / segments.to_f64(), y: (rings.to_f64() - ring.to_f64()) / rings.to_f64(), z: 0.0 })
+        }
+    }
+    for seg in 0..segments {
+        push_tri(mut out, 0, sphere_index(segments, rings, 1, seg + 1u32), sphere_index(segments, rings, 1, seg))
+    }
+    for ring in 1..rings - 1u32 {
+        for seg in 0..segments {
+            let top0 = sphere_index(segments, rings, ring, seg)
+            let top1 = sphere_index(segments, rings, ring, seg + 1u32)
+            let bot0 = sphere_index(segments, rings, ring + 1u32, seg)
+            let bot1 = sphere_index(segments, rings, ring + 1u32, seg + 1u32)
+            let _ = out.triangles.push(move Triangle { a: top0, b: top1, c: bot0 })
+            let _ = out.triangles.push(move Triangle { a: top1, b: bot1, c: bot0 })
+        }
+    }
+    for seg in 0..segments {
+        push_tri(mut out, 1, sphere_index(segments, rings, rings - 1u32, seg), sphere_index(segments, rings, rings - 1u32, seg + 1u32))
+    }
+    let result = model_outward(move out)
+    result.validate()?
+    result
+}

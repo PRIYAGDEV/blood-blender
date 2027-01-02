@@ -1,0 +1,198 @@
+namespace blender
+
+fn bloom_test_options(threshold: f64, radius: f64, intensity: f64) -> RenderOptions {
+    let options = legacy_options(false, 1u32)
+    options.bloom_threshold = threshold
+    options.bloom_radius = radius
+    options.bloom_intensity = intensity
+    options
+}
+
+fn bloom_test_pixels(width: u64, height: u64) -> Vec<u8> {
+    let pixels = Vec.filled<u8>(width * height * 4, 255u8)
+    for i in 0..width * height {
+        pixels[i * 4] = 10u8
+        pixels[i * 4 + 1] = 20u8
+        pixels[i * 4 + 2] = 30u8
+        pixels[i * 4 + 3] = 173u8
+    }
+    let center = (height / 2) * width + width / 2
+    pixels[center * 4] = 255u8
+    pixels[center * 4 + 1] = 255u8
+    pixels[center * 4 + 2] = 255u8
+    pixels
+}
+
+fn bloom_test_transform(x: f64, y: f64, z: f64) -> Transform {
+    Transform {
+        pos: Vec3 { x, y, z }
+        rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    }
+}
+
+fn bloom_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add_material(Material {
+        name: "glow"
+        base_color: "#ffffff"
+        metallic: 0.0
+        roughness: 0.4
+        emission: 4.0
+        alpha: 1.0
+    })?
+    s.add(Node {
+        name: "glow"
+        parent: .None
+        transform: bloom_test_transform(0.0, 0.0, 0.0)
+        mesh: sphere(1.0, 12u32, 6u32)?
+        material: .Some("glow")
+    })?
+    s.add(Node {
+        name: "ground"
+        parent: .None
+        transform: bloom_test_transform(0.0, -1.2, 0.0)
+        mesh: plane(8.0, 1u32)?
+        material: .None
+    })?
+    s
+}
+
+fn bloom_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "bloom default is disabled and preserves pixels exactly" {
+    let options = default_render_options()
+    assert options.bloom_threshold == 0.85
+    assert options.bloom_radius == 4.0
+    assert options.bloom_intensity == 0.0
+    let pixels = bloom_test_pixels(7, 1)
+    assert apply_bloom(pixels.clone(), 7u32, 1u32, options) == pixels
+    let high_threshold = bloom_test_options(1.0, 4.0, 4.0)
+    assert apply_bloom(pixels.clone(), 7u32, 1u32, high_threshold) == pixels
+}
+
+test "bloom threshold radius and intensity control deterministic glare spread" {
+    let pixels = bloom_test_pixels(7, 1)
+    let near = apply_bloom(pixels.clone(), 7u32, 1u32, bloom_test_options(0.5, 1.0, 1.0))
+    let wide = apply_bloom(pixels.clone(), 7u32, 1u32, bloom_test_options(0.5, 2.0, 1.0))
+    assert near[2 * 4] > pixels[2 * 4]
+    assert near[1 * 4] == pixels[1 * 4]
+    assert wide[1 * 4] > pixels[1 * 4]
+    let low = apply_bloom(pixels.clone(), 7u32, 1u32, bloom_test_options(0.5, 2.0, 0.5))
+    let high = apply_bloom(pixels.clone(), 7u32, 1u32, bloom_test_options(0.5, 2.0, 1.5))
+    assert high[1 * 4] > low[1 * 4]
+    let repeated = apply_bloom(pixels.clone(), 7u32, 1u32, bloom_test_options(0.5, 2.0, 1.5))
+    assert high == repeated
+    for i in 0..7 {
+        assert high[i * 4 + 3] == 173u8
+    }
+}
+
+test "bloom validation names every invalid range" {
+    let threshold: Option<()> = try { check_bloom_values(-0.01, 4.0, 1.0)? }
+    assert threshold.is_none()
+    let radius: Option<()> = try { check_bloom_values(0.5, 33.0, 1.0)? }
+    assert radius.is_none()
+    let intensity: Option<()> = try { check_bloom_values(0.5, 4.0, 4.1)? }
+    assert intensity.is_none()
+    let options = bloom_test_options(0.5, 4.0, -1.0)
+    let rendered: Option<()> = try { check_render_options(options)? }
+    assert rendered.is_none()
+}
+
+test "orthographic bloom is exactly a post-resolve post-tone-map composite" {
+    let s = bloom_test_scene()?
+    let plain_options = bloom_test_options(0.5, 2.0, 0.0)
+    let bloom_options = bloom_test_options(0.5, 2.0, 1.5)
+    let plain = render_with_options(s.clone(), .Iso, 64u32, 64u32, plain_options)?
+    let expected = apply_bloom(plain.pixels.clone(), 64u32, 64u32, bloom_options)
+    let actual = render_with_options(s.clone(), .Iso, 64u32, 64u32, bloom_options)?
+    assert actual.pixels == expected
+    assert actual.pixels != plain.pixels
+    let repeated = render_with_options(s.clone(), .Iso, 64u32, 64u32, bloom_options)?
+    assert actual.pixels == repeated.pixels
+    let first_png = render_png_with_options(s.clone(), .Iso, 64u32, 64u32, bloom_options)?
+    let second_png = render_png_with_options(s.clone(), .Iso, 64u32, 64u32, bloom_options)?
+    assert first_png == second_png
+}
+
+test "perspective bloom is deterministic and changes the final image" {
+    let s = bloom_test_scene()?
+    let camera = perspective_camera(
+        Vec3 { x: 4.0, y: 3.0, z: 4.0 }
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        Option<f64>.Some(45.0)
+        Option<f64>.None
+        0.0
+        DEFAULT_NEAR
+        DEFAULT_FAR
+        64u32
+        64u32
+    )?
+    let plain = render_perspective(s.clone(), camera, 64u32, 64u32, bloom_test_options(0.5, 2.0, 0.0))?
+    let bloomed = render_perspective(s.clone(), camera, 64u32, 64u32, bloom_test_options(0.5, 2.0, 1.5))?
+    let repeated = render_perspective(s.clone(), camera, 64u32, 64u32, bloom_test_options(0.5, 2.0, 1.5))?
+    assert bloomed.pixels != plain.pixels
+    assert bloomed.pixels == repeated.pixels
+}
+
+test "bloom CLI options parse strictly and report invalid values" {
+    let parsed = cli_render_options(cli_options_of(["--bloom_threshold", "0.4", "--bloom_radius", "6", "--bloom_intensity", "1.25"]), Option<SceneSettings>.None)
+    assert parsed.is_some()
+    let options = parsed ?? default_render_options()
+    assert options.bloom_threshold == 0.4
+    assert options.bloom_radius == 6.0
+    assert options.bloom_intensity == 1.25
+    assert cli_render_options(cli_options_of(["--bloom_threshold", "1.1"]), Option<SceneSettings>.None).is_none()
+    assert cli_render_options(cli_options_of(["--bloom_radius", "-1"]), Option<SceneSettings>.None).is_none()
+    assert cli_render_options(cli_options_of(["--bloom_intensity", "nan"]), Option<SceneSettings>.None).is_none()
+}
+
+test "bloom scene settings round trip with schema v6 and legacy defaults" {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.settings.bloom_threshold = 0.45
+    s.settings.bloom_radius = 7.0
+    s.settings.bloom_intensity = 1.75
+    let encoded = scene_to_json(s)
+    assert encoded.contains("\"schema_version\":10")
+    assert encoded.contains("\"bloom_threshold\":0.45")
+    assert encoded.contains("\"bloom_radius\":7")
+    assert encoded.contains("\"bloom_intensity\":1.75")
+    let restored = scene_from_json(encoded)?
+    assert restored.settings.bloom_threshold == 0.45
+    assert restored.settings.bloom_radius == 7.0
+    assert restored.settings.bloom_intensity == 1.75
+    assert scene_to_json(restored) == encoded
+    let legacy = scene_from_json("{\"schema_version\":5,\"max_tris\":1000,\"units\":\"m\",\"nodes\":[]}")?
+    assert legacy.settings.bloom_intensity == 0.0
+    assert legacy.settings.bloom_threshold == 0.85
+}
+
+test "bloom RPC uses stored settings overrides and repeatable PNG bytes" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(bloom_test_rpc("1", "create_scene", r##"{"settings":{"bloom_threshold":0.4,"bloom_radius":3,"bloom_intensity":1.25},"materials":[{"name":"glow","base_color":"#ffffff","emission":4}],"objects":[{"name":"glow","kind":"sphere","material":"glow"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let stored = scene_from_json(std.sys.Fs.read_text("scene.json")?)?
+        assert stored.settings.bloom_intensity == 1.25
+        let before = std.sys.Fs.read_text("scene.json")?
+        let request = bloom_test_rpc("2", "render", "{\"out\":\"bloom.png\",\"width\":32,\"height\":32,\"ssaa\":1}")
+        let first = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        assert first.contains("\"bloom_intensity\":1.25")
+        let first_png = std.sys.Fs.read("bloom.png")?
+        let second = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert second.contains("\"ok\":true")
+        assert first_png == std.sys.Fs.read("bloom.png")?
+        assert std.sys.Fs.read_text("scene.json")? == before
+        let overridden = handle_line(bloom_test_rpc("3", "render", "{\"out\":\"plain.png\",\"width\":32,\"height\":32,\"ssaa\":1,\"bloom_intensity\":0}"), ".", DEFAULT_MAX_TRIS)
+        assert overridden.contains("\"bloom_intensity\":0")
+        assert first_png != std.sys.Fs.read("plain.png")?
+        let invalid = handle_line(bloom_test_rpc("4", "render", "{\"bloom_intensity\":5}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert invalid.contains("\"code\":\"invalid_params\"")
+        assert std.sys.Fs.read_text("scene.json")? == before
+    }
+}

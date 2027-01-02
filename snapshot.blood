@@ -50,6 +50,34 @@ struct SnapshotKeyframe {
 }
 
 @derive(std.Json)
+struct SnapshotBone {
+    name: str
+    parent: Option<str> = .None
+    head: SnapshotVec3
+    tail: SnapshotVec3
+}
+
+@derive(std.Json)
+struct SnapshotSkinWeight {
+    vertex: u32
+    bone: str
+    weight: f64
+}
+
+@derive(std.Json)
+struct SnapshotBonePose {
+    name: str
+    rot_deg: SnapshotVec3
+    pos: SnapshotVec3
+}
+
+@derive(std.Json)
+struct SnapshotPoseKeyframe {
+    frame: u64
+    poses: Vec<SnapshotBonePose> = []
+}
+
+@derive(std.Json)
 struct SnapshotNode {
     name: str
     parent: Option<str>
@@ -60,6 +88,20 @@ struct SnapshotNode {
     easing: str = "linear"
     loop_mode: str = "once"
     emission_scale: f64 = 1.0
+    bones: Vec<SnapshotBone> = []
+    skin: Vec<SnapshotSkinWeight> = []
+    pose_keyframes: Vec<SnapshotPoseKeyframe> = []
+}
+
+@derive(std.Json)
+struct SnapshotTexture {
+    image: Option<str> = .None
+    normal_image: Option<str> = .None
+    bump_image: Option<str> = .None
+    repeat: SnapshotVec3
+    offset: SnapshotVec3
+    normal_strength: f64 = 1.0
+    bump_strength: f64 = 1.0
 }
 
 @derive(std.Json)
@@ -70,6 +112,10 @@ struct SnapshotMaterial {
     roughness: f64
     emission: f64
     alpha: f64
+    transmission: f64 = 0.0
+    ior: f64 = DEFAULT_IOR
+    thickness: f64 = DEFAULT_THICKNESS
+    texture: Option<SnapshotTexture> = .None
 }
 
 @derive(std.Json)
@@ -110,6 +156,46 @@ struct SnapshotSettings {
     roll_deg: Option<f64> = .None
     near: Option<f64> = .None
     far: Option<f64> = .None
+    bloom_threshold: Option<f64> = .None
+    bloom_radius: Option<f64> = .None
+    bloom_intensity: Option<f64> = .None
+}
+
+@derive(std.Json)
+struct SnapshotParticle {
+    name: str
+    kind: str
+    target: Option<str> = .None
+    origin: SnapshotVec3
+    extent: SnapshotVec3
+    count: u64
+    lifetime: u64
+    velocity: SnapshotVec3
+    gravity: bool = true
+    size_min: f64 = 0.05
+    size_max: f64 = 0.05
+    materials: Vec<str> = []
+    seed: u64 = 1
+}
+
+@derive(std.Json)
+struct SnapshotRigidBody {
+    node: str
+    mass: f64
+    velocity: SnapshotVec3
+    angular_velocity: SnapshotVec3
+    gravity: bool = true
+    restitution: f64 = 0.2
+    fixed: bool = false
+}
+
+@derive(std.Json)
+struct SnapshotCloth {
+    node: str
+    pinned: Vec<u32> = []
+    gravity: bool = true
+    damping: f64 = 0.98
+    stiffness: f64 = 0.5
 }
 
 @derive(std.Json)
@@ -122,6 +208,9 @@ struct SnapshotDocument {
     lights: Vec<SnapshotLight> = []
     camera: Option<SnapshotCamera> = .None
     settings: Option<SnapshotSettings> = .None
+    particles: Vec<SnapshotParticle> = []
+    bodies: Vec<SnapshotRigidBody> = []
+    cloth: Vec<SnapshotCloth> = []
 }
 
 fn malformed_snapshot() -> SceneError {
@@ -237,7 +326,24 @@ fn push_json_material(move out: str, m: Material) -> str {
     let roughness = format_f64(m.roughness)
     let emission = format_f64(m.emission)
     let alpha = format_f64(m.alpha)
-    out.push(",\"metallic\":$metallic,\"roughness\":$roughness,\"emission\":$emission,\"alpha\":$alpha}")
+    out.push(",\"metallic\":$metallic,\"roughness\":$roughness,\"emission\":$emission,\"alpha\":$alpha")
+    if m.transmission != 0.0 {
+        let transmission = format_f64(m.transmission)
+        out.push(",\"transmission\":$transmission")
+    }
+    if m.ior != DEFAULT_IOR {
+        let ior = format_f64(m.ior)
+        out.push(",\"ior\":$ior")
+    }
+    if m.thickness != DEFAULT_THICKNESS {
+        let thickness = format_f64(m.thickness)
+        out.push(",\"thickness\":$thickness")
+    }
+    if m.texture is .Some(mapping) {
+        out.push(",\"texture\":")
+        out.push(texture_to_json(mapping))
+    }
+    out.push("}")
     out
 }
 
@@ -316,6 +422,18 @@ pub fn node_to_json(node: Node) -> str {
         let emission_scale = format_f64(node.emission_scale)
         out.push(",\"emission_scale\":$emission_scale")
     }
+    if !node.bones.is_empty() {
+        out.push(",\"bones\":")
+        out.push(rig_bones_to_json(node.bones))
+    }
+    if !node.skin.is_empty() {
+        out.push(",\"skin\":")
+        out.push(rig_skin_to_json(node.skin))
+    }
+    if !node.pose_keyframes.is_empty() {
+        out.push(",\"pose_keyframes\":")
+        out.push(rig_poses_to_json(node.pose_keyframes))
+    }
     out.push("}")
     out
 }
@@ -346,6 +464,18 @@ pub fn scene_to_json(s: Scene) -> str {
     out.push(camera_to_json(s.camera))
     out.push(",\"settings\":")
     out.push(settings_to_json(s.settings))
+    if !s.particles.is_empty() {
+        out.push(",\"particles\":")
+        out.push(particles_to_json(s.particles))
+    }
+    if !s.bodies.is_empty() {
+        out.push(",\"bodies\":")
+        out.push(physics_bodies_to_json(s.bodies))
+    }
+    if !s.cloth.is_empty() {
+        out.push(",\"cloth\":")
+        out.push(physics_cloth_to_json(s.cloth))
+    }
     out.push(",\"nodes\":[")
     for i in 0..s.nodes.len() {
         if i > 0 {
@@ -402,6 +532,34 @@ fn snapshot_keyframes_from_json(move keys: Vec<SnapshotKeyframe>) -> Vec<Keyfram
     out
 }
 
+fn snapshot_bones_from_json(move bones: Vec<SnapshotBone>) -> Vec<Bone> {
+    let out = Vec.new<Bone>()
+    for bone in move bones {
+        let _ = out.push(Bone { name: bone.name, parent: bone.parent, head: snapshot_vec(bone.head), tail: snapshot_vec(bone.tail) })
+    }
+    out
+}
+
+fn snapshot_skin_from_json(move skin: Vec<SnapshotSkinWeight>) -> Vec<SkinWeight> {
+    let out = Vec.new<SkinWeight>()
+    for influence in move skin {
+        let _ = out.push(SkinWeight { vertex: influence.vertex, bone: influence.bone, weight: influence.weight })
+    }
+    out
+}
+
+fn snapshot_poses_from_json(move keys: Vec<SnapshotPoseKeyframe>) -> Vec<PoseKeyframe> {
+    let out = Vec.new<PoseKeyframe>()
+    for key in move keys {
+        let poses = Vec.new<BonePose>()
+        for pose in move key.poses {
+            let _ = poses.push(BonePose { name: pose.name, rot_deg: snapshot_vec(pose.rot_deg), pos: snapshot_vec(pose.pos) })
+        }
+        let _ = out.push(PoseKeyframe { frame: key.frame, poses })
+    }
+    out
+}
+
 fn snapshot_node_from_json(move n: SnapshotNode) -> Node {
     Node {
         name: n.name
@@ -413,7 +571,22 @@ fn snapshot_node_from_json(move n: SnapshotNode) -> Node {
         easing: n.easing
         loop_mode: n.loop_mode
         emission_scale: n.emission_scale
+        bones: snapshot_bones_from_json(n.bones)
+        skin: snapshot_skin_from_json(n.skin)
+        pose_keyframes: snapshot_poses_from_json(n.pose_keyframes)
     }
+}
+
+fn snapshot_texture_from_json(move texture: SnapshotTexture) -> TextureMapping {
+    let mapping = default_texture_mapping()
+    mapping.image = texture.image
+    mapping.normal_image = texture.normal_image
+    mapping.bump_image = texture.bump_image
+    mapping.repeat = snapshot_vec(texture.repeat)
+    mapping.offset = snapshot_vec(texture.offset)
+    mapping.normal_strength = texture.normal_strength
+    mapping.bump_strength = texture.bump_strength
+    mapping
 }
 
 fn snapshot_material_from_json(move m: SnapshotMaterial) -> Material {
@@ -424,6 +597,14 @@ fn snapshot_material_from_json(move m: SnapshotMaterial) -> Material {
         roughness: m.roughness
         emission: m.emission
         alpha: m.alpha
+        transmission: m.transmission
+        ior: m.ior
+        thickness: m.thickness
+        texture: if m.texture is .Some(texture) {
+            .Some(snapshot_texture_from_json(move texture))
+        } else {
+            .None
+        }
     }
 }
 
@@ -436,6 +617,24 @@ fn snapshot_light_from_json(move light: SnapshotLight) -> Light {
         color: light.color
         energy: light.energy
         shadows: light.shadows
+    }
+}
+
+fn snapshot_particle_from_json(move particle: SnapshotParticle) -> ParticleEmitter {
+    ParticleEmitter {
+        name: particle.name
+        kind: particle.kind
+        target: particle.target
+        origin: snapshot_vec(particle.origin)
+        extent: snapshot_vec(particle.extent)
+        count: particle.count
+        lifetime: particle.lifetime
+        velocity: snapshot_vec(particle.velocity)
+        gravity: particle.gravity
+        size_min: particle.size_min
+        size_max: particle.size_max
+        materials: particle.materials
+        seed: particle.seed
     }
 }
 
@@ -474,7 +673,10 @@ pub fn settings_to_json(settings: SceneSettings) -> str {
     let roll = format_f64(settings.roll_deg)
     let near = format_f64(settings.near)
     let far = format_f64(settings.far)
-    "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"exposure\":$exposure,\"tone_map\":\"$tone\",\"shadow_bias\":$bias,\"legacy_lighting\":$legacy,\"orthographic\":$orthographic,\"focal_length_mm\":$focal,\"roll_deg\":$roll,\"near\":$near,\"far\":$far}"
+    let bloom_threshold = format_f64(settings.bloom_threshold)
+    let bloom_radius = format_f64(settings.bloom_radius)
+    let bloom_intensity = format_f64(settings.bloom_intensity)
+    "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"exposure\":$exposure,\"tone_map\":\"$tone\",\"shadow_bias\":$bias,\"legacy_lighting\":$legacy,\"orthographic\":$orthographic,\"focal_length_mm\":$focal,\"roll_deg\":$roll,\"near\":$near,\"far\":$far,\"bloom_threshold\":$bloom_threshold,\"bloom_radius\":$bloom_radius,\"bloom_intensity\":$bloom_intensity}"
 }
 
 /// Apply a partially-present `settings` block on top of `fallback`. Absent keys
@@ -516,6 +718,9 @@ fn snapshot_settings_values(doc: SnapshotSettings, fallback: SceneSettings) -> S
         roll_deg: doc.roll_deg ?? fallback.roll_deg
         near: doc.near ?? fallback.near
         far: doc.far ?? fallback.far
+        bloom_threshold: doc.bloom_threshold ?? fallback.bloom_threshold
+        bloom_radius: doc.bloom_radius ?? fallback.bloom_radius
+        bloom_intensity: doc.bloom_intensity ?? fallback.bloom_intensity
     }
     check_scene_settings(settings) catch {
         ShadingError.Invalid { .. } => fail malformed_snapshot(),
@@ -571,7 +776,16 @@ pub fn scene_from_json(text: str) -> Scene fails { SceneError } {
         }
     }
     for material in move doc.materials {
-        s.add_material(snapshot_material_from_json(material))?
+        let converted = snapshot_material_from_json(material)
+        refraction_validate_values(converted.transmission, converted.ior, converted.thickness) catch {
+            _ => fail malformed_snapshot(),
+        }
+        if converted.texture is .Some(mapping) {
+            texture_validate_mapping(mapping) catch {
+                _ => fail malformed_snapshot(),
+            }
+        }
+        s.add_material(converted)?
     }
     for light in move doc.lights {
         s.add_light(snapshot_light_from_json(light))?
@@ -579,7 +793,43 @@ pub fn scene_from_json(text: str) -> Scene fails { SceneError } {
     for node in move doc.nodes {
         let converted = snapshot_node_from_json(node)
         validate_snapshot_animation(converted)?
+        rig_validate_node(converted.clone()) catch {
+            _ => fail malformed_snapshot(),
+        }
         s.add(converted)?
+    }
+    for particle in move doc.particles {
+        let emitter = snapshot_particle_from_json(move particle)
+        if particle_find(s, emitter.name.clone()) is .Some(_) {
+            fail malformed_snapshot()
+        }
+        particle_validate(s, emitter) catch {
+            _ => fail malformed_snapshot(),
+        }
+        let _ = s.particles.push(move emitter)
+    }
+    for stored in move doc.bodies {
+        let _ = s.bodies.push(RigidBody {
+            node: stored.node
+            mass: stored.mass
+            velocity: snapshot_vec(stored.velocity)
+            angular_velocity: snapshot_vec(stored.angular_velocity)
+            gravity: stored.gravity
+            restitution: stored.restitution
+            fixed: stored.fixed
+        })
+    }
+    for stored in move doc.cloth {
+        let _ = s.cloth.push(ClothSim {
+            node: stored.node
+            pinned: stored.pinned
+            gravity: stored.gravity
+            damping: stored.damping
+            stiffness: stored.stiffness
+        })
+    }
+    physics_validate(s.clone()) catch {
+        _ => fail malformed_snapshot(),
     }
     s
 }

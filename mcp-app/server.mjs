@@ -295,6 +295,18 @@ const APP_ONLY_META = {
 
 const dirSchema = z.string().optional().describe("Workspace directory containing scene.json");
 const viewSchema = z.enum(["front", "side", "top", "iso"]).optional().describe("Camera view");
+const vec3Schema = z.union([z.string(), z.array(z.number()).length(3)]);
+const pathTraceRenderSchema = {
+  path_tracing: z.boolean().optional(),
+  path_samples: z.number().int().min(1).max(32).optional(),
+  path_seed: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  path_bounces: z.number().int().min(1).max(6).optional(),
+  denoise: z.boolean().optional(),
+  motion_blur: z.boolean().optional(),
+  motion_shutter: z.number().min(0).max(1).optional(),
+  dof_aperture: z.number().min(0).max(1).optional(),
+  dof_focus_distance: z.number().positive().optional(),
+};
 
 server.registerTool(
   "open_viewport",
@@ -341,27 +353,31 @@ server.registerTool(
   "scene_create",
   {
     title: "Create Scene (Atomic Batch)",
-    description: "Create an entire Blood Blender scene (objects, named materials, lights, camera) in one atomic validated call.",
+    description: "Create an entire Blood Blender scene (objects, named materials, lights, particles, camera) in one atomic validated call.",
     inputSchema: {
       objects: z.array(z.record(z.any())).optional(),
       nodes: z.array(z.record(z.any())).optional(),
       materials: z.array(z.record(z.any())).optional(),
       lights: z.array(z.record(z.any())).optional(),
+      particles: z.array(z.record(z.any())).optional(),
       camera: z.record(z.any()).optional(),
+      settings: z.record(z.any()).optional(),
       units: z.string().optional(),
       max_tris: z.number().int().positive().optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
   },
-  async ({ objects, nodes, materials, lights, camera, units, max_tris, dir }) => {
+  async ({ objects, nodes, materials, lights, particles, camera, settings, units, max_tris, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
     const params = {};
     if (objects !== undefined) params.objects = objects;
     if (nodes !== undefined) params.nodes = nodes;
     if (materials !== undefined) params.materials = materials;
     if (lights !== undefined) params.lights = lights;
+    if (particles !== undefined) params.particles = particles;
     if (camera !== undefined) params.camera = camera;
+    if (settings !== undefined) params.settings = settings;
     if (units !== undefined) params.units = units;
     if (max_tris !== undefined) params.max_tris = max_tris;
     const res = await client.call(targetDir, "create_scene", params);
@@ -376,15 +392,18 @@ server.registerTool(
   "scene_patch",
   {
     title: "Patch Scene",
-    description: "Upsert partial objects/materials/lights or remove named items without replacing the whole scene.",
+    description: "Upsert partial objects/materials/lights/particles or remove named items without replacing the whole scene.",
     inputSchema: {
       objects: z.array(z.record(z.any())).optional(),
       materials: z.array(z.record(z.any())).optional(),
       lights: z.array(z.record(z.any())).optional(),
+      particles: z.array(z.record(z.any())).optional(),
       remove_objects: z.array(z.string()).optional(),
       remove_materials: z.array(z.string()).optional(),
       remove_lights: z.array(z.string()).optional(),
+      remove_particles: z.array(z.string()).optional(),
       camera: z.record(z.any()).optional(),
+      settings: z.record(z.any()).optional(),
       units: z.string().optional(),
       max_tris: z.number().int().positive().optional(),
       dir: dirSchema,
@@ -526,18 +545,20 @@ server.registerTool(
   "scene_import",
   {
     title: "Import OBJ Mesh",
-    description: "Import a Wavefront OBJ file into the current scene as a named object.",
+    description: "Import OBJ, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian .blend mesh data into the current scene.",
     inputSchema: {
       path: z.string(),
       name: z.string().optional(),
+      format: z.enum(["obj", "fbx", "usd", "usda", "blend"]).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
   },
-  async ({ path, name, dir }) => {
+  async ({ path, name, format, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
     const params = { path: toPosixPath(resolve(targetDir, path)) };
     if (name) params.name = name;
+    if (format) params.format = format;
     const res = await client.call(targetDir, "import", params);
     recordActivity("import", res?.ok ? `Imported ${name || path}` : res?.error?.message || "failed", Boolean(res?.ok));
     const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Imported ${name || path}` : "Import failed" });
@@ -577,7 +598,7 @@ server.registerTool(
   "scene_render_frame",
   {
     title: "Render Animation Frame",
-    description: "Render deterministic frame N of the scene animation to PNG.",
+    description: "Render deterministic frame N with optional fixed-seed path tracing, HDR denoising, five-tap motion blur, and depth of field.",
     inputSchema: {
       frame: z.number().int().min(0),
       view: viewSchema,
@@ -586,6 +607,10 @@ server.registerTool(
       height: z.number().int().min(64).max(2048).optional(),
       ssaa: z.union([z.literal(1), z.literal(2), z.literal(4)]).optional(),
       shadows: z.boolean().optional(),
+      bloom_threshold: z.number().min(0).max(1).optional(),
+      bloom_radius: z.number().min(0).max(32).optional(),
+      bloom_intensity: z.number().min(0).max(4).optional(),
+      ...pathTraceRenderSchema,
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
@@ -602,12 +627,117 @@ server.registerTool(
 );
 
 server.registerTool(
+  "scene_physics",
+  {
+    title: "Deterministic Physics",
+    description: "Configure fixed-timestep rigid-body or pinned cloth simulation, or bake a rigid body to linear keyframes.",
+    inputSchema: {
+      action: z.enum(["body", "cloth", "bake"]),
+      node: z.string(),
+      start: z.number().int().nonnegative().optional(),
+      end: z.number().int().nonnegative().optional(),
+      mass: z.number().positive().optional(),
+      velocity: vec3Schema.optional(),
+      angular_velocity: vec3Schema.optional(),
+      gravity: z.boolean().optional(),
+      restitution: z.number().min(0).max(1).optional(),
+      fixed: z.boolean().optional(),
+      pinned: z.array(z.number().int().nonnegative()).optional(),
+      damping: z.number().min(0).max(1).optional(),
+      stiffness: z.number().min(0).max(1).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ action, dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "physics", { action, ...rest });
+    recordActivity("physics", res?.ok ? `Physics ${action}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Physics ${action}` : "Physics failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_rig",
+  {
+    title: "Skeletal Rig and IK",
+    description: "Set bones, skin weights, pose keyframes, or solve deterministic two-bone IK.",
+    inputSchema: {
+      action: z.enum(["set", "skin", "pose", "ik"]),
+      node: z.string().optional(),
+      target: vec3Schema.optional().describe("Node name for mutations or IK target position"),
+      bone: z.string().optional(),
+      parent: z.string().nullable().optional(),
+      frame: z.number().int().nonnegative().optional(),
+      vertex: z.number().int().nonnegative().optional(),
+      weight: z.number().min(0).max(1).optional(),
+      head: vec3Schema.optional(),
+      tail: vec3Schema.optional(),
+      rot: vec3Schema.optional(),
+      pos: vec3Schema.optional(),
+      root: vec3Schema.optional(),
+      joint: vec3Schema.optional(),
+      end: vec3Schema.optional(),
+      bend: vec3Schema.optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ action, dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "rig", { action, ...rest });
+    recordActivity("rig", res?.ok ? `Rig ${action}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Rig ${action}` : "Rig failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_particle",
+  {
+    title: "Deterministic Particle Emitter",
+    description: "Set, list, or delete a seeded point, sphere, box, or object-surface particle emitter. Particles have frame lifetime, velocity, optional gravity, per-particle size and named materials, and render as instanced spheres.",
+    inputSchema: {
+      action: z.enum(["set", "list", "delete"]),
+      name: z.string().optional(),
+      kind: z.enum(["point", "sphere", "box", "surface"]).optional(),
+      target: z.string().nullable().optional(),
+      origin: vec3Schema.optional(),
+      pos: vec3Schema.optional(),
+      extent: vec3Schema.optional(),
+      radius: z.number().nonnegative().optional(),
+      count: z.number().int().min(1).max(4096).optional(),
+      lifetime: z.number().int().min(1).max(1000000).optional(),
+      velocity: vec3Schema.optional(),
+      gravity: z.boolean().optional(),
+      size: z.number().positive().optional(),
+      size_min: z.number().positive().optional(),
+      size_max: z.number().positive().optional(),
+      material: z.string().nullable().optional(),
+      materials: z.array(z.string().min(1)).optional(),
+      seed: z.number().int().nonnegative().optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ action, dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const method = action === "set" ? "particle_set" : action === "list" ? "particle_list" : "particle_delete";
+    const res = await client.call(targetDir, method, rest);
+    recordActivity("particle", res?.ok ? `Particle ${action}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Particle ${action}` : "Particle failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
   "scene_add",
   {
     title: "Add 3D Primitive",
-    description: "Add a cube, sphere, cylinder, cone, pyramid, plane, capsule, lathe, or torus (with TRS & PBR material options).",
+    description: "Add primitives including cubes, spheres, capsules, lathes, tori, beveled curves, text, and metaballs with TRS, PBR/refractive materials, and PNG textures.",
     inputSchema: {
-      kind: z.enum(["cube", "sphere", "cylinder", "cone", "pyramid", "plane", "capsule", "lathe", "torus"]),
+      kind: z.enum(["cube", "sphere", "cylinder", "cone", "pyramid", "plane", "capsule", "lathe", "torus", "curve", "text", "metaball"]),
       name: z.string().optional(),
       size: z.number().positive().optional(),
       radius: z.number().positive().optional(),
@@ -615,6 +745,11 @@ server.registerTool(
       major_radius: z.number().positive().optional(),
       minor_radius: z.number().positive().optional(),
       profile: z.string().optional().describe('Lathe profile as "r,y;r,y;..."'),
+      points: z.string().optional().describe('Curve points as "x,y,z;x,y,z;..."'),
+      balls: z.string().optional().describe('Metaballs as "x,y,z,radius;..."'),
+      text: z.string().optional().describe('Text for the built-in vector font'),
+      depth: z.number().positive().optional(),
+      resolution: z.number().int().min(4).max(64).optional(),
       segments: z.number().int().min(3).optional(),
       rings: z.number().int().min(2).optional(),
       pos: z.string().optional().describe('Translation as "x,y,z"'),
@@ -625,6 +760,16 @@ server.registerTool(
       roughness: z.number().min(0).max(1).optional(),
       emission: z.number().min(0).optional(),
       alpha: z.number().min(0).max(1).optional(),
+      transmission: z.number().min(0).max(1).optional(),
+      ior: z.number().min(1).max(3).optional(),
+      thickness: z.number().min(0).max(16).optional(),
+      texture: z.string().min(1).nullable().optional().describe("PNG albedo path relative to the scene directory"),
+      normal_texture: z.string().min(1).nullable().optional().describe("PNG tangent-space normal map"),
+      bump_texture: z.string().min(1).nullable().optional().describe("PNG height map"),
+      texture_repeat: vec3Schema.optional(),
+      texture_offset: vec3Schema.optional(),
+      normal_strength: z.number().min(0).max(4).optional(),
+      bump_strength: z.number().min(0).max(4).optional(),
       material_id: z.number().int().min(0).optional(),
       dir: dirSchema,
     },
@@ -644,10 +789,10 @@ server.registerTool(
   "scene_op",
   {
     title: "Apply Mesh Operation",
-    description: "Apply transform, extrude, subdivide, bevel, material, color, or boolean to a named object.",
+    description: "Apply transform, extrude, solidify, subdivision, decimate, knife/loop cut, bevel, PBR/refractive/PNG-texture material, color, or boolean to a named object.",
     inputSchema: {
       target: z.string(),
-      op: z.enum(["transform", "extrude", "subdivide", "bevel", "material", "color", "boolean"]),
+      op: z.enum(["transform", "extrude", "solidify", "subdivide", "subsurface", "decimate", "knife", "loopcut", "bevel", "material", "color", "boolean"]),
       pos: z.string().optional().describe('Translation as "x,y,z"'),
       rot: z.string().optional().describe('Euler rotation in degrees as "x,y,z"'),
       scale: z.string().optional().describe('Scale as "x,y,z"'),
@@ -656,8 +801,22 @@ server.registerTool(
       roughness: z.number().min(0).max(1).optional(),
       emission: z.number().min(0).optional(),
       alpha: z.number().min(0).max(1).optional(),
+      transmission: z.number().min(0).max(1).optional(),
+      ior: z.number().min(1).max(3).optional(),
+      thickness: z.number().min(0).max(16).optional(),
+      texture: z.string().min(1).nullable().optional().describe("PNG albedo path relative to the scene directory"),
+      normal_texture: z.string().min(1).nullable().optional().describe("PNG tangent-space normal map"),
+      bump_texture: z.string().min(1).nullable().optional().describe("PNG height map"),
+      texture_repeat: vec3Schema.optional(),
+      texture_offset: vec3Schema.optional(),
+      normal_strength: z.number().min(0).max(4).optional(),
+      bump_strength: z.number().min(0).max(4).optional(),
       material_id: z.number().int().min(0).optional(),
       levels: z.number().int().min(0).max(16).optional(),
+      ratio: z.number().gt(0).max(1).optional(),
+      offset: z.number().gt(0).lt(1).optional(),
+      axis: z.enum(["x", "y", "z"]).optional(),
+      normal: vec3Schema.optional(),
       distance: z.number().optional(),
       amount: z.number().optional(),
       other: z.string().optional().describe("Second object name for boolean op"),
@@ -696,7 +855,7 @@ server.registerTool(
   "scene_render",
   {
     title: "Render Scene View",
-    description: "Render to PNG. Orthographic presets (front/side/top/iso) or a full perspective camera (pos/target/fov or focal mm/roll/near/far), with SSAA (1/2/4), shadows, and the filmic quality knobs (tone map, exposure, ambient, shadow radius/bias, sky/ground colours).",
+    description: "Render to PNG with orthographic/perspective cameras, SSAA, shadows, filmic quality, deterministic bloom, or opt-in fixed-seed path tracing with HDR denoising and depth of field.",
     inputSchema: {
       view: viewSchema,
       out: z.string().optional(),
@@ -721,6 +880,10 @@ server.registerTool(
       shadow_bias: z.number().min(0).max(16).optional(),
       sky_color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
       ground_color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
+      bloom_threshold: z.number().min(0).max(1).optional(),
+      bloom_radius: z.number().min(0).max(32).optional(),
+      bloom_intensity: z.number().min(0).max(4).optional(),
+      ...pathTraceRenderSchema,
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
@@ -788,17 +951,17 @@ server.registerTool(
   "scene_export",
   {
     title: "Export Scene",
-    description: "Export the current scene as OBJ, glTF, PLY, or STL.",
+    description: "Export the current scene as OBJ, glTF, PLY, STL, ASCII FBX, or ASCII USDA.",
     inputSchema: {
       out: z.string().optional(),
-      format: z.enum(["obj", "gltf", "ply", "stl"]).optional(),
+      format: z.enum(["obj", "gltf", "ply", "stl", "fbx", "usd", "usda"]).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
   },
   async ({ out, format, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
-    const outFile = out || "out.obj";
+    const outFile = out || (format ? `out.${format}` : "out.obj");
     const outPath = toPosixPath(resolve(targetDir, outFile));
     const params = { out: outPath };
     if (format) params.format = format;

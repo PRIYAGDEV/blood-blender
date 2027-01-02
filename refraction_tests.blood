@@ -1,0 +1,224 @@
+namespace blender
+
+fn refraction_test_material(name: str, color: str) -> Material {
+    Material {
+        name: name.clone()
+        base_color: color.clone()
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha: 1.0
+    }
+}
+
+fn refraction_test_node(name: str, material: str, mesh: IndexedMesh, z: f64) -> Node {
+    let transform = default_transform()
+    transform.pos = Vec3 { x: 0.0, y: 0.0, z }
+    Node { name: name.clone(), parent: .None, transform, mesh: mesh.clone(), material: .Some(material.clone()) }
+}
+
+fn refraction_test_scene(glass_first: bool, transmission: f64) -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let glass = refraction_test_material("glass", "#ffffff")
+    glass.roughness = 0.08
+    glass.transmission = transmission
+    glass.ior = 1.5
+    glass.thickness = 0.8
+    s.add_material(glass)?
+    let red = refraction_test_material("red", "#cc3344")
+    red.emission = 0.4
+    s.add_material(red)?
+    let glass_node = refraction_test_node("glass", "glass", sphere(1.2, 24u32, 12u32)?, 0.0)
+    let background = refraction_test_node("background", "red", cube(3.0)?, -1.5)
+    background.transform.scale = Vec3 { x: 1.0, y: 1.0, z: 0.2 }
+    if glass_first {
+        s.add(glass_node)?
+        s.add(background)?
+    } else {
+        s.add(background)?
+        s.add(glass_node)?
+    }
+    s
+}
+
+fn refraction_test_camera(width: u32, height: u32) -> PerspectiveCamera fails { CameraError } {
+    perspective_camera(
+        Vec3 { x: 0.0, y: 0.0, z: 6.0 }
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        Option<f64>.Some(45.0)
+        Option<f64>.None
+        0.0
+        DEFAULT_NEAR
+        DEFAULT_FAR
+        width
+        height
+    )?
+}
+
+fn refraction_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "refraction defaults and validation are explicit" {
+    let material = refraction_test_material("plain", "#ffffff")
+    assert material.transmission == 0.0
+    assert material.ior == DEFAULT_IOR
+    assert material.thickness == DEFAULT_THICKNESS
+    refraction_validate_values(0.0, 1.0, 0.0)?
+    refraction_validate_values(1.0, 3.0, 16.0)?
+    let transmission: Option<()> = try { refraction_validate_values(1.1, 1.5, 0.5)? }
+    assert transmission.is_none()
+    let ior: Option<()> = try { refraction_validate_values(0.5, 0.9, 0.5)? }
+    assert ior.is_none()
+    let thickness: Option<()> = try { refraction_validate_values(0.5, 1.5, -0.1)? }
+    assert thickness.is_none()
+}
+
+test "snell refraction responds to normal ior and thickness deterministically" {
+    let material = ResolvedMaterial { base: Vec3 { x: 1.0, y: 1.0, z: 1.0 }, metallic: 0.0, roughness: 0.1, emission: 0.0, transmission: 0.9, ior: 1.5, thickness: 0.8 }
+    let right = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let view = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let centered = refraction_pixel(view, view, right, up, material, 100.0)
+    assert centered.transmission == 0.9
+    assert centered.offset_x == 0.0 && centered.offset_y == 0.0
+    let normal = Vec3 { x: 0.6, y: 0.0, z: 0.8 }.normalized()
+    let bent = refraction_pixel(normal, view, right, up, material, 100.0)
+    let repeated = refraction_pixel(normal, view, right, up, material, 100.0)
+    assert std.f64.abs(bent.offset_x) > 0.001
+    assert bent.offset_x.to_bits() == repeated.offset_x.to_bits()
+    let higher_ior = material
+    higher_ior.ior = 2.0
+    let more_bent = refraction_pixel(normal, view, right, up, higher_ior, 100.0)
+    assert std.f64.abs(more_bent.offset_x) > std.f64.abs(bent.offset_x)
+    let thicker = material
+    thicker.thickness = 1.6
+    let twice = refraction_pixel(normal, view, right, up, thicker, 100.0)
+    assert approx(twice.offset_x, bent.offset_x * 2.0, 0.000000001)
+    let opaque = material
+    opaque.transmission = 0.0
+    assert refraction_pixel(normal, view, right, up, opaque, 100.0).transmission == 0.0
+}
+
+test "refraction post pass samples a fixed source with tint and clamp" {
+    let pixels = Vec.filled<u8>(3 * 4, 10u8)
+    let source = Vec.new<u8>()
+    let _ = source.push(100u8)
+    let _ = source.push(100u8)
+    let _ = source.push(100u8)
+    let _ = source.push(255u8)
+    let _ = source.push(150u8)
+    let _ = source.push(150u8)
+    let _ = source.push(150u8)
+    let _ = source.push(255u8)
+    let _ = source.push(200u8)
+    let _ = source.push(200u8)
+    let _ = source.push(200u8)
+    let _ = source.push(255u8)
+    let records = Vec.filled<RefractionPixel>(3, empty_refraction_pixel())
+    records[1] = RefractionPixel { transmission: 0.5, offset_x: 1.0, offset_y: 0.0, tint: Vec3 { x: 1.0, y: 0.5, z: 0.0 } }
+    let first = apply_refraction(pixels.clone(), source, records, 3u32, 1u32)
+    let second = apply_refraction(pixels.clone(), source, records, 3u32, 1u32)
+    assert first == second
+    assert first[0] == 10u8
+    assert first[4] == 110u8
+    assert first[5] == 60u8
+    assert first[6] == 10u8
+    assert first[3] == 10u8
+    let bypass = apply_refraction(pixels.clone(), source, Vec.filled<RefractionPixel>(3, empty_refraction_pixel()), 3u32, 1u32)
+    assert bypass == pixels
+}
+
+test "refraction material patch and schema v8 round trip preserve legacy defaults" {
+    let options = Options.new()
+    let _ = options.keys.push("transmission")
+    let _ = options.values.push("0.85")
+    let _ = options.keys.push("ior")
+    let _ = options.values.push("1.33")
+    let _ = options.keys.push("thickness")
+    let _ = options.values.push("0.6")
+    let patch = material_patch_from_options(options)?
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(refraction_test_node("glass", "", cube(1.0)?, 0.0))?
+    s.nodes[0].material = .None
+    apply_material_patch(mut s, 0, patch)?
+    let material = s.materials[0]
+    assert material.transmission == 0.85 && material.ior == 1.33 && material.thickness == 0.6
+    let encoded = scene_to_json(s)
+    assert encoded.contains("\"schema_version\":10")
+    assert encoded.contains("\"transmission\":0.85")
+    assert encoded.contains("\"ior\":1.33")
+    assert encoded.contains("\"thickness\":0.6")
+    let restored = scene_from_json(encoded.clone())?
+    assert restored.materials[0].transmission == 0.85
+    assert restored.materials[0].ior == 1.33
+    assert restored.materials[0].thickness == 0.6
+    assert scene_to_json(restored) == encoded
+    let plain_material = material_to_json(refraction_test_material("plain", "#ffffff"))
+    assert !plain_material.contains("transmission")
+    assert !plain_material.contains("\"ior\"")
+    assert !plain_material.contains("thickness")
+    let legacy = scene_from_json("{\"schema_version\":7,\"max_tris\":1000,\"units\":\"m\",\"nodes\":[],\"materials\":[{\"name\":\"old\",\"base_color\":\"#ffffff\",\"metallic\":0,\"roughness\":0.5,\"emission\":0,\"alpha\":1}]}")?
+    assert legacy.materials[0].transmission == 0.0
+    assert legacy.materials[0].ior == DEFAULT_IOR
+    assert legacy.materials[0].thickness == DEFAULT_THICKNESS
+}
+
+test "refraction option validation rejects invalid values" {
+    let invalid = Options.new()
+    let _ = invalid.keys.push("transmission")
+    let _ = invalid.values.push("1.01")
+    let parsed: Option<MaterialPatch> = try { material_patch_from_options(invalid)? }
+    assert parsed.is_none()
+    let invalid_ior = Options.new()
+    let _ = invalid_ior.keys.push("ior")
+    let _ = invalid_ior.values.push("0.5")
+    let parsed_ior: Option<MaterialPatch> = try { material_patch_from_options(invalid_ior)? }
+    assert parsed_ior.is_none()
+}
+
+test "orthographic glass is deterministic and independent of node order" {
+    let first_scene = refraction_test_scene(true, 0.9)?
+    let second_scene = refraction_test_scene(false, 0.9)?
+    let options = legacy_options(false, 1u32)
+    let first = render_png_with_options(first_scene.clone(), .Front, 96u32, 96u32, options)?
+    let repeated = render_png_with_options(first_scene.clone(), .Front, 96u32, 96u32, options)?
+    let reordered = render_png_with_options(second_scene, .Front, 96u32, 96u32, options)?
+    assert first == repeated
+    assert first == reordered
+    let opaque_scene = refraction_test_scene(true, 0.0)?
+    let opaque = render_png_with_options(opaque_scene, .Front, 96u32, 96u32, options)?
+    assert first != opaque
+}
+
+test "perspective glass is deterministic and changes the image" {
+    let s = refraction_test_scene(true, 0.9)?
+    let camera = refraction_test_camera(96u32, 96u32)?
+    let options = legacy_options(false, 1u32)
+    let first = render_perspective_png(s.clone(), camera, 96u32, 96u32, options)?
+    let second = render_perspective_png(s.clone(), camera, 96u32, 96u32, options)?
+    assert first == second
+    let opaque_scene = refraction_test_scene(true, 0.0)?
+    let opaque = render_perspective_png(opaque_scene, camera, 96u32, 96u32, options)?
+    assert first != opaque
+}
+
+test "refraction RPC renders repeatedly and invalid batches roll back" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(refraction_test_rpc("1", "create_scene", r##"{"materials":[{"name":"glass","base_color":"#ffffff","roughness":0.08,"transmission":0.9,"ior":1.5,"thickness":0.8},{"name":"red","base_color":"#cc3344","emission":0.4}],"objects":[{"name":"glass","kind":"sphere","radius":1.2,"segments":24,"rings":12,"material":"glass"},{"name":"background","kind":"cube","size":3,"pos":[0,0,-1.5],"scale":[1,1,0.2],"material":"red"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let request = refraction_test_rpc("2", "render", "{\"out\":\"glass.png\",\"view\":\"front\",\"width\":64,\"height\":64,\"ssaa\":1,\"shadows\":false}")
+        let first_response = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert first_response.contains("\"ok\":true")
+        let first = std.sys.Fs.read("glass.png")?
+        let second_response = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert second_response.contains("\"ok\":true")
+        assert first == std.sys.Fs.read("glass.png")?
+        let before = std.sys.Fs.read_text("scene.json")?
+        let invalid = handle_line(refraction_test_rpc("3", "scene_patch", r##"{"materials":[{"name":"glass","transmission":2}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert invalid.contains("transmission must be between 0 and 1")
+        assert std.sys.Fs.read_text("scene.json")? == before
+    }
+}

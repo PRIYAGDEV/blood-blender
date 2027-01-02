@@ -5,6 +5,8 @@ namespace blender
     Gltf
     Ply
     Stl
+    Fbx
+    Usd
 }
 
 @derive(Show) pub enum FileFormatError {
@@ -29,6 +31,12 @@ pub fn parse_export_format(text: str) -> Option<ExportFormat> {
     if lower == "stl" {
         return .Some(ExportFormat.Stl)
     }
+    if lower == "fbx" {
+        return .Some(ExportFormat.Fbx)
+    }
+    if lower == "usd" || lower == "usda" {
+        return .Some(ExportFormat.Usd)
+    }
     .None
 }
 
@@ -46,6 +54,12 @@ pub fn export_format_for_path(path: str, explicit: Option<str>) -> Option<Export
     if lower.ends_with(".stl") {
         return .Some(ExportFormat.Stl)
     }
+    if lower.ends_with(".fbx") {
+        return .Some(ExportFormat.Fbx)
+    }
+    if lower.ends_with(".usd") || lower.ends_with(".usda") {
+        return .Some(ExportFormat.Usd)
+    }
     .Some(ExportFormat.Obj)
 }
 
@@ -55,6 +69,8 @@ pub fn export_format_name(format: ExportFormat) -> str {
         .Gltf => "gltf",
         .Ply => "ply",
         .Stl => "stl",
+        .Fbx => "fbx",
+        .Usd => "usda",
     }
 }
 
@@ -306,5 +322,7 @@ pub fn export_scene_format(s: Scene, format: ExportFormat) -> str fails { SceneE
         .Gltf => export_scene_gltf(s)?,
         .Ply => export_scene_ply(s)?,
         .Stl => export_scene_stl(s)?,
+        .Fbx => export_scene_fbx(s)?,
+        .Usd => export_scene_usda(s)?,
     }
 }

@@ -1,0 +1,143 @@
+namespace blender
+
+fn physics_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "ball", parent: .None, transform: default_transform(), mesh: sphere(0.5, 12u32, 6u32)?, material: .None })?
+    let cloth_transform = default_transform()
+    cloth_transform.pos = Vec3 { x: 0.0, y: 2.0, z: 0.0 }
+    s.add(Node { name: "cloth", parent: .None, transform: cloth_transform, mesh: plane(1.0, 2u32)?, material: .None })?
+    s
+}
+
+fn physics_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "rigid body uses fixed timestep semi implicit Euler" {
+    let s = physics_test_scene()?
+    s.bodies.push(RigidBody { node: "ball", mass: 1.0, velocity: Vec3 { x: 1.0, y: 2.0, z: 0.0 }, angular_velocity: Vec3 { x: 0.0, y: 0.0, z: 24.0 }, gravity: false, restitution: 0.2, fixed: false })
+    let posed = physics_apply_frame(s.clone(), 12u64)?
+    let repeated = physics_apply_frame(s, 12u64)?
+    let transform = posed.nodes[0].transform
+    assert approx(transform.pos.x, 0.5, 0.000001)
+    assert approx(transform.pos.y, 1.0, 0.000001)
+    assert approx(transform.rot_deg.z, 12.0, 0.000001)
+    assert scene_to_json(posed) == scene_to_json(repeated)
+}
+
+test "rigid body ground contact applies deterministic restitution" {
+    let s = physics_test_scene()?
+    s.nodes[0].transform.pos = Vec3 { x: 0.0, y: 0.1, z: 0.0 }
+    s.bodies.push(RigidBody { node: "ball", mass: 1.0, velocity: Vec3 { x: 0.0, y: -1.0, z: 0.0 }, angular_velocity: zero_vec(), gravity: true, restitution: 0.5, fixed: false })
+    let contact = physics_apply_frame(s.clone(), 2u64)?
+    let rebound = physics_apply_frame(s, 3u64)?
+    assert contact.nodes[0].transform.pos.y == 0.0
+    assert rebound.nodes[0].transform.pos.y > 0.0
+}
+
+test "cloth keeps pins fixed and deforms free vertices deterministically" {
+    let s = physics_test_scene()?
+    s.cloth.push(ClothSim { node: "cloth", pinned: Vec.new<u32>(), gravity: true, damping: 0.98, stiffness: 0.5 })
+    s.cloth[0].pinned.push(0u32)
+    s.cloth[0].pinned.push(1u32)
+    s.cloth[0].pinned.push(2u32)
+    let rest = s.nodes[1].mesh.clone()
+    let posed = physics_apply_frame(s.clone(), 4u64)?
+    let repeated = physics_apply_frame(s, 4u64)?
+    for pin in 0..3u64 {
+        assert posed.nodes[1].mesh.positions[pin].x.to_bits() == rest.positions[pin].x.to_bits()
+        assert posed.nodes[1].mesh.positions[pin].y.to_bits() == rest.positions[pin].y.to_bits()
+        assert posed.nodes[1].mesh.positions[pin].z.to_bits() == rest.positions[pin].z.to_bits()
+    }
+    assert mesh_hash(posed.nodes[1].mesh.clone()) != mesh_hash(rest)
+    assert mesh_hash(posed.nodes[1].mesh.clone()) == mesh_hash(repeated.nodes[1].mesh)
+    posed.nodes[1].mesh.validate()?
+}
+
+test "rigid body bake matches direct simulation without double evaluation" {
+    let s = physics_test_scene()?
+    s.bodies.push(RigidBody { node: "ball", mass: 1.0, velocity: Vec3 { x: 1.0, y: 2.0, z: 0.0 }, angular_velocity: Vec3 { x: 0.0, y: 0.0, z: 24.0 }, gravity: false, restitution: 0.2, fixed: false })
+    let direct = physics_apply_frame(s.clone(), 12u64)?
+    let baked = physics_bake_body(move s, "ball", 0u64, 12u64)?
+    assert baked.bodies.is_empty()
+    assert baked.nodes[0].keyframes.len() == 13u64
+    assert baked.nodes[0].easing == "linear"
+    let played = motion_sample_scene(baked.clone(), 12u64)?
+    let repeated = motion_sample_scene(baked, 12u64)?
+    assert played.nodes[0].transform.pos.x.to_bits() == direct.nodes[0].transform.pos.x.to_bits()
+    assert played.nodes[0].transform.pos.y.to_bits() == direct.nodes[0].transform.pos.y.to_bits()
+    assert played.nodes[0].transform.rot_deg.z.to_bits() == direct.nodes[0].transform.rot_deg.z.to_bits()
+    assert scene_to_json(played) == scene_to_json(repeated)
+}
+
+test "fixed bodies stay at rest and invalid cloth pins are rejected" {
+    let s = physics_test_scene()?
+    let rest = s.nodes[0].transform
+    s.bodies.push(RigidBody { node: "ball", mass: 1.0, velocity: Vec3 { x: 1.0, y: 2.0, z: 3.0 }, angular_velocity: Vec3 { x: 4.0, y: 5.0, z: 6.0 }, gravity: true, restitution: 0.2, fixed: true })
+    let posed = physics_apply_frame(s.clone(), 12u64)?
+    assert posed.nodes[0].transform.pos.x.to_bits() == rest.pos.x.to_bits()
+    assert posed.nodes[0].transform.pos.y.to_bits() == rest.pos.y.to_bits()
+    assert posed.nodes[0].transform.rot_deg.z.to_bits() == rest.rot_deg.z.to_bits()
+    let pinned = Vec.new<u32>()
+    pinned.push(999u32)
+    let rejected: Option<Scene> = try { physics_upsert_cloth(move s.clone(), ClothSim { node: "cloth", pinned: pinned, gravity: true, damping: 0.98, stiffness: 0.5 })? }
+    assert rejected.is_none()
+    let plain = Scene.new(DEFAULT_MAX_TRIS)
+    let uncapped = physics_apply_frame(plain, PHYSICS_MAX_FRAME + 1u64)?
+    assert uncapped.nodes.is_empty()
+}
+
+test "physics schema v10 round trip and legacy defaults" {
+    let s = physics_test_scene()?
+    s = physics_upsert_body(move s, RigidBody { node: "ball", mass: 2.0, velocity: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, angular_velocity: zero_vec(), gravity: true, restitution: 0.4, fixed: false })?
+    s = physics_upsert_cloth(move s, ClothSim { node: "cloth", pinned: Vec.new<u32>(), gravity: true, damping: 0.95, stiffness: 0.6 })?
+    s.cloth[0].pinned.push(0u32)
+    let encoded = scene_to_json(s)
+    assert encoded.contains("\"schema_version\":10")
+    assert encoded.contains("\"bodies\":")
+    assert encoded.contains("\"cloth\":")
+    let restored = scene_from_json(encoded.clone())?
+    assert restored.bodies.len() == 1u64 && restored.cloth.len() == 1u64
+    assert restored.bodies[0].mass == 2.0
+    assert scene_to_json(restored) == encoded
+    let legacy = scene_from_json("{\"schema_version\":9,\"max_tris\":1000,\"units\":\"m\",\"nodes\":[]}")?
+    assert legacy.bodies.is_empty() && legacy.cloth.is_empty()
+}
+
+test "physics RPC settings render repeatedly and invalid input rolls back" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(physics_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"ball\",\"kind\":\"sphere\",\"radius\":0.5,\"segments\":12,\"rings\":6},{\"name\":\"cloth\",\"kind\":\"plane\",\"size\":1,\"divisions\":2,\"pos\":[0,2,0]}]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let body = handle_line(physics_test_rpc("2", "physics", "{\"action\":\"body\",\"node\":\"ball\",\"mass\":1,\"velocity\":[0.5,0,0],\"gravity\":true,\"restitution\":0.5}"), ".", DEFAULT_MAX_TRIS)
+        assert body.contains("\"ok\":true")
+        let cloth = handle_line(physics_test_rpc("3", "physics", "{\"action\":\"cloth\",\"node\":\"cloth\",\"pinned\":[0,1,2],\"gravity\":true,\"damping\":0.98,\"stiffness\":0.5}"), ".", DEFAULT_MAX_TRIS)
+        assert cloth.contains("\"ok\":true")
+        let request = physics_test_rpc("4", "render_frame", "{\"frame\":4,\"out\":\"physics.png\",\"view\":\"iso\",\"width\":64,\"height\":64,\"ssaa\":1,\"shadows\":false}")
+        let rendered = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert rendered.contains("\"ok\":true")
+        let png = std.sys.Fs.read("physics.png")?
+        let repeated = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert repeated.contains("\"ok\":true")
+        assert png == std.sys.Fs.read("physics.png")?
+        let stored = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert stored.schema_version == 10u64
+        assert stored.bodies.len() == 1u64 && stored.cloth.len() == 1u64
+        let before = std.sys.Fs.read_text("scene.json")?
+        let invalid = handle_line(physics_test_rpc("5", "physics", "{\"action\":\"body\",\"node\":\"ball\",\"mass\":0}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert std.sys.Fs.read_text("scene.json")? == before
+        let baked = handle_line(physics_test_rpc("6", "physics", "{\"action\":\"bake\",\"node\":\"ball\",\"start\":0,\"end\":4}"), ".", DEFAULT_MAX_TRIS)
+        assert baked.contains("\"ok\":true")
+        assert baked.contains("\"keys\":5")
+        let baked_scene = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert baked_scene.bodies.is_empty()
+        assert baked_scene.nodes[0].keyframes.len() == 5u64
+        let baked_render = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert baked_render.contains("\"ok\":true")
+        assert png == std.sys.Fs.read("physics.png")?
+        let baked_before = std.sys.Fs.read_text("scene.json")?
+        let invalid_bake = handle_line(physics_test_rpc("7", "physics", "{\"action\":\"bake\",\"node\":\"ball\",\"start\":4,\"end\":2}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid_bake.contains("\"ok\":false")
+        assert std.sys.Fs.read_text("scene.json")? == baked_before
+    }
+}

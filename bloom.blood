@@ -1,0 +1,99 @@
+namespace blender
+
+pub fn check_bloom_values(threshold: f64, radius: f64, intensity: f64) -> () fails { ShadingError } {
+    if !std.f64.is_finite(threshold) || threshold < 0.0 || threshold > 1.0 {
+        fail .Invalid { message: "bloom_threshold must be a number between 0 and 1" }
+    }
+    if !std.f64.is_finite(radius) || radius < 0.0 || radius > 32.0 {
+        fail .Invalid { message: "bloom_radius must be a number between 0 and 32 pixels" }
+    }
+    if !std.f64.is_finite(intensity) || intensity < 0.0 || intensity > 4.0 {
+        fail .Invalid { message: "bloom_intensity must be a number between 0 and 4" }
+    }
+}
+
+fn bloom_threshold_byte(threshold: f64) -> u64 {
+    let scaled = std.f64.floor(threshold * 255.0 + 0.5).to_i64()
+    std.num.clamp(scaled, 0i64, 255i64).to_u64()
+}
+
+fn bloom_radius_pixels(radius: f64) -> i64 {
+    let rounded = std.f64.floor(radius + 0.5).to_i64()
+    std.num.clamp(rounded, 0i64, 32i64)
+}
+
+pub fn apply_bloom(move pixels: Vec<u8>, width: u32, height: u32, options: RenderOptions) -> Vec<u8> {
+    if options.bloom_intensity <= 0.0 || width == 0 || height == 0 {
+        return pixels
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let pixel_count = w * h
+    let threshold = bloom_threshold_byte(options.bloom_threshold)
+    let radius = bloom_radius_pixels(options.bloom_radius)
+    let bright = Vec.filled<u8>(pixel_count * 3, 0u8)
+    for i in 0..pixel_count {
+        let red = pixels[i * 4].to_u64()
+        let green = pixels[i * 4 + 1].to_u64()
+        let blue = pixels[i * 4 + 2].to_u64()
+        let luma = (77 * red + 150 * green + 29 * blue + 128) >> 8
+        if luma > threshold && luma > 0 {
+            let excess = luma - threshold
+            bright[i * 3] = (red * excess / luma).to_u8()
+            bright[i * 3 + 1] = (green * excess / luma).to_u8()
+            bright[i * 3 + 2] = (blue * excess / luma).to_u8()
+        }
+    }
+    let horizontal = Vec.filled<u64>(pixel_count * 3, 0u64)
+    let width_i = w.to_i64()
+    for y in 0..h {
+        for channel in 0..3 {
+            let prefix = Vec.filled<u64>(w + 1, 0u64)
+            for x in 0..w {
+                let index = (y * w + x) * 3 + channel
+                prefix[x + 1] = prefix[x] + bright[index].to_u64()
+            }
+            for x in 0..w {
+                let x_i = x.to_i64()
+                let left = std.num.clamp(x_i - radius, 0i64, width_i).to_u64()
+                let right = std.num.clamp(x_i + radius + 1, 0i64, width_i).to_u64()
+                let count = right - left
+                let sum = prefix[right] - prefix[left]
+                let index = (y * w + x) * 3 + channel
+                horizontal[index] = (sum + count / 2) / count
+            }
+        }
+    }
+    let blurred = Vec.filled<u8>(pixel_count * 3, 0u8)
+    let height_i = h.to_i64()
+    for x in 0..w {
+        for channel in 0..3 {
+            let prefix = Vec.filled<u64>(h + 1, 0u64)
+            for y in 0..h {
+                let index = (y * w + x) * 3 + channel
+                prefix[y + 1] = prefix[y] + horizontal[index]
+            }
+            for y in 0..h {
+                let y_i = y.to_i64()
+                let top = std.num.clamp(y_i - radius, 0i64, height_i).to_u64()
+                let bottom = std.num.clamp(y_i + radius + 1, 0i64, height_i).to_u64()
+                let count = bottom - top
+                let sum = prefix[bottom] - prefix[top]
+                let index = (y * w + x) * 3 + channel
+                let value = (sum + count / 2) / count
+                blurred[index] = std.num.clamp(value, 0u64, 255u64).to_u8()
+            }
+        }
+    }
+    for i in 0..pixel_count {
+        for channel in 0..3 {
+            let pixel_index = i * 4 + channel
+            let glow_index = i * 3 + channel
+            let base = pixels[pixel_index].to_u64()
+            let glow = blurred[glow_index].to_u64()
+            let scaled = (glow.to_f64() * options.bloom_intensity + 0.5).to_u64()
+            pixels[pixel_index] = std.num.clamp(base + scaled, 0u64, 255u64).to_u8()
+        }
+    }
+    pixels
+}
