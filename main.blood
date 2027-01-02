@@ -1326,6 +1326,7 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         bones: node.bones.clone()
         skin: node.skin.clone()
         pose_keyframes: node.pose_keyframes.clone()
+        generated: node.generated
     }
     s.nodes[index] = replaced
     s

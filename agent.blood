@@ -544,6 +544,7 @@ fn agent_node(value: std.json.Value, base: Option<Node>, s: Scene) -> Node fails
         keyframes: existing.keyframes.clone()
         easing: existing.easing.clone()
         loop_mode: existing.loop_mode.clone()
+        generated: existing.generated
     }
 }
 

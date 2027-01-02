@@ -111,6 +111,72 @@ pub fn wave_json_value(text: str) -> std.json.Value fails { WaveError } {
     }
 }
 
+fn wave_canonical_number(value: std.json.Number) -> std.json.Value {
+    let text = value.text.clone()
+    let unsigned: Option<u64> = try { std.num.parse_u64(text)? }
+    if unsigned is .Some(number) {
+        return std.json.Value.from_u64(number)
+    }
+    let signed: Option<i64> = try { std.num.parse_i64(text)? }
+    if signed is .Some(number) {
+        return std.json.Value.from_i64(number)
+    }
+    let number = std.num.parse_f64(text) catch {
+        _ => return .Number { value: value.clone() },
+    }
+    if !std.f64.is_finite(number) {
+        return .Number { value: value.clone() }
+    }
+    if std.f64.floor(number) == number && std.f64.abs(number) <= 9007199254740991.0 {
+        if number >= 0.0 {
+            return std.json.Value.from_u64(number.to_u64())
+        }
+        return std.json.Value.from_i64(number.to_i64())
+    }
+    std.json.Value.from_f64(number)
+}
+
+pub fn wave_canonical(value: std.json.Value) -> std.json.Value fails { WaveError } {
+    match value {
+        .Null | .Bool { .. } | .Str { .. } => value,
+        .Number { value } => wave_canonical_number(value),
+        .List { items } => {
+            let canonical = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                canonical.push(wave_canonical(items[i].clone())?)
+            }
+            .List { items: canonical }
+        },
+        .Object { keys, values } => {
+            let count = std.num.min(keys.len(), values.len())
+            let order = Vec.new<u64>()
+            for i in 0..count {
+                let _ = order.push(move i)
+            }
+            let i = 1u64
+            while i < order.len() {
+                let current = order[i]
+                let j = i
+                while j > 0 && keys[order[j - 1]] > keys[current] {
+                    order[j] = order[j - 1]
+                    j -= 1
+                }
+                order[j] = current
+                i += 1
+            }
+            let builder = std.json.object()
+            for i in 0..order.len() {
+                if i > 0 && keys[order[i - 1]] == keys[order[i]] {
+                    fail wave_invalid("duplicate JSON key '${keys[order[i]]}' is not allowed")
+                }
+                let index = order[i]
+                builder.push(keys[index].clone(), wave_canonical(values[index].clone())?)
+            }
+            builder.finish()
+        },
+    }
+}
+
 fn wave_validate_name(name: str) -> () fails { WaveError } {
     if name.is_empty() {
         fail wave_invalid("wave name must not be empty")
@@ -189,7 +255,10 @@ pub fn wave_apply(move s: Scene, feature: str, action: str, name: str, data: std
         if feature == "ocean" {
             return ocean_set(move s, name, data)?
         }
-        fail wave_invalid("unknown wave feature '$feature'; expected fog, hair or ocean")
+        if feature == "geometry" {
+            return geometry_set(move s, name, data)?
+        }
+        fail wave_invalid("unknown wave feature '$feature'; expected fog, hair, ocean or geometry")
     }
     if action == "delete" {
         let index = wave_find(s, feature, name) ?? {
@@ -200,6 +269,9 @@ pub fn wave_apply(move s: Scene, feature: str, action: str, name: str, data: std
         }
         if feature == "ocean" {
             s = ocean_remove_node(move s, name.clone())?
+        }
+        if feature == "geometry" {
+            s = geometry_remove_node(move s, name.clone())?
         }
         let _ = s.extensions.remove(index) catch {
             _ => fail WaveError.NotFound { message: "no $feature extension named '$name'" }
@@ -258,6 +330,9 @@ pub fn wave_prepare_scene(move s: Scene, frame: u64) -> Scene fails { WaveError 
         }
         if extension.feature == "ocean" {
             s = ocean_regenerate(move s, extension.name.clone(), extension.data.clone(), frame)?
+        }
+        if extension.feature == "geometry" {
+            s = geometry_regenerate(move s, extension.name.clone(), extension.data.clone())?
         }
     }
     s

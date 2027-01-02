@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 446 tests
+   blood test      # 453 tests
    blood build     # produces blender.exe
    ```
 
@@ -548,6 +548,43 @@ MCP uses `scene_wave` with `feature: "ocean"`; `scene_render_frame` evaluates th
 
 This 640×420 SSAA 2 perspective ACES frame-12 render shows a 32-division wave grid around a buoy and marker. Two fresh CLI/RPC workflows and a repeat frame produced byte-identical compact scene JSON and PNG. PNG SHA-256: `890932f881c366d49d687ff7abd3f1576c8c05c5aa42f22de6b96c51705935d3`; scene SHA-256: `8c9450663c43f9f571884f83b1dc989ec660cefc7f8c7de38cbddd8756b50f93`. The reproducible input is [proof/milestone-12-ocean.scene.json](proof/milestone-12-ocean.scene.json). Blood checks pass with 446/446 tests; MCP unit tests pass 11/11, and the ocean MCP integration verifies compact persistence, 128 triangles in its fixture, animated frames, deterministic repeats and atomic errors.
 
+## Geometry-nodes-style procedural graphs
+
+`wave geometry set` evaluates a validated directed graph and stores it as a compact runtime extension. Node ids are unique, edge endpoints must exist, each `(to,input)` accepts only one edge, cycles are rejected, and Kahn topological evaluation uses stable node order. Join inputs are sorted by their explicit `input` index. Object keys and edge declarations are canonicalized, duplicate JSON keys are rejected, and numbers are normalized without losing integer precision.
+
+Supported ops are source `cube`, `sphere`, `cylinder`, `plane`, `torus`, and `cone`; single-input `transform`, `array`, `subdivide`, `subsurface`, `solidify`, `bevel`, and `decimate`; and multi-input `join`. Sources take primitive dimensions/segments, transform takes `pos`/`rot`/`scale`, array takes `count` (1..64) and `offset`, and other operations use their existing modelling controls. A named top-level `material` is optional.
+
+```json
+{
+  "nodes": [
+    {"id":"source","op":"cube","inputs":{"size":1.2}},
+    {"id":"array","op":"array","inputs":{"count":3,"offset":[1.8,0,0]}},
+    {"id":"smooth","op":"subsurface","inputs":{"levels":1}}
+  ],
+  "edges": [
+    {"from":"source","to":"array","input":0},
+    {"from":"array","to":"smooth","input":0}
+  ],
+  "output":"smooth",
+  "material":"graph-mat"
+}
+```
+
+```powershell
+.\blender.exe wave geometry set --name graph --data $graphJson --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"wave","params":{"feature":"geometry","action":"set","name":"graph","data":{"nodes":[{"id":"source","op":"cube","inputs":{"size":1}}],"edges":[],"output":"source"}}}' | .\blender.exe serve --dir .
+```
+
+MCP uses `scene_wave` with `feature: "geometry"` and the structured graph in `data`. Generated meshes are runtime-only and regenerated on load/render. Missing references, duplicate ids/inputs, cycles, unknown ops, invalid primitive values, missing materials and budget overflows return atomic JSON errors.
+
+**Limit:** this is a deterministic mesh graph with a fixed op set, not Blender's complete field/instancing/node-group ecosystem.
+
+### Milestone 13 proof
+
+![Deterministic procedural geometry graph proof](proof/milestone-13-geometry.png)
+
+This 640×420 SSAA 2 perspective ACES render uses one atomic scene call and one graph call to array three cubes, translate them, and apply smoothing subdivision. Two fresh CLI/RPC workflows and a repeat render produced byte-identical compact scene JSON and PNG. PNG SHA-256: `d450cf31146cceae0bedd44befaee1f10a21c66f49ffa6e14d2010c519374160`; scene SHA-256: `dd28cceba0d799710682ad077a08b9550fb83e3763334e6466e0ff26f0a6240e`. The reproducible input is [proof/milestone-13-geometry.scene.json](proof/milestone-13-geometry.scene.json). Blood checks pass with 453/453 tests; MCP unit tests pass 11/11, and the geometry MCP integration verifies 36 triangles in its fixture, canonical reordering, compact persistence, deterministic renders and cycle-error atomicity.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -560,7 +597,7 @@ This 640×420 SSAA 2 perspective ACES frame-12 render shows a 32-division wave g
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
 | `physics body\|cloth\|bake <node>` | Configure fixed-step rigid bodies or pinned cloth, or bake a rigid body to linear transform keyframes |
-| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently deterministic screen-space `fog`, seeded `hair`/`fur`, and frame-evaluated `ocean` wave grids |
+| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog`, `hair`/`fur`, `ocean`, and validated procedural `geometry` graphs |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
@@ -638,6 +675,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Fog is a normalized screen-space approximation, not depth-buffered participating media with light scattering.
 - Hair/fur uses capped deterministic tube strands, not groomed curves or hair dynamics.
 - Ocean is a four-component directional-wave surface, not CFD, spray, or a conservative water-volume solver.
+- Geometry graphs support a fixed deterministic mesh-op subset, not Blender fields, instances, or node groups.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
