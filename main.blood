@@ -618,7 +618,7 @@ pub struct CameraRequest {
 
 /// Message every surface returns when camera parameters cannot be understood.
 /// One string, one wording, so an agent can pattern-match on it.
-pub const CAMERA_ERROR: str = "invalid camera; view expects front, side, top or iso, projection expects orthographic or perspective, camera_pos/look_at expect x,y,z, and fov, focal, roll, near, far expect numbers. Perspective-only keys are rejected on orthographic renders."
+pub const CAMERA_ERROR: str = "invalid camera; view expects front, side, top or iso, projection expects orthographic or perspective, camera_pos/look_at/up expect x,y,z, and fov, focal, roll, near, far expect numbers. Perspective-only keys are rejected on orthographic renders."
 
 /// Optional finite number from a CLI key: absent -> `.Some(.None)`, present but
 /// not a number -> the whole option set is rejected.
@@ -692,11 +692,12 @@ pub fn cli_camera_request(cli: Cli, s: Scene, width: u32, height: u32) -> Option
     let roll = cli_optional_number(cli.opts, "roll") ?? { return .None }
     let near = cli_optional_number(cli.opts, "near") ?? { return .None }
     let far = cli_optional_number(cli.opts, "far") ?? { return .None }
+    let up = cli_optional_vec3(cli.opts, "up", "camera_up") ?? { return .None }
     if projection is .Orthographic {
-        let perspective_keys = pos is .Some(_) || target is .Some(_) || fov is .Some(_)
+        let perspective_keys = pos is .Some(_) || target is .Some(_) || up is .Some(_) || fov is .Some(_)
             || focal is .Some(_) || roll is .Some(_) || near is .Some(_) || far is .Some(_)
         if perspective_keys {
-            fail camera_invalid("camera_pos, look_at, fov, focal, roll, near and far only apply to perspective renders; add --projection perspective (or set \"orthographic\": false in the scene settings) because the fixed iso/front/side/top views ignore them")
+            fail camera_invalid("camera_pos, look_at, up, fov, focal, roll, near and far only apply to perspective renders; add --projection perspective (or set \"orthographic\": false in the scene settings) because the fixed iso/front/side/top views ignore them")
         }
     }
     // An explicit focal length wins; otherwise the scene's stored millimetres.
@@ -704,7 +705,7 @@ pub fn cli_camera_request(cli: Cli, s: Scene, width: u32, height: u32) -> Option
     let camera = perspective_camera(
         pos ?? s.camera.pos
         target ?? s.camera.target
-        s.camera.up
+        up ?? s.camera.up
         fov
         focal_value
         roll ?? settings.roll_deg

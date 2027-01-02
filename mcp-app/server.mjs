@@ -696,7 +696,7 @@ server.registerTool(
   "scene_render",
   {
     title: "Render Scene View",
-    description: "Render front, side, top, or iso view to PNG with optional SSAA (1, 2, 4) and shadows.",
+    description: "Render to PNG. Orthographic presets (front/side/top/iso) or a full perspective camera (pos/target/fov or focal mm/roll/near/far), with SSAA (1/2/4), shadows, and the filmic quality knobs (tone map, exposure, ambient, shadow radius/bias, sky/ground colours).",
     inputSchema: {
       view: viewSchema,
       out: z.string().optional(),
@@ -704,32 +704,43 @@ server.registerTool(
       height: z.number().int().min(64).max(2048).optional(),
       ssaa: z.union([z.literal(1), z.literal(2), z.literal(4)]).optional(),
       shadows: z.boolean().optional(),
+      projection: z.enum(["orthographic", "perspective"]).optional().describe('"perspective" uses the camera fields below; ortho presets ignore them'),
+      camera_pos: z.string().optional().describe('Camera position "x,y,z" (perspective only)'),
+      look_at: z.string().optional().describe('Target point "x,y,z" (perspective only)'),
+      up: z.string().optional().describe('Up vector "x,y,z", default "0,1,0"'),
+      fov: z.number().gt(1).lt(179).optional().describe("Vertical field of view in degrees; overrides focal"),
+      focal: z.number().positive().optional().describe("Focal length in mm on a 36 mm full-frame sensor (default 35)"),
+      roll: z.number().optional().describe("Camera roll / Dutch tilt in degrees"),
+      near: z.number().positive().optional(),
+      far: z.number().positive().optional(),
+      quality: z.boolean().optional().describe("Enable the filmic quality shading path"),
+      tone_map: z.enum(["fiction", "aces", "reinhard"]).optional(),
+      exposure: z.number().min(0).max(64).optional(),
+      ambient_intensity: z.number().min(0).max(4).optional(),
+      shadow_radius: z.number().min(0).max(32).optional().describe("PCF radius in texels; 0 = hard shadow"),
+      shadow_bias: z.number().min(0).max(16).optional(),
+      sky_color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
+      ground_color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
   },
-  async ({ view, out, width, height, ssaa, shadows, dir }) => {
+  async ({ view, out, width, height, ssaa, shadows, dir, ...rest }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
     const v = view || lastView;
     const w = width || DEFAULT_SIZE;
     const h = height || DEFAULT_SIZE;
-    if (out) {
-      const outPath = toPosixPath(resolve(targetDir, out));
-      const params = { view: v, out: outPath, width: w, height: h };
-      if (ssaa !== undefined) params.ssaa = ssaa;
-      if (shadows !== undefined) params.shadows = shadows;
-      const res = await client.call(targetDir, "render", params);
-      recordActivity("render", res?.ok ? `Rendered ${v} -> ${out}` : res?.error?.message || "failed", Boolean(res?.ok));
-      const state = await buildUiState(targetDir, { view: v, size: Math.min(w, h), lastAction: `Rendered ${v}` });
-      return makeToolResult(JSON.stringify(res), state, !res?.ok);
+    const params = { view: v, width: w, height: h };
+    if (ssaa !== undefined) params.ssaa = ssaa;
+    if (shadows !== undefined) params.shadows = shadows;
+    for (const [k, val] of Object.entries(rest)) {
+      if (val !== undefined) params[k] = val;
     }
-    recordActivity("render", `Rendered ${v} (${w}x${h})`, true);
-    const state = await buildUiState(targetDir, { view: v, size: Math.min(w, h), lastAction: `Rendered ${v}` });
-    return makeToolResult(
-      `Rendered view=${v} (${state.summary?.objects ?? 0} objects, ${state.summary?.total_tris ?? 0} tris).`,
-      state,
-      Boolean(state.previewError),
-    );
+    if (out) params.out = toPosixPath(resolve(targetDir, out));
+    const res = await client.call(targetDir, "render", params);
+    recordActivity("render", res?.ok ? `Rendered ${v}${params.projection === "perspective" ? " (perspective)" : ""}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { view: v, size: Math.min(w, h), lastAction: res?.ok ? `Rendered ${v}` : "Render failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
   },
 );
 
