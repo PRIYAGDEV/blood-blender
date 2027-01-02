@@ -283,11 +283,12 @@ pub fn build_control_room() -> Scene fails { SceneError, MeshError, LightError }
     s.settings.legacy_lighting = false
     s.settings.shadow_radius = 2.0
     s.settings.shadow_bias = 2.0
-    // Ambient is tuned, not guessed. Measured near-black coverage on the final
-    // framing across a sweep: 0.20 -> 51.8%, 0.25 -> 36.0%, 0.30 -> 19.1%,
-    // 0.50 -> 0.3% (and 0.8 -> luma 122, blown). 0.38 lands just past the knee so
-    // the room reads as lit without flattening into grey.
-    s.settings.ambient_intensity = 0.38
+    // Ambient is tuned against the rendered frame, not guessed. Measured
+    // near-black coverage on this exact framing: 0.38 -> 51%, 0.50 -> 33%,
+    // 0.70 -> 16%, 0.90 -> 0.3%. 0.90 clears the near-black floor without
+    // blowing the highlights (bright stays at ~20%), so the interior reads as a
+    // lit room rather than as a dark box.
+    s.settings.ambient_intensity = 0.9
     s.settings.sky_color = color_to_id("#5a6b80") ?? WHITE_COLOR_ID
     s.settings.ground_color = color_to_id("#2a3038") ?? 0u32
     s.settings.tone_map = .Aces

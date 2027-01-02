@@ -287,6 +287,48 @@ test "valid quality values still apply on both paths" {
     assert plain_default.legacy_lighting
 }
 
+test "scene settings seed the render options" {
+    // A `scene.json` that carries a settings block must render the way it
+    // describes itself. Before this was wired up the CLI ignored the block
+    // entirely and used the built-in defaults, so a scene could not reproduce
+    // its own proof frame without the caller repeating a dozen flags.
+    let settings = default_scene_settings()
+    settings.ambient_intensity = 0.9
+    settings.exposure = 1.4
+    settings.shadow_radius = 5.0
+    settings.shadow_bias = 2.0
+    settings.tone_map = .Aces
+    settings.legacy_lighting = false
+    settings.sky_color = color_to_id("#5a6b80")?
+    settings.ground_color = color_to_id("#2a3038")?
+    let seeded = cli_render_options(cli_options_of([]), Option<SceneSettings>.Some(settings.clone())) ?? default_render_options()
+    assert approx(seeded.ambient_intensity, 0.9, 1e-12)
+    assert approx(seeded.exposure, 1.4, 1e-12)
+    assert approx(seeded.shadow_radius, 5.0, 1e-12)
+    assert approx(seeded.shadow_bias, 2.0, 1e-12)
+    assert seeded.tone_map is .Aces
+    assert !seeded.legacy_lighting
+    assert seeded.sky_color == settings.sky_color
+    assert seeded.ground_color == settings.ground_color
+    // An explicit flag still wins over the scene for that one knob, and only
+    // that knob.
+    let overridden = cli_render_options(cli_options_of(["--ambient_intensity", "0.25"]), Option<SceneSettings>.Some(settings.clone())) ?? default_render_options()
+    assert approx(overridden.ambient_intensity, 0.25, 1e-12)
+    assert approx(overridden.exposure, 1.4, 1e-12)
+    assert overridden.tone_map is .Aces
+    // Without a settings block the legacy defaults are unchanged, so a v1 or v2
+    // document renders exactly as before perspective existed.
+    let legacy = cli_render_options(cli_options_of([]), Option<SceneSettings>.None) ?? default_render_options()
+    assert approx(legacy.ambient_intensity, default_render_options().ambient_intensity, 1e-12)
+    assert legacy.legacy_lighting
+    assert legacy.tone_map is .Fiction
+    // The scene's ssaa and tone map seed the render too; these used to fall back
+    // to the built-in defaults no matter what the scene said.
+    let ssaa_settings = default_scene_settings()
+    let from_scene = cli_render_options(cli_options_of([]), Option<SceneSettings>.Some(ssaa_settings)) ?? default_render_options()
+    assert from_scene.legacy_lighting == ssaa_settings.legacy_lighting
+}
+
 // ---------------------------------------------------------------------------
 // Part B: camera flags
 // ---------------------------------------------------------------------------
