@@ -834,6 +834,19 @@ fn cli_motion_frame(cli: Cli, index: u64) -> Option<u64> {
     .Some(frame)
 }
 
+/// Optional numeric keyframe channel flag. Absent -> .Some(.None) so the
+/// channel keeps whatever the key already carried; present but not a number
+/// rejects the whole command before the scene is touched. Finiteness and the
+/// [0, 1] range are validated by motion_set_keyframe so CLI and RPC share one
+/// rule and one error wording.
+fn cli_keyframe_channel(o: Options, key: str) -> Option<Option<f64>> {
+    if o.get(key) is .Some(text) {
+        let value = std.num.parse_f64(text.trim()) ?? { return .None }
+        return .Some(.Some(value))
+    }
+    .Some(.None)
+}
+
 fn cli_motion_transform(o: Options, base: Transform) -> Option<Transform> {
     let pos = base.pos
     let rot = base.rot_deg
@@ -910,8 +923,17 @@ fn run_keyframe(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     } else {
         cli.opts.get("loop")
     }
+    let metallic = cli_keyframe_channel(cli.opts, "metallic") ?? {
+        return fail_with(.InvalidParams, "keyframe --metallic must be a number between 0 and 1", cli.json, "null")
+    }
+    let roughness = cli_keyframe_channel(cli.opts, "roughness") ?? {
+        return fail_with(.InvalidParams, "keyframe --roughness must be a number between 0 and 1", cli.json, "null")
+    }
+    let alpha = cli_keyframe_channel(cli.opts, "alpha") ?? {
+        return fail_with(.InvalidParams, "keyframe --alpha must be a number between 0 and 1", cli.json, "null")
+    }
     let before_text = scene_to_json(s)
-    let updated = motion_set_keyframe(move s, name, frame, transform, cli.opts.get("easing"), loop_mode) catch {
+    let updated = motion_set_keyframe(move s, name, frame, transform, cli.opts.get("easing"), loop_mode, metallic, roughness, alpha) catch {
         error => return fail_motion_with(error, cli.json)
     }
     let track = motion_track_json(updated, name) catch {

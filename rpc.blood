@@ -353,8 +353,21 @@ fn rpc_keyframe(method: str, params: std.json.Value, dir: str, max_tris: u64) ->
             error => return agent_error_envelope(error)
         }
     }
+    // Material channels: absent or null keeps whatever the key already carried;
+    // a present non-number or non-finite value rejects the call before the
+    // scene is touched, and the [0, 1] range is enforced by motion_set_keyframe
+    // so both transports share one rule and one error wording.
+    let metallic = rpc_optional_number(params, "metallic") ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "keyframe metallic must be a number between 0 and 1" }, "null")
+    }
+    let roughness = rpc_optional_number(params, "roughness") ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "keyframe roughness must be a number between 0 and 1" }, "null")
+    }
+    let alpha = rpc_optional_number(params, "alpha") ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "keyframe alpha must be a number between 0 and 1" }, "null")
+    }
     let before_text = scene_to_json(s)
-    let updated = motion_set_keyframe(move s, name, frame, transform, easing, loop_mode) catch {
+    let updated = motion_set_keyframe(move s, name, frame, transform, easing, loop_mode, metallic, roughness, alpha) catch {
         error => return motion_error_envelope(error)
     }
     let track = motion_track_json(updated, name) catch {
