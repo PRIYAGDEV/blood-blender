@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op import light particle rig physics wave inspect snapshot rollback keyframe render render-layers render-frame export serve proof-scene"
+const VERBS: str = "new add op import light particle rig physics wave inspect snapshot rollback keyframe render render-layers sequence-render render-frame export serve proof-scene"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -888,6 +888,43 @@ fn run_proof_scene(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with("{\"written\":\"$escaped_out\",\"objects\":$objects}", cli.json, summary_json(s))
 }
 
+fn run_sequence(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = cli.opts.get("data") ?? {
+        return fail_with(.Usage, "sequence-render requires --data with fps, frame range and clips", cli.json, "null")
+    }
+    let data = wave_json_value(text) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let config = sequence_parse(data) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let out = cli.opts.get("out") ?? "sequence"
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let options = cli_render_options(cli.opts, Option<SceneSettings>.Some(s.settings.clone())) ?? {
+        return fail_with(.Usage, "invalid sequence-render options", cli.json, "null")
+    }
+    let request = cli_camera_request(cli, s, config.width, config.height) catch {
+        CameraError.Invalid { message } => return fail_with(.Usage, message, cli.json, "null"),
+    } ?? {
+        return fail_with(.Usage, CAMERA_ERROR, cli.json, "null")
+    }
+    let textured = texture_load_scene(s.clone(), cli.dir) catch {
+        error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+    }
+    let options = hdri_render_options(textured, cli.dir, options) catch {
+        error => return fail_with(.InvalidScene, wave_error_message(error), cli.json, "null"),
+    }
+    let result = sequence_render(textured, config, request, options, cli.dir, out) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    sequence_write(result) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    ok_with(result.manifest, cli.json, summary_json(s))
+}
+
 fn run_render_layers(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let text = cli.opts.get("data") ?? {
         return fail_with(.Usage, "render-layers requires --data with layers and optional composite", cli.json, "null")
@@ -1744,6 +1781,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_render(cli)
     } else if verb == "render-layers" {
         run_render_layers(cli)
+    } else if verb == "sequence-render" {
+        run_sequence(cli)
     } else if verb == "keyframe" {
         run_keyframe(cli)
     } else if verb == "render-frame" {

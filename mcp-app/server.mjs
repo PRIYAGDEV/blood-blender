@@ -908,6 +908,36 @@ server.registerTool(
 );
 
 server.registerTool(
+  "scene_sequence_render",
+  {
+    title: "Render Video Sequence",
+    description: "Render a deterministic timeline of current-scene, solid-color, and PNG clips with opacity and fades to numbered PNG frames, an uncompressed AVI, and a JSON manifest.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ fps, start, end, width, height, background?, clips: [{ name, kind: scene|color|image, start, end, opacity?, fade_in?, fade_out?, color?, image? }] }"),
+      view: viewSchema,
+      out: z.string().optional().describe("Output prefix for numbered PNGs, <prefix>.avi, and <prefix>.json"),
+      ssaa: z.union([z.literal(1), z.literal(2), z.literal(4)]).optional(),
+      shadows: z.boolean().optional(),
+      projection: z.enum(["orthographic", "perspective"]).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, view, out, ssaa, shadows, projection, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = { data, view: view || lastView };
+    if (ssaa !== undefined) params.ssaa = ssaa;
+    if (shadows !== undefined) params.shadows = shadows;
+    if (projection !== undefined) params.projection = projection;
+    params.out = toPosixPath(resolve(targetDir, out || "sequence"));
+    const res = await client.call(targetDir, "sequence_render", params);
+    recordActivity("sequence_render", res?.ok ? "Rendered video sequence" : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { view, lastAction: res?.ok ? "Rendered sequence" : "Sequence render failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
   "scene_render_layers",
   {
     title: "Render Layers and Passes",

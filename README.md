@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 491 tests
+   blood test      # 496 tests
    blood build     # produces blender.exe
    ```
 
@@ -77,6 +77,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe wave paint set --name color --target cube1 --uv 0.5,0.5,0 --radius 0.25 --strength 0.8 --color '#ff6038' --brush circle --image cube1-paint.png --resolution 64 --dir . --json
 .\blender.exe wave hdri set --name studio --image studio.hdr --intensity 1.2 --rotation 25 --dir . --json
 .\blender.exe render-layers --data '{"layers":[{"name":"hero","objects":["cube1"],"passes":["combined","depth","normal","mask"]}],"composite":[{"layer":"hero"}],"background":"#101820"}' --out layers --dir . --json
+.\blender.exe sequence-render --data '{"fps":24,"start":0,"end":23,"width":256,"height":192,"clips":[{"name":"scene","kind":"scene","start":0,"end":23},{"name":"fade","kind":"color","color":"#ff6038","start":0,"end":23,"opacity":0.2,"fade_in":6,"fade_out":6}]}' --out sequence --dir . --json
 .\blender.exe physics body cube1 --mass 2 --velocity 0.8,-1.5,0 --angular_velocity 0,0,35 --gravity on --restitution 0.55 --dir . --json
 .\blender.exe physics cloth cube1 --pinned 0,1,2 --gravity on --damping 0.96 --stiffness 0.65 --dir . --json
 .\blender.exe physics bake cube1 --start 0 --end 48 --dir . --json
@@ -731,6 +732,27 @@ Composite entries run in declaration order with `over` or `add` and opacity 0..1
 
 This 640×420 SSAA 2 perspective ACES composite uses ground, matte, metal, and additive glow layers with cross-layer shadows. Representative [depth](proof/milestone-19-depth.png), [normal](proof/milestone-19-normal.png), [emission](proof/milestone-19-emission.png), and [mask](proof/milestone-19-mask.png) passes are included; debug passes have transparent backgrounds. Two fresh CLI workflows and a repeat composite produced byte-identical scene JSON and all 14 pass/composite PNGs. Composite SHA-256: `5f1d839d1beda7d39d5d4588de7a30783381972bd0e223fb8a495721721406a4`; scene SHA-256: `86af3df14b423ec24f95bc921ccbfcdbdfa7919a17f7a6cf9c6ef28e9d1ee612`; layer config SHA-256: `3939acb3df4312b99bd42b5af25807f538a4650655297ce09593c70dbd77e030`. Reproduce with [proof/milestone-19-layers.scene.json](proof/milestone-19-layers.scene.json) and [proof/milestone-19-layers.json](proof/milestone-19-layers.json). Blood checks pass with 491/491 tests, including exact alpha pixels and shadow-enabled full-scene alignment in both projections; MCP unit tests pass 11/11, and the layer MCP integration verifies eight outputs across two independent workflows.
 
+## Deterministic video sequencer
+
+`sequence-render` evaluates a timeline in one call and writes numbered PNG frames, an uncompressed 24-bit AVI, and a JSON manifest without mutating scene.json or history. Timeline JSON accepts `fps` (1..60), inclusive `start`/`end`, `width`/`height` (1..512), `background`, and up to 16 `clips`. Clip kinds are `scene` (the current scene and its animation), `color` (solid `#rrggbb`), and `image` (a relative PNG). Every clip has an inclusive frame range, opacity 0..1, and optional `fade_in`/`fade_out` in frames.
+
+```powershell
+.\blender.exe sequence-render --data $timelineJson --out sequence --ssaa 1 --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"sequence_render","params":{"out":"sequence","data":{"fps":24,"start":0,"end":23,"width":256,"height":192,"clips":[{"name":"scene","kind":"scene","start":0,"end":23}]}}}' | .\blender.exe serve --dir .
+```
+
+MCP uses `scene_sequence_render` with the same timeline `data`, output prefix, view/projection, SSAA, and shadow controls. Outputs are `<prefix>-000000.png` (six-digit frame number), `<prefix>.avi`, and `<prefix>.json`. Manifest media paths are relative to the scene directory, so moving a project does not change its bytes. All image inputs are loaded before rendering; missing or malformed inputs return clean JSON errors before output writing.
+
+Scene strips sample keyframes, rig/physics poses, wave features, and particles at each timeline frame while reusing one base-scene camera and bounds, preventing orthographic camera pumping. PNG strips use deterministic nearest-neighbor scaling. Clips composite in declaration order with fixed-point opacity and fades; fade endpoints have zero weight. The AVI writer emits deterministic bottom-up BGR rows, row padding, `hdrl`/`movi`/`idx1` chunks, and one index entry per frame.
+
+**Limit:** scene strips are CPU raster only and disable refraction, bloom, fog, path tracing, and temporal blur. Image strips support PNG only and stretch to the timeline dimensions. AVI is uncompressed video without audio or codecs. The sequencer caps work at 240 frames, 4,000,000 total pixels, and 24MB of raw frame data.
+
+### Milestone 20 proof
+
+![Deterministic video sequencer proof](proof/milestone-20-sequence.png)
+
+This 256×192, 24 fps, 24-frame sequence moves and rotates a cube from left to right with a warm fade and short blue flash. [First](proof/milestone-20-first.png) and [last](proof/milestone-20-last.png) frames are included alongside the [uncompressed AVI](proof/milestone-20-sequence.avi), which `file` identifies as RIFF AVI at 256×192 and approximately 24 fps. Two fresh CLI workflows and a repeat render produced byte-identical frames, AVI, manifest, and scene JSON. Mid-frame SHA-256: `a8957c03121b5991eb03d71067e9ebdba4e537a3eebd7908447cd8bcab48b24c`; AVI SHA-256: `f17c62ebd0f8a4461a34c655c1cbfe71cf657edecb6b11a94b5ec2ce39dddebb`; scene SHA-256: `d7822596176d1fc9b784a4122c21b8d29030da441934d54193ab100fb80200ab`; timeline SHA-256: `d22fc71e34dc83b68237e856524c77f01c820abea83fc95278523a98f0f1c7d3`. Reproduce with [proof/milestone-20-sequence.scene.json](proof/milestone-20-sequence.scene.json) and [proof/milestone-20-timeline.json](proof/milestone-20-timeline.json). Blood checks pass with 496/496 tests, including exact fades, PNG scaling, AVI binary layout, and animated scene strips; MCP unit tests pass 11/11, and the sequencer MCP integration verifies independent frames, AVI, and portable manifest bytes.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -750,6 +772,7 @@ This 640×420 SSAA 2 perspective ACES composite uses ground, matte, metal, and a
 | `keyframe set\|list\|delete <node> [frame]` | Set, list, or delete per-node transform keys with optional track easing and loop mode; `set` also patches `--metallic`/`--roughness`/`--alpha` material channels (0..1) |
 | `render` | Software-render a view to PNG with camera, SSAA, shadows, tone mapping, deterministic bloom, or opt-in fixed-seed path tracing with denoising and depth of field; default 512×512, SSAA 2 |
 | `render-layers` | Render named object layers to combined/depth/normal/emission/mask PNGs and an ordered over/add composite from one `--data` call |
+| `sequence-render` | Render scene/color/PNG timeline clips with opacity and fades to numbered PNGs, deterministic raw AVI, and a portable JSON manifest |
 | `render-frame <frame>` | Sample animation tracks, rig poses, physics, and particle ages, then render without mutating scene or history; path mode also supports five-tap motion blur |
 | `export` | Write deterministic OBJ, embedded-buffer glTF 2.0, ASCII PLY/STL/FBX/USDA; explicit `--format` wins, then extension |
 | `serve` | JSON-RPC over stdin/stdout |
@@ -829,6 +852,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Texture painting edits UV PNG texels only; stroke deletion and scene undo/redo do not restore earlier image bytes.
 - HDRI uses low-frequency L2 spherical harmonics and 64 projection samples; raster backgrounds stay solid and reflections are not sharp mirror lookups.
 - Render layers are raster-only, disable refraction/bloom/fog in pass outputs, and cap total work at 16M samples; compositing is ordered over/add rather than a full node graph.
+- The sequencer is raster-only, stretches PNG clips, and writes uncompressed silent AVI with 240-frame/4M-pixel/24MB caps rather than compressed audio-video codecs.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.

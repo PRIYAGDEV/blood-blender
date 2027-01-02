@@ -1,0 +1,493 @@
+namespace blender
+
+const SEQUENCE_MAX_FRAMES: u64 = 240
+const SEQUENCE_MAX_CLIPS: u64 = 16
+const SEQUENCE_MAX_PIXELS: u64 = 4_000_000
+const SEQUENCE_MAX_AVI_BYTES: u64 = 24_000_000
+
+pub struct SequenceClip {
+    pub name: str
+    pub kind: str
+    pub start: u64
+    pub end: u64
+    pub opacity: f64
+    pub fade_in: u64
+    pub fade_out: u64
+    pub color: u32
+    pub image: str
+}
+
+pub struct SequenceConfig {
+    pub fps: u64
+    pub start: u64
+    pub end: u64
+    pub width: u32
+    pub height: u32
+    pub background: u32
+    pub clips: Vec<SequenceClip>
+}
+
+pub struct SequenceFrame {
+    pub frame: u64
+    pub path: str
+    pub png: Vec<u8>
+    pub pixels: Vec<u8>
+}
+
+pub struct SequenceResult {
+    pub frames: Vec<SequenceFrame>
+    pub avi_path: str
+    pub avi: Vec<u8>
+    pub manifest_path: str
+    pub manifest: str
+}
+
+fn sequence_valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        let alpha = byte >= 65u8 && byte <= 90u8 || byte >= 97u8 && byte <= 122u8
+        let digit = byte >= 48u8 && byte <= 57u8
+        if !alpha && !digit && byte != 45u8 && byte != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn sequence_path(path: str) -> () fails { WaveError } {
+    if path.is_empty() || path.starts_with("/") || path.starts_with("\\") || path.contains("..") || (path.len() > 1u64 && path.byte(1) == 58u8) {
+        fail wave_invalid("sequence image must be a relative path without '..'")
+    }
+}
+
+pub fn sequence_parse(data: std.json.Value) -> SequenceConfig fails { WaveError } {
+    if !data.is_object() {
+        fail wave_invalid("sequence data must be an object")
+    }
+    let fps = wave_u64(data, "fps", 24u64)?
+    let start = wave_u64(data, "start", 0u64)?
+    let end = wave_u64(data, "end", 47u64)?
+    let width = wave_u64(data, "width", 256u64)?
+    let height = wave_u64(data, "height", 192u64)?
+    if fps == 0u64 || fps > 60u64 {
+        fail wave_invalid("sequence fps must be between 1 and 60")
+    }
+    if end < start || end - start + 1u64 > SEQUENCE_MAX_FRAMES {
+        fail wave_invalid("sequence frame range must be inclusive and contain at most 240 frames")
+    }
+    if width == 0u64 || height == 0u64 || width > 512u64 || height > 512u64 || width * height > 512u64 * 512u64 {
+        fail wave_invalid("sequence dimensions must be between 1 and 512")
+    }
+    let frame_count = end - start + 1u64
+    if width * height * frame_count > SEQUENCE_MAX_PIXELS {
+        fail wave_invalid("sequence exceeds the 4000000-pixel safety cap")
+    }
+    let background_text = wave_string(data, "background", "#000000")?
+    let background = color_to_id(background_text) catch {
+        _ => fail wave_invalid("sequence background must use #rrggbb")
+    }
+    let raw_clips = data.get_view("clips") ?? {
+        fail wave_invalid("sequence requires a clips array")
+    }
+    if !raw_clips.is_array() || raw_clips.len() == 0u64 || raw_clips.len() > SEQUENCE_MAX_CLIPS {
+        fail wave_invalid("sequence clips must contain between 1 and 16 entries")
+    }
+    let clips = Vec.new<SequenceClip>()
+    for i in 0..raw_clips.len() {
+        let raw = raw_clips.at_view(i) ?? {
+            fail wave_invalid("sequence clip is missing")
+        }
+        if !raw.is_object() {
+            fail wave_invalid("each sequence clip must be an object")
+        }
+        let name = wave_string(raw, "name", "")?
+        if !sequence_valid_name(name) {
+            fail wave_invalid("sequence clip names must be 1..64 letters, digits, '_' or '-'")
+        }
+        for existing in clips {
+            if existing.name == name {
+                fail wave_invalid("duplicate sequence clip name '$name'")
+            }
+        }
+        let kind = wave_string(raw, "kind", "scene")?
+        if kind != "scene" && kind != "color" && kind != "image" {
+            fail wave_invalid("sequence clip kind must be scene, color or image")
+        }
+        let clip_start = wave_u64(raw, "start", start)?
+        let clip_end = wave_u64(raw, "end", end)?
+        if clip_end < clip_start || clip_start < start || clip_end > end {
+            fail wave_invalid("sequence clip '$name' range must stay inside the timeline")
+        }
+        let opacity = wave_number(raw, "opacity", 1.0)?
+        if opacity < 0.0 || opacity > 1.0 {
+            fail wave_invalid("sequence clip opacity must be between 0 and 1")
+        }
+        let fade_in = wave_u64(raw, "fade_in", 0u64)?
+        let fade_out = wave_u64(raw, "fade_out", 0u64)?
+        if fade_in > SEQUENCE_MAX_FRAMES || fade_out > SEQUENCE_MAX_FRAMES {
+            fail wave_invalid("sequence fades must be between 0 and 240 frames")
+        }
+        let color_text = wave_string(raw, "color", "#ffffff")?
+        let color = color_to_id(color_text) catch {
+            _ => fail wave_invalid("sequence clip color must use #rrggbb")
+        }
+        let image = wave_string(raw, "image", "")?
+        if kind == "image" {
+            sequence_path(image)?
+            if !std.text.ascii_lower_str(image).ends_with(".png") {
+                fail wave_invalid("sequence image clips require a .png path")
+            }
+        }
+        let _ = clips.push(SequenceClip { name, kind, start: clip_start, end: clip_end, opacity, fade_in, fade_out, color, image })
+    }
+    SequenceConfig { fps, start, end, width: width.to_u32(), height: height.to_u32(), background, clips }
+}
+
+fn sequence_load_images(config: SequenceConfig, dir: str) -> Vec<Option<image.Image>> needs { std.sys.Fs } fails { WaveError } {
+    let loaded = Vec.new<Option<image.Image>>()
+    for clip in config.clips {
+        if clip.kind == "image" {
+            let path = std.path.join(dir, clip.image)
+            let bytes = std.sys.Fs.read(path) catch {
+                _ => fail wave_invalid("could not read sequence image '${clip.image}'")
+            }
+            let decoded = image.decode(bytes, image.Caps { max_pixels: SEQUENCE_MAX_PIXELS }) catch {
+                _ => fail wave_invalid("sequence image '${clip.image}' is not a valid supported PNG")
+            }
+            if decoded.w == 0u32 || decoded.h == 0u32 || decoded.pixels.len() != decoded.w.to_u64() * decoded.h.to_u64() * 4u64 {
+                fail wave_invalid("sequence image '${clip.image}' has invalid dimensions")
+            }
+            let _ = loaded.push(.Some(decoded))
+        } else {
+            let _ = loaded.push(.None)
+        }
+    }
+    loaded
+}
+
+fn sequence_blend(mut pixels: Vec<u8>, index: u64, r: u8, g: u8, b: u8, a: u8, weight: u64) -> () {
+    if weight == 0u64 || a == 0u8 {
+        return
+    }
+    let source_alpha = (a.to_u64() * weight + 512u64) / 1024u64
+    if source_alpha == 0u64 {
+        return
+    }
+    let destination_alpha = pixels[index + 3u64].to_u64()
+    let alpha = source_alpha * 255u64 + destination_alpha * (255u64 - source_alpha)
+    if alpha == 0u64 {
+        return
+    }
+    let source: [u8; 3] = [r, g, b]
+    for channel in 0..3u64 {
+        let numerator = source[channel].to_u64() * source_alpha * 255u64 + pixels[index + channel].to_u64() * destination_alpha * (255u64 - source_alpha)
+        pixels[index + channel] = ((numerator + alpha / 2u64) / alpha).to_u8()
+    }
+    pixels[index + 3u64] = ((alpha + 127u64) / 255u64).to_u8()
+}
+
+fn sequence_weight(clip: SequenceClip, frame: u64) -> u64 {
+    let fade = 1024u64
+    if clip.fade_in > 0u64 && frame - clip.start < clip.fade_in {
+        fade = (frame - clip.start) * 1024u64 / clip.fade_in
+    }
+    if clip.fade_out > 0u64 && clip.end - frame < clip.fade_out {
+        let outgoing = (clip.end - frame) * 1024u64 / clip.fade_out
+        fade = std.f64.min(fade.to_f64(), outgoing.to_f64()).to_u64()
+    }
+    let opacity = (clip.opacity * 1024.0 + 0.5).to_u64()
+    opacity * fade / 1024u64
+}
+
+fn sequence_frame_path(prefix: str, frame: u64) -> str {
+    let number = ""
+    std.text.push_u64_pad_start(mut number, frame, 6u64, std.text.Char(48u32))
+    "${prefix}-${number}.png"
+}
+
+fn sequence_fourcc(move out: Vec<u8>, text: str) -> Vec<u8> {
+    out.push_bytes(std.bytes.of_str(text))
+    out
+}
+
+fn sequence_chunk(move out: Vec<u8>, id: str, payload: Vec<u8>) -> Vec<u8> {
+    out = sequence_fourcc(move out, id)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload.view_of())
+    if payload.len() % 2u64 == 1u64 {
+        let _ = out.push(0u8)
+    }
+    out
+}
+
+pub fn sequence_avi(frames: Vec<SequenceFrame>, fps: u64, width: u32, height: u32) -> Vec<u8> fails { WaveError } {
+    if frames.is_empty() || fps == 0u64 || width == 0u32 || height == 0u32 {
+        fail wave_invalid("AVI requires frames, fps and nonzero dimensions")
+    }
+    let row_bytes = width.to_u64() * 3u64
+    let stride = (row_bytes + 3u64) & 18446744073709551612u64
+    let frame_bytes = stride * height.to_u64()
+    if frame_bytes * frames.len() > SEQUENCE_MAX_AVI_BYTES {
+        fail wave_invalid("AVI exceeds the 24000000-byte safety cap")
+    }
+    let avih = Vec.new<u8>()
+    avih.push_u32_le((1_000_000u64 / fps).to_u32())
+    avih.push_u32_le((frame_bytes * fps).to_u32())
+    avih.push_u32_le(0u64.to_u32())
+    avih.push_u32_le(16u64.to_u32())
+    avih.push_u32_le(frames.len().to_u32())
+    avih.push_u32_le(0u64.to_u32())
+    avih.push_u32_le(1u64.to_u32())
+    avih.push_u32_le(frame_bytes.to_u32())
+    avih.push_u32_le(width.to_u64().to_u32())
+    avih.push_u32_le(height.to_u64().to_u32())
+    for _ in 0..4u64 {
+        avih.push_u32_le(0u64.to_u32())
+    }
+    let strh = Vec.new<u8>()
+    strh = sequence_fourcc(move strh, "vids")
+    strh = sequence_fourcc(move strh, "DIB ")
+    strh.push_u32_le(0u64.to_u32())
+    strh.push_u16_le(0u16)
+    strh.push_u16_le(0u16)
+    strh.push_u32_le(0u64.to_u32())
+    strh.push_u32_le(1u64.to_u32())
+    strh.push_u32_le(fps.to_u32())
+    strh.push_u32_le(0u64.to_u32())
+    strh.push_u32_le(frames.len().to_u32())
+    strh.push_u32_le(frame_bytes.to_u32())
+    strh.push_u32_le(0xffffffffu64.to_u32())
+    strh.push_u32_le(0u64.to_u32())
+    strh.push_u16_le(0u16)
+    strh.push_u16_le(0u16)
+    strh.push_u16_le(width.to_u16())
+    strh.push_u16_le(height.to_u16())
+    let strf = Vec.new<u8>()
+    strf.push_u32_le(40u64.to_u32())
+    strf.push_u32_le(width.to_u64().to_u32())
+    strf.push_u32_le(height.to_u64().to_u32())
+    strf.push_u16_le(1u16)
+    strf.push_u16_le(24u16)
+    strf.push_u32_le(0u64.to_u32())
+    strf.push_u32_le(frame_bytes.to_u32())
+    strf.push_u32_le(0u64.to_u32())
+    strf.push_u32_le(0u64.to_u32())
+    strf.push_u32_le(0u64.to_u32())
+    strf.push_u32_le(0u64.to_u32())
+    let strl = Vec.new<u8>()
+    strl = sequence_fourcc(move strl, "strl")
+    strl = sequence_chunk(move strl, "strh", strh)
+    strl = sequence_chunk(move strl, "strf", strf)
+    let hdrl = Vec.new<u8>()
+    hdrl = sequence_fourcc(move hdrl, "hdrl")
+    hdrl = sequence_chunk(move hdrl, "avih", avih)
+    hdrl = sequence_chunk(move hdrl, "LIST", strl)
+    let movi = Vec.new<u8>()
+    movi = sequence_fourcc(move movi, "movi")
+    let index = Vec.new<u8>()
+    let offset = 4u64
+    for frame in frames {
+        if frame.pixels.len() != width.to_u64() * height.to_u64() * 4u64 {
+            fail wave_invalid("AVI frame has inconsistent RGBA dimensions")
+        }
+        let data = Vec.with_capacity<u8>(frame_bytes)
+        for y in 0..height.to_u64() {
+            let source_y = height.to_u64() - 1u64 - y
+            for x in 0..width.to_u64() {
+                let source = (source_y * width.to_u64() + x) * 4u64
+                let _ = data.push(frame.pixels[source + 2u64])
+                let _ = data.push(frame.pixels[source + 1u64])
+                let _ = data.push(frame.pixels[source])
+            }
+            for _ in 0..stride - row_bytes {
+                let _ = data.push(0u8)
+            }
+        }
+        index = sequence_fourcc(move index, "00db")
+        index.push_u32_le(16u64.to_u32())
+        index.push_u32_le(offset.to_u32())
+        index.push_u32_le(frame_bytes.to_u32())
+        movi = sequence_chunk(move movi, "00db", data)
+        offset += 8u64 + frame_bytes + frame_bytes % 2u64
+    }
+    let body = Vec.new<u8>()
+    body = sequence_fourcc(move body, "AVI ")
+    body = sequence_chunk(move body, "LIST", hdrl)
+    body = sequence_chunk(move body, "LIST", movi)
+    body = sequence_chunk(move body, "idx1", index)
+    let out = Vec.new<u8>()
+    out = sequence_fourcc(move out, "RIFF")
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    if out.len() > SEQUENCE_MAX_AVI_BYTES + 1024u64 {
+        fail wave_invalid("AVI container exceeds the safety cap")
+    }
+    out
+}
+
+fn sequence_manifest(config: SequenceConfig, frames: Vec<SequenceFrame>, avi_path: str, manifest_path: str) -> str {
+    let out = "{\"fps\":${config.fps},\"start\":${config.start},\"end\":${config.end},\"width\":${config.width},\"height\":${config.height},\"frame_count\":${frames.len()},\"avi\":\"${json_escape(avi_path)}\",\"clips\":["
+    for i in 0..config.clips.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let clip = config.clips[i]
+        let name = json_escape(clip.name)
+        let kind = json_escape(clip.kind)
+        out.push("{\"name\":\"$name\",\"kind\":\"$kind\",\"start\":${clip.start},\"end\":${clip.end}}")
+    }
+    out.push("],\"frames\":[")
+    for i in 0..frames.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let path = json_escape(frames[i].path)
+        out.push("{\"frame\":${frames[i].frame},\"path\":\"$path\"}")
+    }
+    out.push("],\"manifest\":\"${json_escape(manifest_path)}\"}")
+    out
+}
+
+pub fn sequence_render(s: Scene, config: SequenceConfig, request: CameraRequest, options: RenderOptions, dir: str, prefix: str) -> SequenceResult needs { std.sys.Fs } fails { WaveError } {
+    if prefix.is_empty() {
+        fail wave_invalid("sequence out prefix must not be empty")
+    }
+    let loaded = sequence_load_images(config, dir)?
+    let scene = s.clone()
+    for i in 0..scene.materials.len() {
+        scene.materials[i].transmission = 0.0
+    }
+    let bounds = scene_bounds(scene) catch {
+        _ => fail wave_invalid("could not compute sequence scene bounds")
+    }
+    let scene_options = options
+    scene_options.transparent_background = true
+    scene_options.path_tracing = false
+    scene_options.denoise = false
+    scene_options.motion_blur = false
+    scene_options.dof_aperture = 0.0
+    scene_options.bloom_intensity = 0.0
+    let background = color_to_vec3(id_to_color(config.background)) catch {
+        _ => fail wave_invalid("sequence background color is invalid")
+    }
+    let frames = Vec.new<SequenceFrame>()
+    for frame in config.start..config.end + 1u64 {
+        let pixels = Vec.filled<u8>(config.width.to_u64() * config.height.to_u64() * 4u64, 255u8)
+        for i in 0..config.width.to_u64() * config.height.to_u64() {
+            pixels[i * 4u64] = (std.f64.clamp(background.x, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            pixels[i * 4u64 + 1u64] = (std.f64.clamp(background.y, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            pixels[i * 4u64 + 2u64] = (std.f64.clamp(background.z, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        }
+        let scene_image: Option<image.Image> = .None
+        for clip in config.clips {
+            if clip.kind == "scene" && frame >= clip.start && frame <= clip.end && sequence_weight(clip, frame) > 0u64 && scene_image.is_none() {
+                let posed = motion_sample_scene(scene.clone(), frame) catch {
+                    _ => fail wave_invalid("could not sample scene clip at frame $frame")
+                }
+                let prepared = wave_prepare_scene(posed, frame) catch {
+                    error => fail wave_invalid("could not prepare scene clip at frame $frame: ${wave_error_message(error)}")
+                }
+                let expanded = particle_render_scene(prepared, frame) catch {
+                    error => fail wave_invalid("could not expand scene clip particles at frame $frame: ${particle_error_message(error)}")
+                }
+                for i in 0..expanded.materials.len() {
+                    expanded.materials[i].transmission = 0.0
+                }
+                let png = match request.projection {
+                    .Orthographic => {
+                        let camera = Camera.new(request.view, config.width, config.height, bounds)
+                        render_png_with_camera(expanded, camera, bounds, config.width, config.height, scene_options) catch {
+                            _ => fail wave_invalid("could not render scene clip at frame $frame")
+                        }
+                    }
+                    .Perspective => {
+                        render_perspective_png_bounded(expanded, request.camera, bounds, config.width, config.height, scene_options) catch {
+                            _ => fail wave_invalid("could not render scene clip at frame $frame")
+                        }
+                    }
+                }
+                let decoded = image.decode(png, image.Caps { max_pixels: config.width.to_u64() * config.height.to_u64() }) catch {
+                    _ => fail wave_invalid("could not decode scene clip at frame $frame")
+                }
+                scene_image = .Some(decoded)
+            }
+        }
+        for clip_index in 0..config.clips.len() {
+            let clip = config.clips[clip_index]
+            if frame < clip.start || frame > clip.end {
+                continue
+            }
+            let weight = sequence_weight(clip, frame)
+            if weight == 0u64 {
+                continue
+            }
+            if clip.kind == "color" {
+                let color = color_to_vec3(id_to_color(clip.color)) catch {
+                    _ => fail wave_invalid("sequence clip color is invalid")
+                }
+                let r = (std.f64.clamp(color.x, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                let g = (std.f64.clamp(color.y, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                let b = (std.f64.clamp(color.z, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                for i in 0..config.width.to_u64() * config.height.to_u64() {
+                    sequence_blend(mut pixels, i * 4u64, r, g, b, 255u8, weight)
+                }
+            } else {
+                let source = if clip.kind == "image" { loaded[clip_index].clone() } else { scene_image.clone() }
+                let image_value = source ?? {
+                    fail wave_invalid("sequence clip '${clip.name}' has no image at frame $frame")
+                }
+                for y in 0..config.height.to_u64() {
+                    let source_y = y * image_value.h.to_u64() / config.height.to_u64()
+                    for x in 0..config.width.to_u64() {
+                        let source_x = x * image_value.w.to_u64() / config.width.to_u64()
+                        let source_index = (source_y * image_value.w.to_u64() + source_x) * 4u64
+                        let destination = (y * config.width.to_u64() + x) * 4u64
+                        sequence_blend(mut pixels, destination, image_value.pixels[source_index], image_value.pixels[source_index + 1u64], image_value.pixels[source_index + 2u64], image_value.pixels[source_index + 3u64], weight)
+                    }
+                }
+            }
+        }
+        let path = sequence_frame_path(prefix, frame)
+        let png = image.png.encode(image.Image { w: config.width, h: config.height, pixels: pixels.clone() }) catch {
+            _ => fail wave_invalid("could not encode sequence frame $frame")
+        }
+        let _ = frames.push(SequenceFrame { frame, path, png, pixels })
+    }
+    let avi_path = "${prefix}.avi"
+    let avi = sequence_avi(frames.clone(), config.fps, config.width, config.height)?
+    let manifest_path = "${prefix}.json"
+    let manifest_frames = frames.clone()
+    for i in 0..manifest_frames.len() {
+        manifest_frames[i].path = std.path.relative(dir, manifest_frames[i].path)
+    }
+    let manifest_avi_path = std.path.relative(dir, avi_path)
+    let manifest_relative_path = std.path.relative(dir, manifest_path)
+    let manifest = sequence_manifest(config, manifest_frames, manifest_avi_path, manifest_relative_path)
+    SequenceResult { frames, avi_path, avi, manifest_path, manifest }
+}
+
+pub fn sequence_write(result: SequenceResult) -> () needs { std.sys.Fs } fails { WaveError } {
+    for frame in result.frames {
+        make_parent_dirs(frame.path) catch {
+            _ => fail wave_invalid("could not create parent directory for '${frame.path}'")
+        }
+        std.sys.Fs.write(frame.path, frame.png) catch {
+            _ => fail wave_invalid("could not write '${frame.path}'")
+        }
+    }
+    make_parent_dirs(result.avi_path) catch {
+        _ => fail wave_invalid("could not create parent directory for '${result.avi_path}'")
+    }
+    std.sys.Fs.write(result.avi_path, result.avi) catch {
+        _ => fail wave_invalid("could not write '${result.avi_path}'")
+    }
+    make_parent_dirs(result.manifest_path) catch {
+        _ => fail wave_invalid("could not create parent directory for '${result.manifest_path}'")
+    }
+    std.sys.write_text(result.manifest_path, result.manifest) catch {
+        _ => fail wave_invalid("could not write '${result.manifest_path}'")
+    }
+}
