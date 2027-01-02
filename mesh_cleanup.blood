@@ -1,0 +1,300 @@
+namespace blender
+
+const CLEANUP_MAX_VERTICES: u64 = 4096
+const CLEANUP_MAX_TRIANGLES: u64 = 4096
+
+fn cleanup_input(mesh: IndexedMesh, kind: str) -> () fails { MeshError, ModelError } {
+    if mesh.positions.len() > CLEANUP_MAX_VERTICES || mesh.triangles.len() > CLEANUP_MAX_TRIANGLES {
+        fail model_invalid("$kind supports at most 4096 vertices and 4096 triangles")
+    }
+    mesh.validate_topology()?
+}
+
+fn cleanup_finish(move mesh: IndexedMesh, kind: str) -> IndexedMesh fails { MeshError, ModelError } {
+    if mesh.positions.is_empty() || mesh.triangles.is_empty() {
+        fail model_invalid("$kind produced no exportable geometry")
+    }
+    mesh.recompute_normals()
+    mesh.validate()?
+    mesh
+}
+
+fn cleanup_degenerate(mesh: IndexedMesh, a: u32, b: u32, c: u32) -> bool {
+    let pa = mesh.positions[a.to_u64()]
+    let pb = mesh.positions[b.to_u64()]
+    let pc = mesh.positions[c.to_u64()]
+    let cross = pb.sub(pa).cross(pc.sub(pa))
+    !(std.f64.max(std.f64.max(std.f64.abs(cross.x), std.f64.abs(cross.y)), std.f64.abs(cross.z)) > AREA_EPSILON)
+}
+
+fn cleanup_triangle_key(a: u32, b: u32, c: u32) -> (u32, u32, u32) {
+    if a < b && a < c {
+        (a, b, c)
+    } else if b < a && b < c {
+        (b, c, a)
+    } else {
+        (c, a, b)
+    }
+}
+
+pub fn weld_mesh(mesh: IndexedMesh, epsilon: f64) -> IndexedMesh fails { MeshError, ModelError } {
+    cleanup_input(mesh, "weld")?
+    if !std.f64.is_finite(epsilon) || epsilon < 0.0 || epsilon > 1_000_000.0 {
+        fail model_invalid("weld epsilon must be finite and between 0 and 1000000")
+    }
+    let positions = Vec.new<Vec3>()
+    let uvs = Vec.new<Vec3>()
+    let mapping = Vec.new<u32>()
+    let epsilon_squared = epsilon * epsilon
+    for i in 0..mesh.positions.len() {
+        let point = mesh.positions[i]
+        let found = positions.len()
+        let selected = found
+        for j in 0..positions.len() {
+            let delta = positions[j].sub(point)
+            if delta.dot(delta) <= epsilon_squared {
+                selected = j
+                break
+            }
+        }
+        if selected == found {
+            let _ = positions.push(point)
+            let uv = if i < mesh.uvs.len() { mesh.uvs[i] } else { zero_vec() }
+            let _ = uvs.push(uv)
+        }
+        let _ = mapping.push(selected.to_u32())
+    }
+    let out = IndexedMesh.empty()
+    out.positions = positions
+    out.uvs = uvs
+    let seen = Map.new<(u32, u32, u32), bool>()
+    for i in 0..mesh.triangles.len() {
+        let triangle = mesh.triangles[i]
+        let a = mapping[triangle.a.to_u64()]
+        let b = mapping[triangle.b.to_u64()]
+        let c = mapping[triangle.c.to_u64()]
+        if a == b || b == c || c == a || cleanup_degenerate(out, a, b, c) {
+            continue
+        }
+        let key = cleanup_triangle_key(a, b, c)
+        if seen.lookup(key) is .Some(_) {
+            continue
+        }
+        seen.insert(move key, true)
+        let _ = out.triangles.push(Triangle { a, b, c })
+    }
+    cleanup_finish(move out, "weld")?
+}
+
+fn cleanup_boundary_edges(mesh: IndexedMesh) -> Vec<(u32, u32)> fails { ModelError } {
+    let edges = Vec.new<(u32, u32)>()
+    for i in 0..mesh.triangles.len() {
+        let triangle = mesh.triangles[i]
+        let _ = edges.push((triangle.a, triangle.b))
+        let _ = edges.push((triangle.b, triangle.c))
+        let _ = edges.push((triangle.c, triangle.a))
+    }
+    let boundary = Vec.new<(u32, u32)>()
+    for i in 0..edges.len() {
+        let a = edges[i].0
+        let b = edges[i].1
+        let count = 0u64
+        for j in 0..edges.len() {
+            if (edges[j].0 == a && edges[j].1 == b) || (edges[j].0 == b && edges[j].1 == a) {
+                count += 1u64
+            }
+        }
+        if count > 2u64 {
+            fail model_invalid("fill_holes cannot resolve a non-manifold edge shared by more than two triangles")
+        }
+        if count == 1u64 {
+            let _ = boundary.push((a, b))
+        }
+    }
+    for i in 0..boundary.len() {
+        let vertex = boundary[i].0
+        let outgoing = 0u64
+        let incoming = 0u64
+        for j in 0..boundary.len() {
+            if boundary[j].0 == vertex {
+                outgoing += 1u64
+            }
+            if boundary[j].1 == vertex {
+                incoming += 1u64
+            }
+        }
+        if outgoing != 1u64 || incoming != 1u64 {
+            fail model_invalid("fill_holes requires one incoming and one outgoing boundary edge per vertex")
+        }
+    }
+    boundary
+}
+
+pub fn fill_holes(mesh: IndexedMesh) -> IndexedMesh fails { MeshError, ModelError } {
+    cleanup_input(mesh, "fill_holes")?
+    mesh.validate()?
+    let boundary = cleanup_boundary_edges(mesh)?
+    if boundary.is_empty() {
+        return mesh.clone()
+    }
+    let out = mesh.clone()
+    let used = Vec.filled<bool>(boundary.len(), false)
+    let used_count = 0u64
+    while used_count < boundary.len() {
+        let start = boundary.len()
+        for i in 0..boundary.len() {
+            if !used[i] {
+                start = i
+                break
+            }
+        }
+        if start == boundary.len() {
+            break
+        }
+        let start_vertex = boundary[start].0
+        let current_vertex = start_vertex
+        let edge_index = start
+        let boundary_loop = Vec.new<u32>()
+        let closed = false
+        while !closed {
+            if used[edge_index] {
+                fail model_invalid("fill_holes encountered a repeated boundary edge")
+            }
+            used[edge_index] = true
+            used_count += 1u64
+            let edge = boundary[edge_index]
+            if edge.0 != current_vertex {
+                fail model_invalid("fill_holes encountered a discontinuous boundary")
+            }
+            let _ = boundary_loop.push(edge.0)
+            current_vertex = edge.1
+            if current_vertex == start_vertex {
+                closed = true
+                continue
+            }
+            let next = boundary.len()
+            let candidates = 0u64
+            for i in 0..boundary.len() {
+                if !used[i] && boundary[i].0 == current_vertex {
+                    next = i
+                    candidates += 1u64
+                }
+            }
+            if candidates != 1u64 {
+                fail model_invalid("fill_holes requires one unambiguous outgoing edge per boundary vertex")
+            }
+            edge_index = next
+            if boundary_loop.len() > boundary.len() {
+                fail model_invalid("fill_holes boundary loop did not close")
+            }
+        }
+        if boundary_loop.len() < 3u64 {
+            fail model_invalid("fill_holes found a boundary loop with fewer than three vertices")
+        }
+        for i in 0..boundary_loop.len() {
+            for j in i + 1u64..boundary_loop.len() {
+                if boundary_loop[i] == boundary_loop[j] {
+                    fail model_invalid("fill_holes found a repeated vertex in a boundary loop")
+                }
+            }
+        }
+        for i in 1u64..boundary_loop.len() - 1u64 {
+            let a = boundary_loop[0]
+            let b = boundary_loop[i + 1u64]
+            let c = boundary_loop[i]
+            if cleanup_degenerate(out, a, b, c) {
+                fail model_invalid("fill_holes cannot triangulate a degenerate boundary loop")
+            }
+            if out.triangles.len() >= DEFAULT_MAX_TRIS {
+                fail .BudgetExceeded { wanted: out.triangles.len() + 1u64, cap: DEFAULT_MAX_TRIS }
+            }
+            let _ = out.triangles.push(Triangle { a, b, c })
+        }
+    }
+    cleanup_finish(move out, "fill_holes")?
+}
+
+fn cleanup_unit(value: f64, minimum: f64, extent: f64) -> f64 {
+    if extent > 0.0 { (value - minimum) / extent } else { 0.5 }
+}
+
+fn cleanup_planar_uv(point: Vec3, bounds: Aabb, axis: u64) -> Vec3 {
+    let extent = bounds.max.sub(bounds.min)
+    if axis == 0u64 {
+        return Vec3 { x: cleanup_unit(point.y, bounds.min.y, extent.y), y: cleanup_unit(point.z, bounds.min.z, extent.z), z: 0.0 }
+    }
+    if axis == 1u64 {
+        return Vec3 { x: cleanup_unit(point.x, bounds.min.x, extent.x), y: cleanup_unit(point.z, bounds.min.z, extent.z), z: 0.0 }
+    }
+    Vec3 { x: cleanup_unit(point.x, bounds.min.x, extent.x), y: cleanup_unit(point.y, bounds.min.y, extent.y), z: 0.0 }
+}
+
+fn cleanup_dominant_axis(value: Vec3) -> u64 {
+    let x = std.f64.abs(value.x)
+    let y = std.f64.abs(value.y)
+    let z = std.f64.abs(value.z)
+    if x >= y && x >= z { 0u64 } else if y >= z { 1u64 } else { 2u64 }
+}
+
+fn cleanup_component(value: Vec3, axis: u64) -> f64 {
+    if axis == 0u64 { value.x } else if axis == 1u64 { value.y } else { value.z }
+}
+
+fn cleanup_radial(value: Vec3, axis: u64) -> (f64, f64) {
+    if axis == 0u64 {
+        (value.z, value.y)
+    } else if axis == 1u64 {
+        (value.z, value.x)
+    } else {
+        (value.y, value.x)
+    }
+}
+
+pub fn project_uvs(mesh: IndexedMesh, mode: str, axis: str) -> IndexedMesh fails { MeshError, ModelError } {
+    cleanup_input(mesh, "uv")?
+    mesh.validate()?
+    if mode != "planar" && mode != "box" && mode != "cylindrical" && mode != "spherical" {
+        fail model_invalid("uv mode must be planar, box, cylindrical or spherical")
+    }
+    let axis_index = if axis == "x" { 0u64 } else if axis == "y" { 1u64 } else if axis == "z" { 2u64 } else { 99u64 }
+    if axis_index == 99u64 {
+        fail model_invalid("uv axis must be x, y or z")
+    }
+    let bounds = mesh.aabb()
+    let center = bounds.min.add(bounds.max).scale(0.5)
+    let out = mesh.clone()
+    out.uvs = Vec.new<Vec3>()
+    for i in 0..out.positions.len() {
+        let point = out.positions[i]
+        let uv = if mode == "planar" {
+            cleanup_planar_uv(point, bounds, axis_index)
+        } else if mode == "box" {
+            let normal = if i < out.normals.len() { out.normals[i] } else { zero_vec() }
+            cleanup_planar_uv(point, bounds, cleanup_dominant_axis(normal))
+        } else if mode == "cylindrical" {
+            let delta = point.sub(center)
+            let radial = cleanup_radial(delta, axis_index)
+            let extent = bounds.max.sub(bounds.min)
+            let axial = cleanup_component(point, axis_index)
+            let minimum = cleanup_component(bounds.min, axis_index)
+            let axial_extent = cleanup_component(extent, axis_index)
+            Vec3 { x: std.f64.atan2(radial.0, radial.1) / std.f64.TAU + 0.5, y: cleanup_unit(axial, minimum, axial_extent), z: 0.0 }
+        } else {
+            let delta = point.sub(center)
+            let radius = delta.length()
+            if radius > 0.0 {
+                let radial = cleanup_radial(delta, axis_index)
+                let axial = cleanup_component(delta, axis_index)
+                Vec3 { x: std.f64.atan2(radial.0, radial.1) / std.f64.TAU + 0.5, y: std.f64.acos(std.f64.clamp(axial / radius, -1.0, 1.0)) / std.f64.PI, z: 0.0 }
+            } else {
+                Vec3 { x: 0.5, y: 0.5, z: 0.0 }
+            }
+        }
+        if !uv.is_finite() {
+            fail model_invalid("uv projection produced a non-finite coordinate")
+        }
+        let _ = out.uvs.push(uv)
+    }
+    out.validate()?
+    out
+}

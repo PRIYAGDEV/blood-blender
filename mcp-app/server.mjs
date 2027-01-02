@@ -826,10 +826,10 @@ server.registerTool(
   "scene_op",
   {
     title: "Apply Mesh Operation",
-    description: "Apply transform, extrude, solidify, subdivision, decimate, knife/loop cut, bevel, PBR/refractive/PNG-texture material, color, or boolean to a named object.",
+    description: "Apply transform, extrude, solidify, subdivision, decimate, knife/loop cut, bevel, weld, hole filling, UV projection, PBR/refractive/PNG-texture material, color, or boolean to a named object.",
     inputSchema: {
       target: z.string(),
-      op: z.enum(["transform", "extrude", "solidify", "subdivide", "subsurface", "decimate", "knife", "loopcut", "bevel", "material", "color", "boolean"]),
+      op: z.enum(["transform", "extrude", "solidify", "subdivide", "subsurface", "decimate", "knife", "loopcut", "bevel", "material", "color", "boolean", "weld", "fill_holes", "uv"]),
       pos: z.string().optional().describe('Translation as "x,y,z"'),
       rot: z.string().optional().describe('Euler rotation in degrees as "x,y,z"'),
       scale: z.string().optional().describe('Scale as "x,y,z"'),
@@ -856,8 +856,9 @@ server.registerTool(
       normal: vec3Schema.optional(),
       distance: z.number().optional(),
       amount: z.number().optional(),
+      epsilon: z.number().min(0).max(1000000).optional().describe("Weld distance; default 0.000001"),
       other: z.string().optional().describe("Second object name for boolean op"),
-      mode: z.enum(["union", "difference", "intersection"]).optional(),
+      mode: z.enum(["union", "difference", "intersection", "planar", "box", "cylindrical", "spherical"]).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,

@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 547 tests
+   blood test      # 556 tests
    blood build     # produces blender.exe
    ```
 
@@ -413,6 +413,9 @@ The new operations are available through CLI/RPC `op` and MCP `scene_op`; the ne
 .\blender.exe op reduced decimate ratio=0.45 --dir . --json
 .\blender.exe op cut knife pos=0,0,0 normal=0,1,0 --dir . --json
 .\blender.exe op loop loopcut axis=x offset=0.5 --dir . --json
+.\blender.exe op mesh weld epsilon=0.000001 --dir . --json
+.\blender.exe op mesh fill_holes --dir . --json
+.\blender.exe op mesh uv mode=planar axis=z --dir . --json
 .\blender.exe add curve --name ribbon --points='0,0,0;1,0,0;1,1,0' --radius 0.1 --segments 12 --dir . --json
 .\blender.exe add text --name title --text 'BLOOD 42' --size 1 --depth 0.15 --dir . --json
 .\blender.exe add metaball --name blend --balls='0,0,0,0.8;0.8,0,0,0.8' --segments 24 --rings 12 --resolution 24 --dir . --json
@@ -425,6 +428,9 @@ The new operations are available through CLI/RPC `op` and MCP `scene_op`; the ne
 | `decimate` | Collapses the shortest edge with index-order tie breaking, removes degenerate faces, and compacts unused vertices. `ratio` is in `0..1`; input is capped at 4,096 triangles to bound the deterministic quadratic search. |
 | `knife` | Bisects every triangle against a finite point/normal plane and emits both sides with interpolated UVs. It does not cap the cut. |
 | `loopcut` | Applies the same plane cut through the mesh AABB on `x`, `y`, or `z`, with `offset` strictly between 0 and 1. |
+| `weld` | Merges positions within finite `epsilon` (default `0.000001`, maximum `1000000`) in first-representative order, preserves the first UV, removes degenerate and same-orientation cyclic duplicate triangles, and recomputes normals. Input is capped at 4,096 vertices and 4,096 triangles. |
+| `fill_holes` | Finds directed boundary edges and fan-fills each unambiguous loop with reversed winding. Closed meshes are unchanged; non-manifold edges, ambiguous boundary vertices, repeated loops, and degenerate fans return clean errors. This is deterministic fan filling, not general concave-polygon triangulation. |
+| `uv` | Replaces UVs using `planar`, `box`, `cylindrical`, or `spherical` projection. `axis` accepts `x`, `y`, or `z`; planar and radial projections normalize against the mesh AABB, while box projection chooses the dominant vertex-normal axis. |
 | `curve` | Builds a capped circular tube along a polyline; `radius` is the bevel radius and `segments` controls the cross-section. Points use `x,y,z;x,y,z;...`. |
 | `text` | Builds extruded geometry from a built-in 5×7 font. Supports A-Z, a-z, 0-9, space, dash, dot, and underscore, up to 64 bytes; unsupported glyphs return `invalid_params`. |
 | `metaball` | Samples a summed inverse-square field from the first ball center with fixed-iteration binary search. `balls` uses `x,y,z,radius;...`, with 1..64 balls and `resolution` 4..64. The radial mesh is intended for star-shaped blended forms, not arbitrary non-star-shaped fields. |
@@ -907,13 +913,19 @@ This 512×384 fixed-seed path-traced render contains two cubes imported from [PL
 
 This 512×384 fixed-seed path-traced render shows two cubes imported from [glTF](proof/milestone-27-source.gltf), with [albedo](proof/milestone-27-albedo.png), [normal](proof/milestone-27-normal.png), and [bump](proof/milestone-27-bump.png) maps applied through their imported UVs. Two fresh CLI workflows produced byte-identical source, [round-trip](proof/milestone-27-roundtrip.gltf), scene, texture, and render artifacts; a repeat render also matched. glTF SHA-256: `92258aaa0074f76f441cbfdd5aa710f4b612d92498652b13220a32a721ea48b7`; render SHA-256: `55b8d3f96a96d2e4cc5aab79fca64818cf17ee1d950dc32e06a6b1a9ad135384`; scene SHA-256: `5b662df58b2683d1e81f05cb8b319396cb6ba5a6a66790fd228e8f693d87c365`. The reproducible final input is [proof/milestone-27-gltf-import.scene.json](proof/milestone-27-gltf-import.scene.json), and all comparisons are recorded in [the verification manifest](proof/milestone-27-verification.json). Blood checks pass with 547/547 tests, including strided accessors, uint16 and nonindexed geometry, exact shared-material/UV/PBR round-trips, and atomic errors; MCP unit tests pass 14/14, and the glTF integration verifies two independent workflows and four clean failure classes.
 
+### Milestone 28 proof
+
+![Deterministic weld, hole filling, and UV projection proof](proof/milestone-28-mesh-cleanup.png)
+
+This 512×384 fixed-seed path-traced render shows an orange cube welded from a [near-duplicate OBJ](proof/milestone-28-duplicate.obj) and a blue cube closed from an [open-cube OBJ](proof/milestone-28-open-cube.obj), with planar and spherical UV projections. Two fresh CLI workflows produced byte-identical inputs, scene, history, [OBJ export](proof/milestone-28-scene.obj), and PNGs; a repeat render also matched. Render SHA-256: `44c315a092dc0a02f9fbcba78f778cb940de954341a024bde359f8712bd48bce`; scene SHA-256: `b3b6726d5ff48742c88bf319b6a979a36c311acb1d128e2c28d2089ec9b9414f`; OBJ SHA-256: `9314156cfcbdcb9d0bfd5b1fd6d42effe6e761241502b43cc08b524f5da68f7f`. The reproducible final input is [proof/milestone-28-mesh-cleanup.scene.json](proof/milestone-28-mesh-cleanup.scene.json), and all comparisons are recorded in [the verification manifest](proof/milestone-28-verification.json). Blood checks pass with 556/556 tests; MCP unit tests pass 14/14, and the mesh-cleanup integration verifies two independent workflows, epsilon forwarding, hole filling, UV projection, deterministic exports/renders, and atomic errors.
+
 ## Verbs
 
 | Verb | Purpose |
 |---|---|
 | `new` | Create an empty scene |
 | `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus`, `curve`, `text` or `metaball` (torus takes `--major-radius`/`--minor-radius`, `--segments`, `--rings`), with optional TRS, truecolor, PBR/refractive materials and PNG albedo/normal/bump texture controls |
-| `op <target> <op>` | `transform`, `extrude`, `solidify`, `subdivide`, `subsurface`, `decimate`, `knife`, `loopcut`, `bevel`, `material`, `color` or `boolean`; `material` accepts PBR/refraction and PNG texture options and `boolean` accepts `mode`, `with`, `resolution` |
+| `op <target> <op>` | `transform`, `extrude`, `solidify`, `subdivide`, `subsurface`, `decimate`, `knife`, `loopcut`, `bevel`, `weld`, `fill_holes`, `uv`, `material`, `color` or `boolean`; `weld` accepts `epsilon`, `uv` accepts `mode`/`axis`, `material` accepts PBR/refraction and PNG texture options, and `boolean` accepts `mode`, `with`, `resolution` |
 | `import <file>` | Import OBJ, ASCII PLY, ASCII/binary STL, glTF 2.0 with embedded buffers, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian BLEND classic mesh data with atomic undoable additions |
 | `light` | Set directional light name, direction, intensity, truecolor and shadows |
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
@@ -1037,6 +1049,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Collaboration is local-file optimistic concurrency for full scenes, not live sessions, CRDTs, or field-level merges; a crashed publisher can leave `.lock` behind for manual removal after confirming no publisher is active.
 - Plugins are declarative RPC aliases, not native add-ons or an OS sandbox; trusted local manifests can still perform their explicitly allowed scene/render/collab writes, and registry editors can change fixed params within those allowlists.
 - `perf-render` is CPU-only, uses an independent-pixel sample sequence rather than the legacy sequential tracer, and supports one still scene without motion blur; Blood 0.0.28 exposes no GPU compute API, and intersection counters are not wall-clock benchmarks.
+- Mesh cleanup caps weld/hole-fill/UV inputs at 4,096 vertices and 4,096 triangles. Weld keeps the first representative and UV; hole filling uses deterministic fan triangulation rather than general concave-polygon triangulation, and UV box projection depends on the existing vertex normals.
 - PLY import accepts ASCII 1.0 only. glTF import accepts JSON 2.0 with embedded buffers, but not GLB, external buffers, sparse accessors, transforms/hierarchies, or multi-primitive meshes; binary STL imports and re-exports as deterministic ASCII STL.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).

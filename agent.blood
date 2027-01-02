@@ -192,7 +192,7 @@ fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
     let o = Options.new()
     let keys = o.keys
     let values = o.values
-    let numeric_keys = ["size", "radius", "height", "depth", "distance", "major_radius", "minor_radius", "amount", "ratio", "offset", "metallic", "roughness", "emission", "transmission", "ior", "thickness", "normal_strength", "bump_strength"]
+    let numeric_keys = ["size", "radius", "height", "depth", "distance", "major_radius", "minor_radius", "amount", "ratio", "offset", "epsilon", "metallic", "roughness", "emission", "transmission", "ior", "thickness", "normal_strength", "bump_strength"]
     for key in numeric_keys {
         if object.get_view(key) is .Some(value) {
             let number = agent_number_value(value, key)?

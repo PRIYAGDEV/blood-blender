@@ -1,0 +1,26 @@
+{
+  "atomic_error_unchanged": true,
+  "filled": {
+    "axis": "y",
+    "triangles": 12,
+    "uv_mode": "spherical",
+    "vertices": 8
+  },
+  "independent_workflows": 2,
+  "repeat_render_equal": true,
+  "sha256": {
+    ".history.json": "0daf59e713c379d381563408859495ee4d15bf5d074b84cc0573da7be93d8f4e",
+    "duplicate.obj": "e9f7d19f74467d0d111802e0f1f7510e44b5100afbf0d3015a9a98370234fb3c",
+    "open-cube.obj": "e7626dcc6ffcbc43e4ab4b58f312caf320f00e78e8144bb5c93361af4176bee5",
+    "render.png": "44c315a092dc0a02f9fbcba78f778cb940de954341a024bde359f8712bd48bce",
+    "repeat.png": "44c315a092dc0a02f9fbcba78f778cb940de954341a024bde359f8712bd48bce",
+    "scene.json": "b3b6726d5ff48742c88bf319b6a979a36c311acb1d128e2c28d2089ec9b9414f",
+    "scene.obj": "9314156cfcbdcb9d0bfd5b1fd6d42effe6e761241502b43cc08b524f5da68f7f"
+  },
+  "welded": {
+    "axis": "z",
+    "triangles": 12,
+    "uv_mode": "planar",
+    "vertices": 8
+  }
+}
