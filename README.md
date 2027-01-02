@@ -6,7 +6,7 @@ Everything is deterministic: the same commands produce byte-identical JSON, PNG,
 
 Blood itself is pre-alpha with no backward compatibility before 1.0. This project pins compiler version 0.0.28.
 
-## One-command install (Antigravity)
+## One-command install 
 
 Install the prebuilt `blender.exe`, the live side-pane **Blood Blender Studio** UI, and the **`/blood-blender`** slash command in a single command (Windows PowerShell, requires Node.js 18+):
 
