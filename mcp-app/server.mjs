@@ -654,7 +654,7 @@ server.registerTool(
   "scene_add",
   {
     title: "Add 3D Primitive",
-    description: "Add a cube, sphere, cylinder, cone, pyramid, plane, capsule, lathe, or torus with TRS, PBR materials, and PNG albedo/normal/bump textures.",
+    description: "Add a cube, sphere, cylinder, cone, pyramid, plane, capsule, lathe, or torus with TRS, PBR/refractive materials, and PNG albedo/normal/bump textures.",
     inputSchema: {
       kind: z.enum(["cube", "sphere", "cylinder", "cone", "pyramid", "plane", "capsule", "lathe", "torus"]),
       name: z.string().optional(),
@@ -674,6 +674,9 @@ server.registerTool(
       roughness: z.number().min(0).max(1).optional(),
       emission: z.number().min(0).optional(),
       alpha: z.number().min(0).max(1).optional(),
+      transmission: z.number().min(0).max(1).optional(),
+      ior: z.number().min(1).max(3).optional(),
+      thickness: z.number().min(0).max(16).optional(),
       texture: z.string().min(1).nullable().optional().describe("PNG albedo path relative to the scene directory"),
       normal_texture: z.string().min(1).nullable().optional().describe("PNG tangent-space normal map"),
       bump_texture: z.string().min(1).nullable().optional().describe("PNG height map"),
@@ -700,7 +703,7 @@ server.registerTool(
   "scene_op",
   {
     title: "Apply Mesh Operation",
-    description: "Apply transform, extrude, subdivide, bevel, PBR/PNG-texture material, color, or boolean to a named object.",
+    description: "Apply transform, extrude, subdivide, bevel, PBR/refractive/PNG-texture material, color, or boolean to a named object.",
     inputSchema: {
       target: z.string(),
       op: z.enum(["transform", "extrude", "subdivide", "bevel", "material", "color", "boolean"]),
@@ -712,6 +715,9 @@ server.registerTool(
       roughness: z.number().min(0).max(1).optional(),
       emission: z.number().min(0).optional(),
       alpha: z.number().min(0).max(1).optional(),
+      transmission: z.number().min(0).max(1).optional(),
+      ior: z.number().min(1).max(3).optional(),
+      thickness: z.number().min(0).max(16).optional(),
       texture: z.string().min(1).nullable().optional().describe("PNG albedo path relative to the scene directory"),
       normal_texture: z.string().min(1).nullable().optional().describe("PNG tangent-space normal map"),
       bump_texture: z.string().min(1).nullable().optional().describe("PNG height map"),

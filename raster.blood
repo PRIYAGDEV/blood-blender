@@ -175,6 +175,7 @@ fn write_pixel(move pixels: Vec<u8>, index: u64, color: (u8, u8, u8)) -> Vec<u8>
 fn raster_triangle(
     move pixels: Vec<u8>
     move depths: Vec<f64>
+    mut records: Vec<RefractionPixel>
     a: Vertex
     b: Vertex
     c: Vertex
@@ -221,6 +222,7 @@ fn raster_triangle(
                     let normal = texture_fragment_normal(face, TextureVertex { world: a.world, uv: a.uv }, TextureVertex { world: b.world, uv: b.uv }, TextureVertex { world: c.world, uv: c.uv }, texture, uv)
                     let textured = material
                     textured.base = texture_base_color(material.base, texture, uv)
+                    records[index] = refraction_pixel(normal, camera.forward, camera.right, camera.up, textured, camera.scale)
                     let color = shade_surface_with_options(normal, camera.forward, camera.depth_fraction(depth), light, textured, shadowed, options)
                     depths[index] = depth
                     pixels = write_pixel(move pixels, index * 4, color)
@@ -246,6 +248,7 @@ fn raster_node(
     offset_y: f64
     move pixels: Vec<u8>
     move depths: Vec<f64>
+    mut records: Vec<RefractionPixel>
     width: u64
     height: u64
 ) -> (Vec<u8>, Vec<f64>) fails { MeshError } {
@@ -272,6 +275,7 @@ fn raster_node(
         let result = raster_triangle(
             move pixels
             move depths
+            mut records
             transformed[t.a.to_u64()]
             transformed[t.b.to_u64()]
             transformed[t.c.to_u64()]
@@ -313,27 +317,64 @@ fn render_sample(
         pixels[i * 4 + 2] = BACKGROUND_B
     }
     let depths = Vec.filled<f64>(pixel_count, std.f64.NEG_INFINITY)
+    let records = Vec.filled<RefractionPixel>(pixel_count, empty_refraction_pixel())
     let w = width.to_u64()
     let h = height.to_u64()
+    let refractive = false
     for i in 0..s.nodes.len() {
-        let result = raster_node(
-            s
-            i
-            camera
-            light
-            shadow_map
-            shadows
-            options
-            shadow_sample
-            offset_x
-            offset_y
-            move pixels
-            move depths
-            w
-            h
-        )?
-        pixels = result.0
-        depths = result.1
+        if resolved_material(s, i).transmission > 0.0 {
+            refractive = true
+        }
+    }
+    for i in 0..s.nodes.len() {
+        if !refractive || resolved_material(s, i).transmission <= 0.0 {
+            let result = raster_node(
+                s
+                i
+                camera
+                light
+                shadow_map
+                shadows
+                options
+                shadow_sample
+                offset_x
+                offset_y
+                move pixels
+                move depths
+                mut records
+                w
+                h
+            )?
+            pixels = result.0
+            depths = result.1
+        }
+    }
+    if refractive {
+        let source = pixels.clone()
+        for i in 0..s.nodes.len() {
+            if resolved_material(s, i).transmission > 0.0 {
+                let result = raster_node(
+                    s
+                    i
+                    camera
+                    light
+                    shadow_map
+                    shadows
+                    options
+                    shadow_sample
+                    offset_x
+                    offset_y
+                    move pixels
+                    move depths
+                    mut records
+                    w
+                    h
+                )?
+                pixels = result.0
+                depths = result.1
+            }
+        }
+        return apply_refraction(move pixels, source, records, width, height)
     }
     pixels
 }

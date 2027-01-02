@@ -11,6 +11,7 @@ namespace blender
 fn perspective_triangle(
     move pixels: Vec<u8>
     move depths: Vec<f64>
+    mut records: Vec<RefractionPixel>
     a: Vertex
     b: Vertex
     c: Vertex
@@ -76,6 +77,8 @@ fn perspective_triangle(
                         let normal = texture_fragment_normal(face, TextureVertex { world: a.world, uv: a.uv }, TextureVertex { world: b.world, uv: b.uv }, TextureVertex { world: c.world, uv: c.uv }, texture, uv)
                         let textured = material
                         textured.base = texture_base_color(material.base, texture, uv)
+                        let refracted_view = basis.eye.sub(world).normalized()
+                        records[index] = refraction_pixel(normal, refracted_view, basis.right, basis.up, textured, basis_focal_pixels(basis) / depth)
                         let color = shade_surface_with_options(normal, view, basis.depth_fraction(depth), light, textured, shadowed, options)
                         depths[index] = depth
                         pixels = write_pixel(move pixels, index * 4, color)
@@ -162,6 +165,7 @@ fn clip_textured_near(a: ClipVertex, b: ClipVertex, c: ClipVertex, basis: ViewBa
 fn perspective_piece(
     move pixels: Vec<u8>
     move depths: Vec<f64>
+    mut records: Vec<RefractionPixel>
     tri: Vec<ClipVertex>
     basis: ViewBasis
     light: Light
@@ -182,7 +186,7 @@ fn perspective_piece(
     let a = perspective_vertex(tri[0], basis, offset_x, offset_y)
     let b = perspective_vertex(tri[1], basis, offset_x, offset_y)
     let c = perspective_vertex(tri[2], basis, offset_x, offset_y)
-    perspective_triangle(move pixels, move depths, a, b, c, basis, light, material, texture, shadow_map, shadows, options, shadow_sample, width, height)
+    perspective_triangle(move pixels, move depths, mut records, a, b, c, basis, light, material, texture, shadow_map, shadows, options, shadow_sample, width, height)
 }
 
 fn perspective_node(
@@ -198,6 +202,7 @@ fn perspective_node(
     offset_y: f64
     move pixels: Vec<u8>
     move depths: Vec<f64>
+    mut records: Vec<RefractionPixel>
     width: u64
     height: u64
 ) -> (Vec<u8>, Vec<f64>) fails { MeshError } {
@@ -215,10 +220,10 @@ fn perspective_node(
         let pb = ClipVertex { world: world.transform_point(mesh.positions[ib]), uv: if ib < mesh.uvs.len() { mesh.uvs[ib] } else { zero_vec() } }
         let pc = ClipVertex { world: world.transform_point(mesh.positions[ic]), uv: if ic < mesh.uvs.len() { mesh.uvs[ic] } else { zero_vec() } }
         let pieces = clip_textured_near(pa, pb, pc, basis)
-        let first = perspective_piece(move pixels, move depths, pieces.0, basis, light, material, texture, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
+        let first = perspective_piece(move pixels, move depths, mut records, pieces.0, basis, light, material, texture, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
         pixels = first.0
         depths = first.1
-        let second = perspective_piece(move pixels, move depths, pieces.1, basis, light, material, texture, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
+        let second = perspective_piece(move pixels, move depths, mut records, pieces.1, basis, light, material, texture, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
         pixels = second.0
         depths = second.1
     }
@@ -247,12 +252,32 @@ fn perspective_sample(
     }
     // Perspective depth grows with distance, so the clear value is +infinity.
     let depths = Vec.filled<f64>(pixel_count, std.f64.INFINITY)
+    let records = Vec.filled<RefractionPixel>(pixel_count, empty_refraction_pixel())
     let w = width.to_u64()
     let h = height.to_u64()
+    let refractive = false
     for i in 0..s.nodes.len() {
-        let result = perspective_node(s, i, basis, light, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, move pixels, move depths, w, h)?
-        pixels = result.0
-        depths = result.1
+        if resolved_material(s, i).transmission > 0.0 {
+            refractive = true
+        }
+    }
+    for i in 0..s.nodes.len() {
+        if !refractive || resolved_material(s, i).transmission <= 0.0 {
+            let result = perspective_node(s, i, basis, light, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, move pixels, move depths, mut records, w, h)?
+            pixels = result.0
+            depths = result.1
+        }
+    }
+    if refractive {
+        let source = pixels.clone()
+        for i in 0..s.nodes.len() {
+            if resolved_material(s, i).transmission > 0.0 {
+                let result = perspective_node(s, i, basis, light, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, move pixels, move depths, mut records, w, h)?
+                pixels = result.0
+                depths = result.1
+            }
+        }
+        return apply_refraction(move pixels, source, records, width, height)
     }
     pixels
 }

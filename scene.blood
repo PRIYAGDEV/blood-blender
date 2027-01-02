@@ -51,6 +51,9 @@ pub struct Material {
     pub roughness: f64
     pub emission: f64
     pub alpha: f64
+    pub transmission: f64 = 0.0
+    pub ior: f64 = DEFAULT_IOR
+    pub thickness: f64 = DEFAULT_THICKNESS
     pub texture: Option<TextureMapping> = .None
 }
 
@@ -159,7 +162,7 @@ pub struct Scene {
     pub particles: Vec<ParticleEmitter> = []
 }
 
-pub const SCENE_SCHEMA_VERSION: u64 = 7
+pub const SCENE_SCHEMA_VERSION: u64 = 8
 const MAX_PARENT_DEPTH: u64 = 64
 
 /// Which projection a render should use. Kept as a value rather than a pair of

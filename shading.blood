@@ -219,9 +219,9 @@ pub fn shade_surface(normal: Vec3, view: Vec3, depth: f64, light: Light, materia
     let direct = diffuse * tint
     let specular = specular * tint
     (
-        shading_channel(255.0 * (material.base.x * (ambient + direct * light_color.x + emission) + light_color.x * specular_tint.x * specular)),
-        shading_channel(255.0 * (material.base.y * (ambient + direct * light_color.y + emission) + light_color.y * specular_tint.y * specular)),
-        shading_channel(255.0 * (material.base.z * (ambient + direct * light_color.z + emission) + light_color.z * specular_tint.z * specular)),
+        shading_channel(255.0 * (material.base.x * ((ambient + direct * light_color.x) * (1.0 - material.transmission) + emission) + light_color.x * specular_tint.x * specular)),
+        shading_channel(255.0 * (material.base.y * ((ambient + direct * light_color.y) * (1.0 - material.transmission) + emission) + light_color.y * specular_tint.y * specular)),
+        shading_channel(255.0 * (material.base.z * ((ambient + direct * light_color.z) * (1.0 - material.transmission) + emission) + light_color.z * specular_tint.z * specular)),
     )
 }
 
@@ -263,9 +263,9 @@ pub fn shade_surface_with_options(normal: Vec3, view: Vec3, depth: f64, light: L
     let reflection = shading_environment(n.scale(-1.0).add(n.scale(2.0 * ndl)), options)
     let reflected = reflection.scale(SHADING_ENV_GAIN * metallic * (1.0 - 0.75 * roughness))
     let linear = Vec3 {
-        x: material.base.x * (ambient.x * ambient_gain + diffuse * tint * light_color.x + emission) + specular_tint.x * light_color.x * specular * tint + reflected.x
-        y: material.base.y * (ambient.y * ambient_gain + diffuse * tint * light_color.y + emission) + specular_tint.y * light_color.y * specular * tint + reflected.y
-        z: material.base.z * (ambient.z * ambient_gain + diffuse * tint * light_color.z + emission) + specular_tint.z * light_color.z * specular * tint + reflected.z
+        x: material.base.x * ((ambient.x * ambient_gain + diffuse * tint * light_color.x) * (1.0 - material.transmission) + emission) + specular_tint.x * light_color.x * specular * tint + reflected.x
+        y: material.base.y * ((ambient.y * ambient_gain + diffuse * tint * light_color.y) * (1.0 - material.transmission) + emission) + specular_tint.y * light_color.y * specular * tint + reflected.y
+        z: material.base.z * ((ambient.z * ambient_gain + diffuse * tint * light_color.z) * (1.0 - material.transmission) + emission) + specular_tint.z * light_color.z * specular * tint + reflected.z
     }
     let exposure = options.exposure
     (

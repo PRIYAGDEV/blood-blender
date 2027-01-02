@@ -10,6 +10,9 @@ pub struct MaterialPatch {
     pub metallic: Option<f64>
     pub roughness: Option<f64>
     pub emission: Option<f64>
+    pub transmission: Option<f64> = .None
+    pub ior: Option<f64> = .None
+    pub thickness: Option<f64> = .None
     pub texture_image: Option<Option<str>> = .None
     pub normal_image: Option<Option<str>> = .None
     pub bump_image: Option<Option<str>> = .None
@@ -29,6 +32,9 @@ pub struct MaterialPatch {
     /// separate future work, so shading does not consume it yet. Defaults to
     /// 1.0 so existing construction sites keep their exact meaning.
     pub alpha: f64 = 1.0
+    pub transmission: f64 = 0.0
+    pub ior: f64 = DEFAULT_IOR
+    pub thickness: f64 = DEFAULT_THICKNESS
 }
 
 fn material_invalid(message: str) -> MaterialError {
@@ -148,6 +154,10 @@ fn optional_texture_vec3(o: Options, key: str) -> Option<Vec3> fails { MaterialE
     .None
 }
 
+pub fn material_patch_has_refraction(patch: MaterialPatch) -> bool {
+    patch.transmission is .Some(_) || patch.ior is .Some(_) || patch.thickness is .Some(_)
+}
+
 pub fn material_patch_has_texture(patch: MaterialPatch) -> bool {
     patch.texture_image is .Some(_) || patch.normal_image is .Some(_) || patch.bump_image is .Some(_)
         || patch.texture_repeat is .Some(_) || patch.texture_offset is .Some(_)
@@ -178,6 +188,9 @@ pub fn material_patch_from_options(o: Options) -> MaterialPatch fails { Material
         metallic: optional_number(o, "metallic")?
         roughness: optional_number(o, "roughness")?
         emission: optional_number(o, "emission")?
+        transmission: optional_number(o, "transmission")?
+        ior: optional_number(o, "ior")?
+        thickness: optional_number(o, "thickness")?
         texture_image: optional_texture_path(o, "texture")
         normal_image: optional_texture_path(o, "normal_texture")
         bump_image: optional_texture_path(o, "bump_texture")
@@ -191,11 +204,15 @@ pub fn material_patch_from_options(o: Options) -> MaterialPatch fails { Material
     if patch.emission is .Some(value) && value < 0.0 {
         fail material_invalid("emission must be non-negative")
     }
+    refraction_validate_values(patch.transmission ?? 0.0, patch.ior ?? DEFAULT_IOR, patch.thickness ?? DEFAULT_THICKNESS) catch {
+        error => fail material_invalid(refraction_error_message(error)),
+    }
     patch
 }
 
 pub fn options_have_pbr(o: Options) -> bool {
     o.get("metallic") is .Some(_) || o.get("roughness") is .Some(_) || o.get("emission") is .Some(_)
+        || o.get("transmission") is .Some(_) || o.get("ior") is .Some(_) || o.get("thickness") is .Some(_)
         || o.get("texture") is .Some(_) || o.get("normal_texture") is .Some(_) || o.get("bump_texture") is .Some(_)
         || o.get("texture_repeat") is .Some(_) || o.get("texture_offset") is .Some(_)
         || o.get("normal_strength") is .Some(_) || o.get("bump_strength") is .Some(_)
@@ -215,6 +232,18 @@ fn apply_to_material(move base: Material, patch: MaterialPatch) -> Material fail
     }
     if patch.emission is .Some(value) {
         base.emission = value
+    }
+    if patch.transmission is .Some(value) {
+        base.transmission = value
+    }
+    if patch.ior is .Some(value) {
+        base.ior = value
+    }
+    if patch.thickness is .Some(value) {
+        base.thickness = value
+    }
+    refraction_validate_values(base.transmission, base.ior, base.thickness) catch {
+        error => fail material_invalid(refraction_error_message(error)),
     }
     if material_patch_has_texture(patch) {
         let mapping = base.texture.clone() ?? default_texture_mapping()
@@ -276,7 +305,7 @@ pub fn apply_material_patch(mut s: Scene, node_index: u64, patch: MaterialPatch)
         s.nodes[node_index].mesh.material_id = material_id
         return
     }
-    if patch.metallic is .None && patch.roughness is .None && patch.emission is .None && !material_patch_has_texture(patch) {
+    if patch.metallic is .None && patch.roughness is .None && patch.emission is .None && !material_patch_has_refraction(patch) && !material_patch_has_texture(patch) {
         if patch.color is .Some(color) {
             s.nodes[node_index].mesh.material_id = color_to_id(color)?
         } else if patch.material_id is .Some(id) {
@@ -326,6 +355,9 @@ pub fn resolved_material(s: Scene, node_index: u64) -> ResolvedMaterial {
                 roughness: roughness_override ?? material.roughness
                 emission: material.emission * node_scale
                 alpha: alpha_override ?? material.alpha
+                transmission: material.transmission
+                ior: material.ior
+                thickness: material.thickness
             }
         }
     }

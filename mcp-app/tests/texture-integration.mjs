@@ -92,7 +92,7 @@ try {
   await call("scene_render_frame", frameRequest);
   assert.ok(frame.equals(readFileSync(join(root, "frame.png"))));
   const stored = JSON.parse(readFileSync(join(root, "scene.json"), "utf8"));
-  assert.equal(stored.schema_version, 7);
+  assert.equal(stored.schema_version, 8);
   assert.equal(stored.materials[0].texture.image, "albedo.png");
   assert.equal(stored.materials[0].texture.base_asset, undefined);
   console.log(JSON.stringify({

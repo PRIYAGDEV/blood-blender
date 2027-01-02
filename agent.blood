@@ -192,7 +192,7 @@ fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
     let o = Options.new()
     let keys = o.keys
     let values = o.values
-    let numeric_keys = ["size", "radius", "height", "distance", "major_radius", "minor_radius", "amount", "metallic", "roughness", "emission", "normal_strength", "bump_strength"]
+    let numeric_keys = ["size", "radius", "height", "distance", "major_radius", "minor_radius", "amount", "metallic", "roughness", "emission", "transmission", "ior", "thickness", "normal_strength", "bump_strength"]
     for key in numeric_keys {
         if object.get_view(key) is .Some(value) {
             let number = agent_number_value(value, key)?
@@ -276,6 +276,9 @@ fn agent_material(value: std.json.Value, base: Material) -> Material fails { Age
         roughness: agent_number_field(value, "roughness", base.roughness)?
         emission: agent_number_field(value, "emission", base.emission)?
         alpha: agent_number_field(value, "alpha", base.alpha)?
+        transmission: agent_number_field(value, "transmission", base.transmission)?
+        ior: agent_number_field(value, "ior", base.ior)?
+        thickness: agent_number_field(value, "thickness", base.thickness)?
         texture: agent_texture_field(value, base.texture.clone())?
     }
     if material.name.is_empty() {
@@ -287,6 +290,9 @@ fn agent_material(value: std.json.Value, base: Material) -> Material fails { Age
     agent_unit_interval(material.alpha, "alpha")?
     if material.emission < 0.0 {
         fail agent_invalid("emission must be non-negative")
+    }
+    refraction_validate_values(material.transmission, material.ior, material.thickness) catch {
+        error => fail agent_invalid(refraction_error_message(error)),
     }
     material
 }
@@ -436,6 +442,7 @@ fn agent_has_geometry_options(value: std.json.Value) -> bool {
 
 fn agent_has_pbr(value: std.json.Value) -> bool {
     value.get_view("metallic") is .Some(_) || value.get_view("roughness") is .Some(_) || value.get_view("emission") is .Some(_)
+        || value.get_view("transmission") is .Some(_) || value.get_view("ior") is .Some(_) || value.get_view("thickness") is .Some(_)
         || value.get_view("texture") is .Some(_) || value.get_view("normal_texture") is .Some(_) || value.get_view("bump_texture") is .Some(_)
         || value.get_view("texture_repeat") is .Some(_) || value.get_view("texture_offset") is .Some(_)
         || value.get_view("normal_strength") is .Some(_) || value.get_view("bump_strength") is .Some(_)
@@ -567,6 +574,9 @@ fn agent_scene_error(error: SceneError) -> AgentError {
 fn agent_validate_scene(s: Scene) -> () fails { AgentError } {
     s.check_budget() catch { error => fail agent_scene_error(error) }
     for i in 0..s.materials.len() {
+        refraction_validate_values(s.materials[i].transmission, s.materials[i].ior, s.materials[i].thickness) catch {
+            error => fail agent_invalid(refraction_error_message(error)),
+        }
         if s.materials[i].texture is .Some(mapping) {
             texture_validate_mapping(mapping) catch {
                 TextureError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },

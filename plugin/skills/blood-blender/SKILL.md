@@ -12,7 +12,7 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 
 ## Available tools (`ServerName: "blood-blender_studio"`)
 
-### Scene & Batch (Schema v7)
+### Scene & Batch (Schema v8)
 - `open_viewport` — open/refresh the single side-pane studio (`{ dir?, view?, size? }`)
 - `scene_new` — create or reset `scene.json` (`{ dir? }`)
 - `scene_create` — **1-call atomic scene build** (`{ objects?, materials?, lights?, particles?, camera?, settings?, units?, max_tris?, dir? }`)
@@ -22,8 +22,8 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 - `scene_undo` / `scene_redo` / `scene_history` — persistent undo/redo across calls (`.history.json`)
 
 ### Modeling, Materials & Lighting
-- `scene_add` — add any primitive: `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus` with TRS (`pos`/`rot`/`scale`), PBR (`color`, `metallic`, `roughness`, `emission`, `alpha`), and PNG textures (`texture`, `normal_texture`, `bump_texture`, `texture_repeat`, `texture_offset`, `normal_strength`, `bump_strength`)
-- `scene_op` — `transform`, `extrude`, `subdivide`, `bevel`, `material`, `color`, `boolean` (`union`/`difference`/`intersection`); `material` accepts the same PBR and PNG texture controls
+- `scene_add` — add any primitive: `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus` with TRS (`pos`/`rot`/`scale`), PBR/refraction (`color`, `metallic`, `roughness`, `emission`, `alpha`, `transmission`, `ior`, `thickness`), and PNG textures (`texture`, `normal_texture`, `bump_texture`, `texture_repeat`, `texture_offset`, `normal_strength`, `bump_strength`)
+- `scene_op` — `transform`, `extrude`, `subdivide`, `bevel`, `material`, `color`, `boolean` (`union`/`difference`/`intersection`); `material` accepts the same PBR/refraction and PNG texture controls
 - Nested material records in `scene_create`/`scene_patch` accept `texture: { image, normal_image, bump_image, repeat, offset, normal_strength, bump_strength }`; image paths are relative to `dir`
 - `scene_light` — set active directional light (`direction`, `intensity`/`energy`, `color`, `shadows`)
 

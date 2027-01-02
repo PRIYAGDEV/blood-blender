@@ -109,7 +109,7 @@ test "texture base color multiplies material color and missing assets are an exa
 test "texture schema v7 round trip excludes runtime pixels and legacy scenes default to none" {
     let s = texture_test_scene()?
     let encoded = scene_to_json(s.clone())
-    assert encoded.contains("\"schema_version\":7")
+    assert encoded.contains("\"schema_version\":8")
     assert encoded.contains("\"image\":\"albedo.png\"")
     assert encoded.contains("\"normal_image\":\"normal.png\"")
     assert encoded.contains("\"bump_image\":\"bump.png\"")
@@ -124,7 +124,7 @@ test "texture schema v7 round trip excludes runtime pixels and legacy scenes def
     assert mapping.normal_strength == 1.5 && mapping.bump_strength == 0.75
     assert mapping.base_asset.width == 0
     assert scene_to_json(restored) == encoded
-    let legacy = scene_from_json("{\"schema_version\":6,\"max_tris\":1000,\"units\":\"m\",\"nodes\":[],\"materials\":[{\"name\":\"old\",\"base_color\":\"#ffffff\",\"metallic\":0,\"roughness\":0.5,\"emission\":0,\"alpha\":1}]}")?
+    let legacy = scene_from_json("{\"schema_version\":7,\"max_tris\":1000,\"units\":\"m\",\"nodes\":[],\"materials\":[{\"name\":\"old\",\"base_color\":\"#ffffff\",\"metallic\":0,\"roughness\":0.5,\"emission\":0,\"alpha\":1}]}")?
     assert legacy.materials[0].texture is .None
 }
 
