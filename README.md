@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 506 tests
+   blood test      # 511 tests
    blood build     # produces blender.exe
    ```
 
@@ -80,6 +80,8 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe sequence-render --data '{"fps":24,"start":0,"end":23,"width":256,"height":192,"clips":[{"name":"scene","kind":"scene","start":0,"end":23},{"name":"fade","kind":"color","color":"#ff6038","start":0,"end":23,"opacity":0.2,"fade_in":6,"fade_out":6}]}' --out sequence --dir . --json
 .\blender.exe grease-render --data '{"start":0,"end":23,"width":256,"height":192,"scene":true,"strokes":[{"name":"orbit","color":"#00e5ff","width":2.4,"easing":"smoothstep","keys":[{"frame":0,"points":[[0.1,0.5],[0.5,0.2],[0.9,0.5]]},{"frame":23,"points":[[0.1,0.5],[0.5,0.8],[0.9,0.5]]}]}]}' --out grease --dir . --json
 .\blender.exe asset-index --data '{"root":".","out":"asset-browser","recursive":true,"width":128,"height":128}' --dir . --json
+.\blender.exe collab --data '{"action":"publish","shared":"../shared","author":"alice","operation":"op-001","base_revision":0}' --dir . --json
+.\blender.exe collab --data '{"action":"sync","shared":"../shared","author":"bob"}' --dir ../bob --json
 .\blender.exe physics body cube1 --mass 2 --velocity 0.8,-1.5,0 --angular_velocity 0,0,35 --gravity on --restitution 0.55 --dir . --json
 .\blender.exe physics cloth cube1 --pinned 0,1,2 --gravity on --damping 0.96 --stiffness 0.65 --dir . --json
 .\blender.exe physics bake cube1 --start 0 --end 48 --dir . --json
@@ -797,6 +799,28 @@ Mesh and scene previews use a fixed orthographic iso camera and fixed ACES light
 
 The self-contained [proof project](proof/milestone-22-assets/) contains a scene, its OBJ export, a 256×192 PNG render, the generated [index](proof/milestone-22-assets/browser/index.json), and three 128×128 thumbnails: [PNG](proof/milestone-22-assets/browser/thumbnails/000000.png), [scene](proof/milestone-22-assets/browser/thumbnails/000001.png), and [OBJ](proof/milestone-22-assets/browser/thumbnails/000002.png). Two fresh CLI workflows and a repeat index produced byte-identical sources, index, and thumbnails. Index SHA-256: `5395205335694f2c1c48ca556bfaca5a8553035ab331be057734969347d0b2fc`; scene thumbnail SHA-256: `eef1335c7d0efc136fc3a18ddb49b398214b84401e1e9ec5c951b1d45c0a3e60`; source scene SHA-256: `7a0cc9bc69b2ee12eb7a20b0dda921e8a02fa20ee71a18ffc8cf5be4203f4d47`. Blood checks pass with 506/506 tests, including exact PNG scaling/alpha, geometry metadata, recursion, portable independent-root indexes, output exclusion, and RPC atomicity; MCP unit tests pass 11/11, and the asset MCP integration verifies independent workflows, repeat bytes, and unchanged scene/history.
 
+## Local file-based collaboration
+
+`collab` coordinates full-scene collaboration through a local shared JSON file; it never starts a listener, tunnel, relay, or network service. The JSON `data` object accepts `action: "publish" | "sync" | "status"`, a local relative `shared` path (default `shared`, with sibling paths such as `../shared` allowed), `author`, `operation`, and `base_revision`.
+
+```powershell
+.\blender.exe collab --data '{"action":"publish","shared":"../shared","author":"alice","operation":"op-001","base_revision":0}' --dir ./alice --json
+.\blender.exe collab --data '{"action":"sync","shared":"../shared","author":"bob"}' --dir ./bob --json
+'{"jsonrpc":"2.0","id":1,"method":"collab","params":{"data":{"action":"status","shared":"../shared"}}}' | .\blender.exe serve --dir ./alice
+```
+
+MCP uses `scene_collab` with the same `data` and `dir`. Publish takes an atomic `.lock` directory, requires `base_revision` to equal the current shared revision, writes `<shared>/state.json` by temporary-file rename, and records the local revision/hash in `.collab.json`. Sync fast-forwards only a clean or canonical-empty local scene, writes a deterministic backup under `.collab/backups/` when replacing different local bytes, and never mutates undo history. Status reports local/shared revisions and hashes plus `dirty` and `conflict` without writing files.
+
+Stale publishes, ahead locals, lock contention, hash tampering, and dirty divergence return JSON error code `conflict`. Dirty sync preserves both complete scenes and their revisions/hashes under `.collab/conflicts/`; after reviewing them, the agent can publish the chosen local scene with the new `base_revision` and sync the other user. Shared state carries its own SHA-256 and is validated before use. The MCP bridge also isolates delayed process-exit events by directory generation, so switching between collaborators cannot reject the next user's call.
+
+**Limit:** this is optimistic concurrency for full scenes on trusted local/shared filesystems, not live multi-user sessions, authentication, CRDTs, or field-level merges. A crashed publisher can leave `.lock` behind; remove it only after confirming no publisher is active. The shared file is authoritative if a local metadata write fails after a successful publish.
+
+### Milestone 23 proof
+
+![Resolved collaboration scene](proof/milestone-23-collab.png)
+
+Two users converge at revision 3: Alice publishes the initial scene, Bob syncs and adds a sphere, a divergent sync preserves [both conflict scenes](proof/milestone-23-conflict.json), Bob publishes the resolved local scene, and Alice fast-forwards. The [shared state](proof/milestone-23-shared-state.json) and [final status](proof/milestone-23-status.json) have matching scene hash `30981bd600269e80fdf21fff4a220916526f194c793f3b4ab74bbc025e93bdad` with `dirty:false` and `conflict:false`. Two fresh CLI workflows produced byte-identical state, conflict report, status, scenes, and [640×420 render](proof/milestone-23-collab.png). Render SHA-256: `23d72c8cd53248f940a983bb1e41696d574b10fd229d12b70f8fe0be7b1b20eb`; shared-state SHA-256: `efa42cadd17b05034819e82ee18e830cfd0251cc1fc4e946fd8ca9d2c285729f`; conflict SHA-256: `042eb81bd2bb0441c36a577028317a5abd31181d52710406f2a6ccdfa6c9e6ac`. The reproducible final input is [proof/milestone-23-collab.scene.json](proof/milestone-23-collab.scene.json). Blood checks pass with 511/511 tests, including independent roots, stale/lock/tamper errors, dirty resolution, and RPC contracts; MCP unit tests pass 11/11, and the two-client collaboration integration verifies identical revision-3 artifacts and unchanged history.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -819,6 +843,7 @@ The self-contained [proof project](proof/milestone-22-assets/) contains a scene,
 | `sequence-render` | Render scene/color/PNG timeline clips with opacity and fades to numbered PNGs, deterministic raw AVI, and a portable JSON manifest |
 | `grease-render` | Render keyframed 2D strokes with linear/smoothstep easing, round caps, opacity, and transparent/color/current-scene backgrounds to numbered PNGs and a portable JSON manifest |
 | `asset-index` | Recursively index scene/OBJ/FBX/USD/BLEND/PNG assets with SHA-256 metadata and deterministic fixed-size PNG thumbnails from one `--data` call |
+| `collab` | Publish, sync, or inspect local file-based scene collaboration with optimistic revisions, atomic shared state, and deterministic dirty-conflict preservation |
 | `render-frame <frame>` | Sample animation tracks, rig poses, physics, and particle ages, then render without mutating scene or history; path mode also supports five-tap motion blur |
 | `export` | Write deterministic OBJ, embedded-buffer glTF 2.0, ASCII PLY/STL/FBX/USDA; explicit `--format` wins, then extension |
 | `serve` | JSON-RPC over stdin/stdout |
@@ -901,6 +926,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - The sequencer is raster-only, stretches PNG clips, and writes uncompressed silent AVI with 240-frame/4M-pixel/24MB caps rather than compressed audio-video codecs.
 - Grease pencil supports normalized polyline strokes with round caps and linear/smoothstep keys, not pressure-sensitive brushes, fills, or Blender's full 2D animation stack; scene backgrounds are raster-only and total work is capped at 240 frames/4M pixels.
 - The asset browser indexes scene/OBJ/FBX/USD/BLEND/PNG files only, uses fixed iso previews rather than each scene's camera/HDRI, and caps scans at 64 assets/4096 entries/64MiB sources/4M thumbnail pixels; other formats are ignored.
+- Collaboration is local-file optimistic concurrency for full scenes, not live sessions, CRDTs, or field-level merges; a crashed publisher can leave `.lock` behind for manual removal after confirming no publisher is active.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.

@@ -3,7 +3,7 @@ name: blood-blender
 description: Open the live Blood Blender 3D Studio side-pane viewport and build, inspect, light, animate, import, export, or render deterministic 3D scenes via the blood-blender_studio MCP server. Use when the user invokes /blood-blender or asks to model/preview/inspect 3D scenes in Blood Blender.
 ---
 
-# Blood Blender Studio (v0.15.0)
+# Blood Blender Studio (v0.16.0)
 
 Drive deterministic headless 3D scenes through the `blood-blender_studio` MCP server. Only `open_viewport` opens the side-pane tab — all other scene tools update state quietly without opening extra tabs.
 
@@ -45,6 +45,7 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 - `scene_import` — import OBJ, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian BLEND classic `MVert`/`MLoop`/`MPoly` meshes (`{ path, name?, format?: obj|fbx|usd|usda|blend, dir? }`); binary FBX/USDC, compressed/big-endian BLEND, and newer attribute-only meshes return clean errors
 - `scene_export` — export `obj`, `gltf`, `ply`, `stl`, `fbx`, or `usd`/`usda` (`{ out?, format?, dir? }`); FBX/USDA are deterministic world-space ASCII geometry with per-vertex normals and UVs
 - `scene_asset_index` — recursively index `scene.json`/`.scene.json`, OBJ, FBX, USD/USDA, BLEND, and PNG files with relative paths, byte lengths, SHA-256, object/triangle or source-image metadata, and deterministic fixed-size thumbnails; accepts `{ data: { root?, out?, recursive?, width?, height? }, dir? }`, skips hidden files/symlinks/its own output, and never mutates scene or history
+- `scene_collab` — local-file-only `publish`/`sync`/`status` collaboration (`{ data: { action, shared?, author?, operation?, base_revision? }, dir? }`); publish requires the current base revision, sync fast-forwards clean locals and preserves dirty conflicts under `.collab/conflicts`, status is read-only, history is never mutated, and conflicts use JSON error code `conflict`; no network listener is started
 - `scene_snapshot` / `scene_rollback` — save/list/restore named snapshots
 
 ## Best-practice workflow

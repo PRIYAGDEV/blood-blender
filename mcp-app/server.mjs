@@ -74,16 +74,18 @@ class BlenderClient {
     });
 
     proc.on("exit", () => {
+      if (this.proc !== proc) return;
       const err = new Error("blender.exe serve exited unexpectedly");
       for (const [, entry] of this.pending) entry.reject(err);
       this.pending.clear();
-      if (this.proc === proc) this.proc = null;
+      this.proc = null;
     });
 
     proc.on("error", (err) => {
+      if (this.proc !== proc) return;
       for (const [, entry] of this.pending) entry.reject(err);
       this.pending.clear();
-      if (this.proc === proc) this.proc = null;
+      this.proc = null;
     });
   }
 
@@ -1017,6 +1019,26 @@ server.registerTool(
     const res = await client.call(targetDir, "asset_index", { data: data || {} });
     recordActivity("asset_index", res?.ok ? `Indexed ${res?.data?.count ?? 0} assets` : res?.error?.message || "failed", Boolean(res?.ok));
     const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Indexed ${res?.data?.count ?? 0} assets` : "Asset index failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_collab",
+  {
+    title: "Collaborate Through Local Shared Files",
+    description: "Publish, sync, or inspect optimistic-concurrency scene collaboration using a local shared JSON state, revision checks, and deterministic conflict preservation. No network service is started.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ action: 'publish'|'sync'|'status', shared?: 'shared', author?: 'alice', operation?: 'op-001', base_revision?: 0 }"),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "collab", { data });
+    recordActivity("collab", res?.ok ? `Collaboration ${data?.action || "status"} completed` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Collaboration ${data?.action || "status"}` : "Collaboration failed" });
     return makeToolResult(JSON.stringify(res), state, !res?.ok);
   },
 );
