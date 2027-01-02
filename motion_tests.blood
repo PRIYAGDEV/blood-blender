@@ -127,7 +127,7 @@ test "motion frame rendering repeats byte-identical PNG without saving a pose" {
     let with_start = motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None)?
     let animated = motion_set_keyframe(with_start, "animated", 10, animation_test_transform(10.0), .None, .None)?
     let before = scene_to_json(animated)
-    let options = RenderOptions { shadows: false, ssaa: 1u32 }
+    let options = quality_options(false, 1u32)
     let first = motion_render_png(animated.clone(), 5, .Iso, 32u32, 32u32, options)?
     let second = motion_render_png(animated.clone(), 5, .Iso, 32u32, 32u32, options)?
     assert first == second

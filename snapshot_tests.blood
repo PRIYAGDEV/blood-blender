@@ -173,7 +173,7 @@ test "snapshot legacy schema v1 loads with schema v2 defaults" {
     assert s.lights.is_empty()
     assert camera_to_json(s.camera) == camera_to_json(default_scene_camera())
     let encoded = scene_to_json(s)
-    assert encoded.contains("\"schema_version\":2")
+    assert encoded.contains("\"schema_version\":$SCENE_SCHEMA_VERSION")
     assert encoded.contains("\"materials\":[]")
     assert encoded.contains("\"lights\":[]")
     assert scene_to_json(scene_from_json(encoded)?) == encoded

@@ -333,6 +333,52 @@ fn agent_camera(value: std.json.Value, base: SceneCamera) -> SceneCamera fails {
     camera
 }
 
+/// Parse the optional `settings` object of a scene document. Returns the base
+/// settings when the key is absent, so a v1/v2 document keeps legacy behaviour.
+/// Every rejected value names the key and the accepted range, so an agent can
+/// fix its own payload without guessing.
+pub fn agent_settings(value: std.json.Value, base: SceneSettings) -> SceneSettings fails { AgentError } {
+    agent_expect_object(value, "settings")?
+    let preset = agent_bool_field(value, "quality", false)?
+    let start = if preset { quality_scene_settings() } else { base }
+    let tone_text = agent_optional_string_field(value, "tone_map")?
+    let tone = if tone_text is .Some(text) {
+        tone_map_parse(text.trim()) ?? {
+            fail agent_invalid("tone_map must be aces, reinhard or fiction")
+        }
+    } else {
+        start.tone_map
+    }
+    let sky = if value.get_view("sky_color") is .Some(raw) {
+        agent_color_id(agent_string_value(raw, "sky_color")?)?
+    } else {
+        start.sky_color
+    }
+    let ground = if value.get_view("ground_color") is .Some(raw) {
+        agent_color_id(agent_string_value(raw, "ground_color")?)?
+    } else {
+        start.ground_color
+    }
+    let settings = SceneSettings {
+        shadow_radius: agent_number_field(value, "shadow_radius", start.shadow_radius)?
+        ambient_intensity: agent_number_field(value, "ambient_intensity", start.ambient_intensity)?
+        sky_color: sky
+        ground_color: ground
+        exposure: agent_number_field(value, "exposure", start.exposure)?
+        tone_map: tone
+        shadow_bias: agent_number_field(value, "shadow_bias", start.shadow_bias)?
+        legacy_lighting: agent_bool_field(value, "legacy_lighting", if preset { false } else { start.legacy_lighting })?
+        orthographic: agent_bool_field(value, "orthographic", start.orthographic)?
+        roll_deg: agent_number_field(value, "roll_deg", start.roll_deg)?
+        near: agent_number_field(value, "near", start.near)?
+        far: agent_number_field(value, "far", start.far)?
+    }
+    check_scene_settings(settings) catch {
+        ShadingError.Invalid { message } => fail agent_invalid(message),
+    }
+    settings
+}
+
 fn agent_transform(value: std.json.Value, base: Transform) -> Transform fails { AgentError } {
     agent_expect_object(value, "object")?
     let rotation = if value.get_view("rot") is .Some(rot) {

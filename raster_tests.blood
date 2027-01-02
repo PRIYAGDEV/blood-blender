@@ -173,9 +173,9 @@ test "raster truecolor materials preserve dominant rgb channels deterministicall
 
 test "raster SSAA preserves output dimensions and is deterministic" {
     let s = raster_scene()?
-    let one = render_with_options(s, .Iso, 96u32, 80u32, RenderOptions { shadows: false, ssaa: 1u32 })?
-    let two = render_with_options(s, .Iso, 96u32, 80u32, RenderOptions { shadows: false, ssaa: 2u32 })?
-    let four = render_with_options(s, .Iso, 96u32, 80u32, RenderOptions { shadows: false, ssaa: 4u32 })?
+    let one = render_with_options(s, .Iso, 96u32, 80u32, quality_options(false, 1u32))?
+    let two = render_with_options(s, .Iso, 96u32, 80u32, quality_options(false, 2u32))?
+    let four = render_with_options(s, .Iso, 96u32, 80u32, quality_options(false, 4u32))?
     assert one.w == 96u32 && one.h == 80u32
     assert two.w == 96u32 && two.h == 80u32
     assert four.w == 96u32 && four.h == 80u32
@@ -183,11 +183,11 @@ test "raster SSAA preserves output dimensions and is deterministic" {
     assert two.pixels.len() == 96 * 80 * 4
     assert four.pixels.len() == 96 * 80 * 4
     assert !same_bytes(one.pixels, two.pixels)
-    let repeated = render_with_options(s, .Iso, 96u32, 80u32, RenderOptions { shadows: false, ssaa: 2u32 })?
+    let repeated = render_with_options(s, .Iso, 96u32, 80u32, quality_options(false, 2u32))?
     assert same_bytes(two.pixels, repeated.pixels)
-    let invalid = try { render_with_options(s, .Iso, 32u32, 32u32, RenderOptions { shadows: false, ssaa: 3u32 })? }
+    let invalid = try { render_with_options(s, .Iso, 32u32, 32u32, quality_options(false, 3u32))? }
     assert invalid.is_err()
-    let excessive = try { render_with_options(s, .Iso, 2048u32, 2048u32, RenderOptions { shadows: false, ssaa: 4u32 })? }
+    let excessive = try { render_with_options(s, .Iso, 2048u32, 2048u32, quality_options(false, 4u32))? }
     assert excessive.is_err()
 }
 
@@ -201,10 +201,10 @@ test "raster CPU shadows change ground pixels deterministically" {
     let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
     assert shadow_test(triangles, point, up, direction)
     assert !shadow_test(triangles, Vec3 { x: 3.0, y: 0.0, z: 3.0 }, up, direction)
-    let enabled = render_with_options(s, .Iso, 64u32, 64u32, RenderOptions { shadows: true, ssaa: 1u32 })?
-    let disabled = render_with_options(s, .Iso, 64u32, 64u32, RenderOptions { shadows: false, ssaa: 1u32 })?
+    let enabled = render_with_options(s, .Iso, 64u32, 64u32, quality_options(true, 1u32))?
+    let disabled = render_with_options(s, .Iso, 64u32, 64u32, quality_options(false, 1u32))?
     assert !same_bytes(enabled.pixels, disabled.pixels)
-    let repeated = render_with_options(s, .Iso, 64u32, 64u32, RenderOptions { shadows: true, ssaa: 1u32 })?
+    let repeated = render_with_options(s, .Iso, 64u32, 64u32, quality_options(true, 1u32))?
     assert same_bytes(enabled.pixels, repeated.pixels)
 }
 
@@ -218,7 +218,7 @@ test "raster emission changes rendered pixels with zero light intensity" {
     let _ = options.values.push(move "2")
     let patch = material_patch_from_options(options)?
     apply_material_patch(mut emissive, 0, patch)?
-    let plain_image = render_with_options(plain, .Iso, 64u32, 64u32, RenderOptions { shadows: false, ssaa: 1u32 })?
-    let emissive_image = render_with_options(emissive, .Iso, 64u32, 64u32, RenderOptions { shadows: false, ssaa: 1u32 })?
+    let plain_image = render_with_options(plain, .Iso, 64u32, 64u32, quality_options(false, 1u32))?
+    let emissive_image = render_with_options(emissive, .Iso, 64u32, 64u32, quality_options(false, 1u32))?
     assert !same_bytes(plain_image.pixels, emissive_image.pixels)
 }

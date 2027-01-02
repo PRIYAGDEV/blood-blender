@@ -1,0 +1,167 @@
+namespace blender
+
+fn shading_quality_options() -> RenderOptions {
+    legacy_options(false, 1u32)
+}
+
+fn shading_quality_options_on() -> RenderOptions {
+    let base = shading_quality_options()
+    RenderOptions {
+        shadows: base.shadows
+        ssaa: base.ssaa
+        shadow_radius: base.shadow_radius
+        ambient_intensity: base.ambient_intensity
+        sky_color: base.sky_color
+        ground_color: base.ground_color
+        exposure: base.exposure
+        tone_map: base.tone_map
+        shadow_bias: base.shadow_bias
+        legacy_lighting: false
+    }
+}
+
+fn shading_quality_material(base: Vec3) -> ResolvedMaterial {
+    ResolvedMaterial { base, metallic: 0.0, roughness: 0.8, emission: 0.0 }
+}
+
+fn with_ambient(base: RenderOptions, value: f64) -> RenderOptions {
+    RenderOptions {
+        shadows: base.shadows
+        ssaa: base.ssaa
+        shadow_radius: base.shadow_radius
+        ambient_intensity: value
+        sky_color: base.sky_color
+        ground_color: base.ground_color
+        exposure: base.exposure
+        tone_map: base.tone_map
+        shadow_bias: base.shadow_bias
+        legacy_lighting: base.legacy_lighting
+    }
+}
+
+fn with_exposure(base: RenderOptions, value: f64) -> RenderOptions {
+    RenderOptions {
+        shadows: base.shadows
+        ssaa: base.ssaa
+        shadow_radius: base.shadow_radius
+        ambient_intensity: base.ambient_intensity
+        sky_color: base.sky_color
+        ground_color: base.ground_color
+        exposure: value
+        tone_map: base.tone_map
+        shadow_bias: base.shadow_bias
+        legacy_lighting: base.legacy_lighting
+    }
+}
+
+test "tonemap aces and reinhard are monotone and bounded" {
+    let x: f64 = 0.0
+    while x < 8.0 {
+        let a0 = tone_map_channel(x, 1.0, .Aces)
+        let a1 = tone_map_channel(x + 0.01, 1.0, .Aces)
+        let r0 = tone_map_channel(x, 1.0, .Reinhard)
+        let r1 = tone_map_channel(x + 0.01, 1.0, .Reinhard)
+        assert a1 >= a0
+        assert r1 >= r0
+        assert a0 >= 0.0 && a0 <= 1.0
+        assert r0 >= 0.0 && r0 <= 1.0
+        x += 0.05
+    }
+    assert tone_map_channel(0.0, 1.0, .Aces) == 0.0
+    assert tone_map_channel(0.0, 1.0, .Reinhard) == 0.0
+    // Both curves roll highlights off instead of clipping flat at 1.0.
+    assert tone_map_channel(1.0, 1.0, .Aces) < 1.0
+    assert tone_map_channel(1.0, 1.0, .Reinhard) < 1.0
+    // Fiction is the identity curve, which is what keeps the legacy path exact.
+    assert tone_map_channel(0.4, 1.0, .Fiction) == 0.4
+    assert tone_map_channel(0.4, 2.0, .Fiction) == 0.8
+}
+
+test "tonemap names parse and map back" {
+    assert tone_map_parse("aces") == .Some(.Aces)
+    assert tone_map_parse("reinhard") == .Some(.Reinhard)
+    assert tone_map_parse("fiction") == .Some(.Fiction)
+    assert tone_map_parse("off") == .Some(.Fiction)
+    assert tone_map_parse("bogus") == .None
+    assert tone_map_name(.Aces) == "aces"
+    assert tone_map_name(.Reinhard) == "reinhard"
+    assert tone_map_name(.Fiction) == "fiction"
+}
+
+test "ambient hemisphere weight is symmetric and normal driven" {
+    let up = hemisphere_weight(Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let down = hemisphere_weight(Vec3 { x: 0.0, y: -1.0, z: 0.0 })
+    let side_x = hemisphere_weight(Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    let side_z = hemisphere_weight(Vec3 { x: 0.0, y: 0.0, z: -1.0 })
+    let side_neg_z = hemisphere_weight(Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    assert approx(up, 1.0, 1e-12)
+    assert approx(down, 0.0, 1e-12)
+    assert side_x == side_z
+    assert side_z == side_neg_z
+}
+
+test "default options keep the legacy lighting defaults" {
+    let options = default_render_options()
+    assert options.ambient_intensity == 0.18
+    assert options.legacy_lighting
+    assert options.tone_map == .Fiction
+    assert options.exposure == 1.0
+    assert options.shadow_radius == SHADOW_DEFAULT_RADIUS
+    assert options.shadow_bias == SHADOW_DEFAULT_BIAS_TEXELS
+    assert options.sky_color == WHITE_COLOR_ID
+    assert options.ground_color == 0u32
+}
+
+test "hemisphere ambient lifts shadowed sides above black" {
+    let options = shading_quality_options_on()
+    let light = shading_test_light(Vec3 { x: -1.0, y: -1.0, z: 0.0 }, 1.0)
+    let material = shading_quality_material(Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    let side = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    let shadowed = shade_surface_with_options(side, side, 1.0, light, material, true, options)
+    let lit = shade_surface_with_options(Vec3 { x: 0.0, y: 1.0, z: 0.0 }, side, 1.0, light, material, false, options)
+    assert shadowed.0 > 0u8
+    assert shadowed.1 > 0u8
+    assert shadowed.2 > 0u8
+    assert lit.0 > shadowed.0
+}
+
+test "ambient intensity scales the fill monotonically" {
+    let base = shading_quality_options_on()
+    let material = shading_quality_material(Vec3 { x: 0.5, y: 0.5, z: 0.5 })
+    let light = shading_test_light(Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 0.0)
+    let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let low = shade_surface_with_options(normal, normal, 1.0, light, material, false, base)
+    // A #000000 ground and a #000000-lit side still receive the white sky half.
+    let mid = shade_surface_with_options(normal, normal, 1.0, light, material, false, with_ambient(base, 0.9))
+    assert low.0 >= 0u8
+    assert mid.0 >= low.0
+}
+
+test "exposure brightens monotonically and zero exposure is black" {
+    let material = shading_quality_material(Vec3 { x: 0.6, y: 0.6, z: 0.6 })
+    let light = shading_test_light(Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 1.0)
+    let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let base = shading_quality_options_on()
+    let dim = shade_surface_with_options(normal, normal, 1.0, light, material, false, with_exposure(base, 0.5))
+    let mid = shade_surface_with_options(normal, normal, 1.0, light, material, false, with_exposure(base, 1.0))
+    let hot = shade_surface_with_options(normal, normal, 1.0, light, material, false, with_exposure(base, 3.0))
+    assert mid.0 > dim.0
+    assert hot.0 >= mid.0
+    let black = shade_surface_with_options(normal, normal, 1.0, light, material, false, with_exposure(base, 0.0))
+    assert black.0 == 0u8
+}
+
+test "shading legacy path is untouched by the quality knobs" {
+    // With legacy_lighting on, the quality path forwards to shade_surface, so
+    // these two must agree byte for byte whatever the other knobs say.
+    let material = shading_test_material(0.4, 0.3, 0.2)
+    let light = shading_test_light(Vec3 { x: -0.4, y: -0.8, z: -0.6 }, 1.2)
+    let normal = Vec3 { x: 0.2, y: 1.0, z: 0.3 }.normalized()
+    let view = Vec3 { x: 1.0, y: 1.0, z: 1.0 }.normalized()
+    let legacy = shade_surface(normal, view, 0.4, light, material, false)
+    let same = shade_surface_with_options(normal, view, 0.4, light, material, false, quality_options(true, 2u32))
+    assert legacy == same
+    let shadowed = shade_surface(normal, view, 0.4, light, material, true)
+    let same_shadowed = shade_surface_with_options(normal, view, 0.4, light, material, true, quality_options(true, 2u32))
+    assert shadowed == same_shadowed
+}

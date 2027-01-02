@@ -73,7 +73,66 @@ fn first_directional_index(s: Scene) -> Option<u64> {
     .None
 }
 
-pub fn set_directional_light(mut s: Scene, name: Option<str>, direction: Vec3, intensity: f64, color: str, shadows: bool) -> () fails { LightError, SceneError } {
+/// Scene-level quality preset. Mirrors `quality_render_options` for the storable
+/// knobs; camera framing is left at its defaults so a preset never silently
+/// changes how a scene is framed.
+pub fn quality_scene_settings() -> SceneSettings {
+    let defaults = default_scene_settings()
+    let preset = quality_render_options()
+    SceneSettings {
+        shadow_radius: preset.shadow_radius
+        ambient_intensity: preset.ambient_intensity
+        sky_color: preset.sky_color
+        ground_color: preset.ground_color
+        exposure: preset.exposure
+        tone_map: preset.tone_map
+        shadow_bias: preset.shadow_bias
+        legacy_lighting: preset.legacy_lighting
+        orthographic: defaults.orthographic
+        roll_deg: defaults.roll_deg
+        near: defaults.near
+        far: defaults.far
+    }
+}
+
+/// Reject settings that cannot render. Every message names the key and the
+/// accepted range, so a caller can fix its own payload without reading source.
+pub fn check_scene_settings(settings: SceneSettings) -> () fails { ShadingError } {
+    if !std.f64.is_finite(settings.shadow_radius) || settings.shadow_radius < 0.0 || settings.shadow_radius > 32.0 {
+        fail .Invalid { message: "shadow_radius must be a number between 0 and 32 texels" }
+    }
+    if !std.f64.is_finite(settings.shadow_bias) || settings.shadow_bias < 0.0 || settings.shadow_bias > 16.0 {
+        fail .Invalid { message: "shadow_bias must be a number between 0 and 16 texels" }
+    }
+    if !std.f64.is_finite(settings.ambient_intensity) || settings.ambient_intensity < 0.0 || settings.ambient_intensity > 4.0 {
+        fail .Invalid { message: "ambient_intensity must be a number between 0 and 4" }
+    }
+    if !std.f64.is_finite(settings.exposure) || settings.exposure < 0.0 || settings.exposure > 64.0 {
+        fail .Invalid { message: "exposure must be a number between 0 and 64" }
+    }
+    let _ = id_to_vec3(settings.sky_color)
+    let _ = id_to_vec3(settings.ground_color)
+}
+
+/// Turn stored settings back into the renderer's option bundle. The two types
+/// exist so scene.json stays a stable, storable document while the renderer
+/// keeps its own copy of the values it needs per frame.
+pub fn settings_to_render_options(settings: SceneSettings, shadows: bool, ssaa: u32) -> RenderOptions {
+    RenderOptions {
+        shadows
+        ssaa
+        shadow_radius: settings.shadow_radius
+        ambient_intensity: settings.ambient_intensity
+        sky_color: settings.sky_color
+        ground_color: settings.ground_color
+        exposure: settings.exposure
+        tone_map: settings.tone_map
+        shadow_bias: settings.shadow_bias
+        legacy_lighting: settings.legacy_lighting
+    }
+}
+
+fn set_directional_light(mut s: Scene, name: Option<str>, direction: Vec3, intensity: f64, color: str, shadows: bool) -> () fails { LightError, SceneError } {
     if !direction.is_finite() || direction.length() == 0.0 {
         fail light_invalid("light direction must be finite and non-zero")
     }

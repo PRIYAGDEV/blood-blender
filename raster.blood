@@ -14,10 +14,44 @@ const BACKGROUND_B: u8 = 36u8
 @derive(Copy) pub struct RenderOptions {
     pub shadows: bool
     pub ssaa: u32
+    // Part A quality knobs. Every field below has a default that keeps the
+    // legacy lighting path byte-identical; see default_render_options.
+    /// PCF filter radius in texels. 0 reproduces the hard shadow exactly.
+    pub shadow_radius: f64 = SHADOW_DEFAULT_RADIUS
+    /// Hemisphere ambient scale. 0.18 is the legacy constant.
+    pub ambient_intensity: f64 = 0.18
+    pub sky_color: u32 = 16777215u32
+    pub ground_color: u32 = 0u32
+    pub exposure: f64 = 1.0
+    pub tone_map: ToneMap = .Fiction
+    /// Normal offset of the shadow lookup, in texels.
+    pub shadow_bias: f64 = SHADOW_DEFAULT_BIAS_TEXELS
+    /// When true the renderer uses the exact legacy shading maths: scalar
+    /// ambient, no environment term, no tone mapping. Defaulted on so that
+    /// `blender render` stays byte-identical until a scene opts in.
+    pub legacy_lighting: bool = true
 }
 
+/// Packed id of pure white, the only id `color_to_id` produces for #ffffff.
+/// Every default that means "no tint" uses this one constant.
+pub const WHITE_COLOR_ID: u32 = 16777216u32
+
+/// The legacy defaults. `legacy_lighting` is on, so a caller that only sets
+/// `shadows` and `ssaa` gets exactly the bytes this kernel produced before the
+/// quality work landed.
 pub fn default_render_options() -> RenderOptions {
-    RenderOptions { shadows: true, ssaa: 2u32 }
+    RenderOptions {
+        shadows: true
+        ssaa: 2u32
+        shadow_radius: SHADOW_DEFAULT_RADIUS
+        ambient_intensity: 0.18
+        sky_color: WHITE_COLOR_ID
+        ground_color: 0u32
+        exposure: 1.0
+        tone_map: .Fiction
+        shadow_bias: SHADOW_DEFAULT_BIAS_TEXELS
+        legacy_lighting: true
+    }
 }
 
 fn invalid_input() -> MeshError {
@@ -38,6 +72,26 @@ fn check_dimensions(width: u32, height: u32, ssaa: u32) -> () fails { MeshError 
     if samples > MAX_RENDER_SAMPLES {
         fail .BudgetExceeded { wanted: samples, cap: MAX_RENDER_SAMPLES }
     }
+}
+
+/// Half the world square the shadow map must cover for a scene: the largest
+/// distance of any AABB corner from the origin, plus a small margin so a caster
+/// touching the corner still lands inside the map.
+pub fn shadow_extent(bounds: Aabb) -> f64 {
+    let furthest: f64 = 0.0
+    for corner in 0..8 {
+        let p = Vec3 {
+            x: if corner & 1 == 0 { bounds.min.x } else { bounds.max.x }
+            y: if corner & 2 == 0 { bounds.min.y } else { bounds.max.y }
+            z: if corner & 4 == 0 { bounds.min.z } else { bounds.max.z }
+        }
+        let reach = std.f64.max(std.f64.abs(p.x), std.f64.max(std.f64.abs(p.y), std.f64.abs(p.z)))
+        if reach > furthest {
+            furthest = reach
+        }
+    }
+    let extent = furthest * 1.2 + 1.0
+    std.f64.min(extent, SHADOW_MAP_EXTENT * 8.0)
 }
 
 fn scene_bounds(s: Scene) -> Aabb fails { MeshError } {
@@ -108,8 +162,10 @@ fn raster_triangle(
     camera: Camera
     light: Light
     material: ResolvedMaterial
-    shadow_triangles: Vec<ShadowTriangle>
+    shadow_map: ShadowMap
     shadows: bool
+    options: RenderOptions
+    shadow_sample: ShadowSampleOptions
     width: u64
     height: u64
 ) -> (Vec<u8>, Vec<f64>) {
@@ -140,8 +196,8 @@ fn raster_triangle(
                 let index = y.to_u64() * width + x.to_u64()
                 if depth > depths[index] {
                     let world = a.world.scale(wa).add(b.world.scale(wb)).add(c.world.scale(wc))
-                    let shadowed = shadows && light.shadows && shadow_test(shadow_triangles, world, face, light_direction)
-                    let color = shade_surface(face, camera.forward, camera.depth_fraction(depth), light, material, shadowed)
+                    let shadowed = shadows && light.shadows && shadow_pcf(shadow_map, world, face, shadow_sample.radius, shadow_sample.normal_offset)
+                    let color = shade_surface_with_options(face, camera.forward, camera.depth_fraction(depth), light, material, shadowed, options)
                     depths[index] = depth
                     pixels = write_pixel(move pixels, index * 4, color)
                 }
@@ -158,8 +214,10 @@ fn raster_node(
     node_index: u64
     camera: Camera
     light: Light
-    shadow_triangles: Vec<ShadowTriangle>
+    shadow_map: ShadowMap
     shadows: bool
+    options: RenderOptions
+    shadow_sample: ShadowSampleOptions
     offset_x: f64
     offset_y: f64
     move pixels: Vec<u8>
@@ -194,8 +252,10 @@ fn raster_node(
             camera
             light
             material
-            shadow_triangles
+            shadow_map
             shadows
+            options
+            shadow_sample
             width
             height
         )
@@ -209,8 +269,10 @@ fn render_sample(
     s: Scene
     camera: Camera
     light: Light
-    shadow_triangles: Vec<ShadowTriangle>
+    shadow_map: ShadowMap
     shadows: bool
+    options: RenderOptions
+    shadow_sample: ShadowSampleOptions
     offset_x: f64
     offset_y: f64
     width: u32
@@ -232,8 +294,10 @@ fn render_sample(
             i
             camera
             light
-            shadow_triangles
+            shadow_map
             shadows
+            options
+            shadow_sample
             offset_x
             offset_y
             move pixels
@@ -247,23 +311,59 @@ fn render_sample(
     pixels
 }
 
+/// Clamp the PCF radius to a deterministic integer tap count. Rounding happens
+/// once here so every pixel of a frame uses the same filter width.
+pub fn shadow_sample_options(options: RenderOptions) -> ShadowSampleOptions {
+    let texels = std.f64.max(options.shadow_bias, 0.0)
+    let radius = if std.f64.is_finite(options.shadow_radius) {
+        std.f64.floor(options.shadow_radius + 0.5).to_i64()
+    } else {
+        0
+    }
+    ShadowSampleOptions {
+        radius: std.num.clamp(radius, 0, SHADOW_MAX_RADIUS_TEXELS)
+        normal_offset: texels * (2.0 * SHADOW_MAP_EXTENT / SHADOW_MAP_SIZE.to_f64())
+    }
+}
+
+/// Validate the quality knobs carried in render options. Keeping this next to
+/// `render_with_options` (instead of only in the CLI) means the CLI and the
+/// JSON-RPC surface reject exactly the same values.
+pub fn check_render_options(options: RenderOptions) -> () fails { ShadingError } {
+    if !std.f64.is_finite(options.shadow_radius) || options.shadow_radius < 0.0 || options.shadow_radius > 32.0 {
+        fail .Invalid { message: "shadow_radius must be a number between 0 and 32 texels" }
+    }
+    if !std.f64.is_finite(options.ambient_intensity) || options.ambient_intensity < 0.0 || options.ambient_intensity > 4.0 {
+        fail .Invalid { message: "ambient_intensity must be a number between 0 and 4" }
+    }
+    if !std.f64.is_finite(options.exposure) || options.exposure < 0.0 || options.exposure > 64.0 {
+        fail .Invalid { message: "exposure must be a number between 0 and 64" }
+    }
+    if !std.f64.is_finite(options.shadow_bias) || options.shadow_bias < 0.0 || options.shadow_bias > 16.0 {
+        fail .Invalid { message: "shadow_bias must be a number between 0 and 16 texels" }
+    }
+    let _ = id_to_vec3(options.sky_color)
+    let _ = id_to_vec3(options.ground_color)
+}
+
 pub fn render_with_options(s: Scene, v: View, width: u32, height: u32, options: RenderOptions) -> image.Image fails { MeshError } {
     check_dimensions(width, height, options.ssaa)?
     let pixel_count = width.to_u64() * height.to_u64()
     let view_camera = Camera.new(v, width, height, scene_bounds(s)?)
     let light = active_directional_light(s)
-    let shadow_triangles = if options.shadows && light.shadows && light.energy > 0.0 {
-        build_shadow_triangles(s)?
+    let shadow_map = if options.shadows && light.shadows && light.energy > 0.0 {
+        shadow_map_build(build_shadow_triangles(s)?, light_vector(light), shadow_extent(scene_bounds(s)?))
     } else {
-        Vec.new<ShadowTriangle>()
+        shadow_map_empty()
     }
+    let shadow_sample = shadow_sample_options(options)
     let sums = Vec.filled<u64>(pixel_count * 3, 0u64)
     let sample_count = options.ssaa.to_u64() * options.ssaa.to_u64()
     for sy in 0..options.ssaa {
         for sx in 0..options.ssaa {
             let offset_x = (sx.to_f64() + 0.5) / options.ssaa.to_f64() - 0.5
             let offset_y = (sy.to_f64() + 0.5) / options.ssaa.to_f64() - 0.5
-            let sample = render_sample(s, view_camera, light, shadow_triangles, options.shadows, offset_x, offset_y, width, height)?
+            let sample = render_sample(s, view_camera, light, shadow_map, options.shadows, options, shadow_sample, offset_x, offset_y, width, height)?
             for i in 0..pixel_count {
                 sums[i * 3] += sample[i * 4].to_u64()
                 sums[i * 3 + 1] += sample[i * 4 + 1].to_u64()

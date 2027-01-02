@@ -28,18 +28,29 @@ pub fn color_to_id(raw: str) -> u32 fails { MaterialError } {
     if raw.len() - start != 6 {
         fail material_invalid("color must use #rrggbb or rrggbb")
     }
-    let acc: u32 = 0u32
+    // Accumulate in u64: six hex digits are 24 bits, and doing this in u32
+    // overflows for bright colours such as #ffffff.
+    let hex: u64 = 0u64
     for i in 0..6 {
         let nib = hex_nibble(raw.byte(start + i)) ?? {
             fail material_invalid("color must contain only hexadecimal digits")
         }
-        acc = acc * 16u32 + nib
+        hex = hex * 16u64 + nib.to_u64()
     }
-    16777216u32 + acc
+    // 0 keeps meaning "no colour", so pure black use the palette fallback.
+    if hex == 0u64 {
+        return 0u32
+    }
+    16777216u32 + hex.to_u32()
 }
 
 pub fn color_to_vec3(raw: str) -> Vec3 fails { MaterialError } {
     let id = color_to_id(raw)?
+    if id < 16777216u32 {
+        // Pure black packs to 0, which id_to_vec3 reads as the palette fallback;
+        // decode it here instead so #000000 stays black.
+        return Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
     let rgb = id - 16777216u32
     Vec3 {
         x: ((rgb / 65536u32) % 256u32).to_f64() / 255.0,
@@ -50,7 +61,7 @@ pub fn color_to_vec3(raw: str) -> Vec3 fails { MaterialError } {
 
 pub fn id_to_vec3(id: u32) -> Vec3 {
     if id >= 16777216u32 {
-        let rgb = id - 16777216u32
+        let rgb = id & 16777215u32
         return Vec3 {
             x: ((rgb / 65536u32) % 256u32).to_f64() / 255.0,
             y: ((rgb / 256u32) % 256u32).to_f64() / 255.0,
@@ -68,10 +79,10 @@ pub fn id_to_color(id: u32) -> str {
     let rgb = if id >= 16777216u32 {
         id - 16777216u32
     } else {
-        let r = (150u32 + id % 61u32) & 255u32
-        let g = (174u32 + id % 47u32) & 255u32
-        let b = (205u32 + id % 37u32) & 255u32
-        r * 65536u32 + g * 256u32 + b
+        let r = 150u64 + id.to_f64().to_u64() % 61u64
+        let g = 174u64 + id.to_f64().to_u64() % 47u64
+        let b = 205u64 + id.to_f64().to_u64() % 37u64
+        (r * 65536u64 + g * 256u64 + b).to_u32()
     }
     let digits = "0123456789abcdef"
     let out = "#"

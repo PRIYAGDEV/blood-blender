@@ -41,6 +41,46 @@ pub struct SceneCamera {
 
 /// Nodes deliberately use a Vec: insertion order defines lookup, traversal and
 /// overlap output, so repeated runs produce byte-identical results.
+/// Scene-level quality and camera settings. `scene.json` schema v3 adds this
+/// block; a v1 or v2 document simply does not have it and gets the legacy
+/// defaults below, which render byte-identically to before schema v3 existed.
+@derive(Copy)
+pub struct SceneSettings {
+    // Part A quality knobs.
+    pub shadow_radius: f64 = SHADOW_DEFAULT_RADIUS
+    pub ambient_intensity: f64 = 0.18
+    pub sky_color: u32 = WHITE_COLOR_ID
+    pub ground_color: u32 = 0u32
+    pub exposure: f64 = 1.0
+    pub tone_map: ToneMap = .Fiction
+    pub shadow_bias: f64 = SHADOW_DEFAULT_BIAS_TEXELS
+    /// False selects the quality shading path (hemisphere fill + tone mapping).
+    pub legacy_lighting: bool = true
+    // Part B camera. `orthographic` is the backward-compatible mode: the
+    // fixed iso/front/side/top presets ignore every other camera field.
+    pub orthographic: bool = true
+    pub roll_deg: f64 = 0.0
+    pub near: f64 = 0.1
+    pub far: f64 = 500.0
+}
+
+pub fn default_scene_settings() -> SceneSettings {
+    SceneSettings {
+        shadow_radius: SHADOW_DEFAULT_RADIUS
+        ambient_intensity: 0.18
+        sky_color: WHITE_COLOR_ID
+        ground_color: 0u32
+        exposure: 1.0
+        tone_map: .Fiction
+        shadow_bias: SHADOW_DEFAULT_BIAS_TEXELS
+        legacy_lighting: true
+        orthographic: true
+        roll_deg: 0.0
+        near: 0.1
+        far: 500.0
+    }
+}
+
 pub struct Scene {
     pub nodes: Vec<Node>
     pub max_tris: u64
@@ -49,9 +89,10 @@ pub struct Scene {
     pub materials: Vec<Material>
     pub lights: Vec<Light>
     pub camera: SceneCamera
+    pub settings: SceneSettings
 }
 
-pub const SCENE_SCHEMA_VERSION: u64 = 2
+pub const SCENE_SCHEMA_VERSION: u64 = 3
 const MAX_PARENT_DEPTH: u64 = 64
 
 pub fn default_scene_camera() -> SceneCamera {
@@ -72,6 +113,7 @@ pub fn Scene.new(max_tris: u64) -> Scene {
         materials: Vec.new<Material>()
         lights: Vec.new<Light>()
         camera: default_scene_camera()
+        settings: default_scene_settings()
     }
 }
 

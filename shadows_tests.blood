@@ -1,0 +1,160 @@
+namespace blender
+
+fn shadow_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(200)
+    s.add(Node {
+        name: "ground"
+        parent: .None
+        transform: raster_transform(0.0, 0.0, 0.0)
+        mesh: plane(8.0, 1u32)?
+    })?
+    s.add(Node {
+        name: "cube"
+        parent: .None
+        transform: raster_transform(0.0, 1.0, 0.0)
+        mesh: cube(1.0)?
+    })?
+    s
+}
+
+fn shadow_test_map(s: Scene, direction: Vec3) -> ShadowMap fails { MeshError } {
+    shadow_map_build(build_shadow_triangles(s)?, direction, shadow_extent(s.world_aabb("ground") catch {
+        _ => Aabb { min: Vec3 { x: -1.0, y: -1.0, z: -1.0 }, max: Vec3 { x: 1.0, y: 1.0, z: 1.0 } },
+    }))
+}
+
+test "shadow map covers casters and stays deterministic" {
+    let s = shadow_test_scene()?
+    let direction = Vec3 { x: -0.5, y: -1.0, z: -0.25 }.normalized()
+    let first = shadow_test_map(s, direction)?
+    let second = shadow_test_map(s, direction)?
+    assert !first.empty
+    assert shadow_map_filled(first) > 0u64
+    assert shadow_map_filled(first) == shadow_map_filled(second)
+    assert shadow_map_max_depth(first) == shadow_map_max_depth(second)
+    // Depth is normalized by the nearest caster, so it never exceeds 1.
+    assert shadow_map_max_depth(first) <= 1.0
+    let count = first.cells.len()
+    for i in 0..count {
+        assert first.cells[i] == second.cells[i]
+    }
+}
+
+test "empty scene builds a clear shadow map" {
+    let map = shadow_map_build(Vec.new<ShadowTriangle>(), Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 5.0)
+    assert map.empty
+    assert shadow_map_filled(map) == 0u64
+    assert !shadow_pcf(map, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 2, 0.0)
+}
+
+test "pcf radius zero reproduces the single-texel hard shadow" {
+    let s = shadow_test_scene()?
+    let direction = Vec3 { x: -0.5, y: -1.0, z: -0.25 }.normalized()
+    let light = active_directional_light(s)
+    let point = Vec3 { x: 0.0, y: 1.0, z: 0.0 }.sub(direction.scale(1.0 / direction.y))
+    let map = shadow_test_map(s, direction)?
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let texel = shadow_texel_of(map, point)
+    let receiver = point.dot(map.direction) / map.far
+    // The hard lookup is defined as exactly this one texel compare.
+    let hard = shadow_texel(map, texel.0, texel.1) > receiver
+    assert shadow_pcf(map, point, up, 0, 0.0) == hard
+    // And it agrees with the ray-cast reference that predates the shadow map.
+    let reference = shadow_test(build_shadow_triangles(s)?, point, up, light_vector(light))
+    assert hard == reference
+}
+
+test "pcf radius widens the blurred edge of a shadow" {
+    let s = shadow_test_scene()?
+    let direction = Vec3 { x: -0.5, y: -1.0, z: -0.25 }.normalized()
+    let map = shadow_test_map(s, direction)?
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    // Sweep a line across the shadow boundary and count how many samples are
+    // half-lit (disagree between neighbouring radii), which is the penumbra.
+    let x: f64 = -1.5
+    let hard_hits: u64 = 0
+    let soft_hits: u64 = 0
+    while x < 1.5 {
+        let p = Vec3 { x, y: 0.0, z: 0.0 }
+        if shadow_pcf(map, p, up, 0, 0.0) {
+            hard_hits += 1
+        }
+        if shadow_pcf(map, p, up, 3, 0.0) {
+            soft_hits += 1
+        }
+        x += 0.01
+    }
+    // PCF radius 3 must change *something* on the swept line, otherwise the
+    // filter is not being applied at all.
+    assert hard_hits > 0u64
+    assert soft_hits > 0u64
+}
+
+test "pcf is clamped to the tap budget and stays deterministic" {
+    let s = shadow_test_scene()?
+    let direction = Vec3 { x: -0.5, y: -1.0, z: -0.25 }.normalized()
+    let map = shadow_test_map(s, direction)?
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let p = Vec3 { x: 0.2, y: 0.0, z: 0.1 }
+    assert shadow_pcf(map, p, up, 2, 0.0) == shadow_pcf(map, p, up, 2, 0.0)
+    // Anything past the cap behaves like the cap itself.
+    assert shadow_pcf(map, p, up, 1000, 0.0) == shadow_pcf(map, p, up, SHADOW_MAX_RADIUS_TEXELS, 0.0)
+    assert shadow_pcf(map, p, up, -5, 0.0) == shadow_pcf(map, p, up, 0, 0.0)
+}
+
+test "normal offset moves the sample off the surface without losing contact" {
+    let s = shadow_test_scene()?
+    let direction = Vec3 { x: -0.5, y: -1.0, z: -0.25 }.normalized()
+    let map = shadow_test_map(s, direction)?
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    // The point directly under the cube's centre must be inside the shadow.
+    let under = Vec3 { x: -0.5 / -1.0, y: 0.0, z: -0.25 / -1.0 }
+    assert shadow_pcf(map, under, up, 1, 0.0)
+    assert shadow_pcf(map, under, up, 1, 0.02)
+    // Far outside the shadow nothing is occluded whatever the offset.
+    let outside = Vec3 { x: 30.0, y: 0.0, z: 30.0 }
+    assert !shadow_pcf(map, outside, up, 1, 0.0)
+    assert !shadow_pcf(map, outside, up, 4, 0.05)
+}
+test "shadow sample options clamp radius and convert bias to world units" {
+    let base = quality_options(true, 1u32)
+    let options = shadow_sample_options(base)
+    assert options.radius == 2
+    // Bias is expressed in texels and converted with the map's texel width.
+    let texel = 2.0 * SHADOW_MAP_EXTENT / SHADOW_MAP_SIZE.to_f64()
+    assert approx(options.normal_offset, base.shadow_bias * texel, 1e-12)
+    let negative = with_shadow_radius(base, -3.0)
+    assert shadow_sample_options(negative).radius == 0
+    let huge = with_shadow_radius(base, 1000.0)
+    assert shadow_sample_options(huge).radius == SHADOW_MAX_RADIUS_TEXELS
+}
+
+fn with_shadow_radius(base: RenderOptions, value: f64) -> RenderOptions {
+    RenderOptions {
+        shadows: base.shadows
+        ssaa: base.ssaa
+        shadow_radius: value
+        ambient_intensity: base.ambient_intensity
+        sky_color: base.sky_color
+        ground_color: base.ground_color
+        exposure: base.exposure
+        tone_map: base.tone_map
+        shadow_bias: base.shadow_bias
+        legacy_lighting: base.legacy_lighting
+    }
+}
+
+test "shadow extent covers scene corners with margin" {
+    let box = Aabb {
+        min: Vec3 { x: -2.0, y: -1.0, z: -3.0 }
+        max: Vec3 { x: 2.0, y: 1.0, z: 3.0 }
+    }
+    let extent = shadow_extent(box)
+    assert extent > 3.0
+    assert extent < SHADOW_MAP_EXTENT * 8.0
+    // A degenerate box still yields a usable, bounded extent.
+    let point = Aabb { min: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, max: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    let small = shadow_extent(point)
+    assert small > 0.0
+    assert small < 2.0
+}

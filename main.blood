@@ -132,10 +132,78 @@ fn cli_ssaa_option(o: Options) -> Option<u32> {
     .Some(default_render_options().ssaa)
 }
 
+/// Read a hex colour option into a packed id (`16777216 + rrggbb`), keeping the
+/// existing default when the key is absent.
+fn cli_color_option(o: Options, key: str, fallback: u32) -> Option<u32> {
+    if o.get(key) is .Some(text) {
+        let id = color_to_id(text.trim()) catch {
+            MaterialError.Invalid { .. } => return .None,
+        }
+        return .Some(id)
+    }
+    .Some(fallback)
+}
+
+fn cli_tone_map_option(o: Options) -> Option<ToneMap> {
+    if o.get("tone_map") is .Some(text) {
+        return tone_map_parse(text.trim())
+    }
+    .Some(default_render_options().tone_map)
+}
+
+/// Build render options from CLI keys. Every key is optional; `night` flips the
+/// quality preset, and any explicit key wins over the preset.
 fn cli_render_options(o: Options) -> Option<RenderOptions> {
-    let shadows = cli_bool_option(o, "shadows", default_render_options().shadows) ?? { return .None }
+    let defaults = default_render_options()
+    // Aliases so the flag set reads naturally next to the scene schema keys.
+    let preset = if o.get("quality") is .Some(text) {
+        parse_bool_text(text)
+    } else {
+        cli_bool_option(o, "night", false)
+    } ?? { return .None }
+    let base = if preset { quality_render_options() } else { defaults }
+    let shadows = cli_bool_option(o, "shadows", base.shadows) ?? { return .None }
     let ssaa = cli_ssaa_option(o) ?? { return .None }
-    .Some(RenderOptions { shadows, ssaa })
+    let legacy = cli_bool_option(o, "legacy_lighting", base.legacy_lighting) ?? { return .None }
+    if !legacy {
+        shading_validate_options(o) catch {
+            ShadingError.Invalid { .. } => return .None,
+        }
+    }
+    .Some(RenderOptions {
+        shadows
+        ssaa
+        shadow_radius: cli_number_option(o, "shadow_radius", base.shadow_radius) ?? { return .None }
+        ambient_intensity: cli_number_option(o, "ambient_intensity", cli_number_option(o, "ambient", base.ambient_intensity) ?? { return .None }) ?? { return .None }
+        sky_color: cli_color_option(o, "sky_color", base.sky_color) ?? { return .None }
+        ground_color: cli_color_option(o, "ground_color", base.ground_color) ?? { return .None }
+        exposure: cli_number_option(o, "exposure", base.exposure) ?? { return .None }
+        tone_map: cli_tone_map_option(o) ?? { return .None }
+        shadow_bias: cli_number_option(o, "shadow_bias", base.shadow_bias) ?? { return .None }
+        legacy_lighting: legacy
+    })
+}
+
+/// Render options with only `shadows` and `ssaa` set, every quality knob at its
+/// default. Used by tests that mean "the plain renderer".
+pub fn quality_options(shadows: bool, ssaa: u32) -> RenderOptions {
+    legacy_options(shadows, ssaa)
+}
+
+pub fn legacy_options(shadows: bool, ssaa: u32) -> RenderOptions {
+    let defaults = default_render_options()
+    RenderOptions {
+        shadows
+        ssaa
+        shadow_radius: defaults.shadow_radius
+        ambient_intensity: defaults.ambient_intensity
+        sky_color: defaults.sky_color
+        ground_color: defaults.ground_color
+        exposure: defaults.exposure
+        tone_map: defaults.tone_map
+        shadow_bias: defaults.shadow_bias
+        legacy_lighting: defaults.legacy_lighting
+    }
 }
 
 pub struct Cli {
@@ -517,6 +585,20 @@ fn parse_view(text: str) -> Option<View> {
     }
 }
 
+/// Human- and agent-readable summary of the quality knobs actually used, so a
+/// render response says exactly which shading path produced the image.
+pub fn render_options_json(options: RenderOptions) -> str {
+    let radius = format_f64(options.shadow_radius)
+    let ambient = format_f64(options.ambient_intensity)
+    let exposure = format_f64(options.exposure)
+    let bias = format_f64(options.shadow_bias)
+    let tone = tone_map_name(options.tone_map)
+    let sky = id_to_color(options.sky_color)
+    let ground = id_to_color(options.ground_color)
+    let legacy = inspect_bool(options.legacy_lighting)
+    "{\"shadow_radius\":$radius,\"ambient_intensity\":$ambient,\"exposure\":$exposure,\"shadow_bias\":$bias,\"tone_map\":\"$tone\",\"sky_color\":\"$sky\",\"ground_color\":\"$ground\",\"legacy_lighting\":$legacy}"
+}
+
 fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let view_text = cli.opts.get("view") ?? "iso"
     let view = parse_view(view_text) ?? {
@@ -526,7 +608,7 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let width = cli.opts.uint("width", 512).to_u32()
     let height = cli.opts.uint("height", 512).to_u32()
     let options = cli_render_options(cli.opts) ?? {
-        return fail_with(.Usage, "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4", cli.json, "null")
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean, ssaa expects 1, 2 or 4, shadow_radius 0-32 texels, ambient_intensity 0-4, exposure 0-64, tone_map aces|reinhard|fiction, and sky_color/ground_color use #rrggbb", cli.json, "null")
     }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
@@ -543,7 +625,8 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let ssaa = options.ssaa
     let shadows = inspect_bool(options.shadows)
     let light = light_state_json(active_directional_light(s))
-    ok_with("{\"rendered\":\"$out\",\"view\":\"$view_text\",\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", cli.json, summary_json(s))
+    let quality = render_options_json(options)
+    ok_with("{\"rendered\":\"$out\",\"view\":\"$view_text\",\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light,\"quality\":$quality}", cli.json, summary_json(s))
 }
 
 fn fail_motion_with(error: MotionError, json: bool) -> u8 needs { std.sys.Stdio } {

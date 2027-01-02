@@ -1,0 +1,299 @@
+namespace blender
+
+// Deterministic orthographic shadow map with filtered (PCF) lookups.
+//
+// A real map is used rather than jittered ray casts for three reasons: the
+// resolution is something the caller can reason about, `shadow_radius` has a
+// precise meaning in texels, and the pass is an explicit loop over a fixed-size
+// buffer, so the same scene always produces the same texel values in the same
+// order.
+//
+// Layout. The map is a square of SHADOW_MAP_SIZE texels covering the world
+// square [-extent, extent] on the two axes perpendicular to the light, centred
+// on the world origin. Depth is stored normalized by the nearest caster's
+// distance along the light axis (`dot(p, direction) / far`, `far` = nearest
+// caster), so a stored value is always in 0..1 and a lookup is one compare.
+
+/// Side of the shadow map, in texels.
+pub const SHADOW_MAP_SIZE: u64 = 512
+
+/// Half-extent assumed when a caller has no scene bounds to offer.
+pub const SHADOW_MAP_EXTENT: f64 = 14.0
+
+/// Upper bound on the PCF radius, so the tap count per pixel is bounded.
+pub const SHADOW_MAX_RADIUS_TEXELS: i64 = 8
+
+/// Default PCF radius in texels. Small but nonzero: it softens the hard
+/// staircase on low-poly edges while keeping a shadow tight against its caster.
+pub const SHADOW_DEFAULT_RADIUS: f64 = 1.5
+
+/// Default normal-offset in texels. The lookup point is pushed along the surface
+/// normal by this many texel widths before the depth compare, which is what
+/// removes acne on flat low-poly geometry without a slope-dependent term. One
+/// texel clears self-intersection without detaching a contact shadow;
+/// peter-panning starts around four texels, acne reappears below 0.25.
+pub const SHADOW_DEFAULT_BIAS_TEXELS: f64 = 1.0
+
+/// Slightly larger normal offset used on the shadow-map path.
+///
+/// The map path needs more clearance than the ray-cast reference, which checks a
+/// ray from the surface and can start a hair above it. A map stores depth at
+/// texel centres, so a receiver's own triangle can land up to half a texel nearer
+/// than the value stored for it; the offset has to cover that plus the slack. At
+/// the default 512-texel map over the diorama that is about 5.5 cm, which is
+/// below anything visible at the object scale here, so contact shadows stay put.
+const SHADOW_MAP_BIAS_TEXELS: f64 = 1.5
+
+/// Receiver slack, in normalized depth units, absorbing the wobble between a
+/// caster's own surface and its shadow-map footprint at texel corners.
+const SHADOW_DEPTH_SLACK: f64 = 0.002
+
+/// Fixed 4-tap rotated-grid offsets, listed once so every pixel walks the same
+/// taps in the same order and the mean is stable run to run.
+const SHADOW_TAPS_U: [f64; 4] = [-0.375, 0.375, 0.375, -0.375]
+const SHADOW_TAPS_V: [f64; 4] = [-0.125, -0.375, 0.125, 0.375]
+
+/// Per-frame constants of the PCF lookup.
+@derive(Copy)
+pub struct ShadowSampleOptions {
+    /// Filter radius in whole texels; see SHADOW_MAX_RADIUS_TEXELS.
+    pub radius: i64
+    /// Normal offset in world units.
+    pub normal_offset: f64
+}
+
+pub struct ShadowMap {
+    /// Normalized occluder depth per texel, 0.0 meaning "nothing cast here".
+    /// Reached through the accessors below so the flat-index maths lives here.
+    pub cells: Vec<f64>
+    /// Unit direction pointing away from the light, into the scene.
+    pub direction: Vec3
+    pub axis_u: Vec3
+    pub axis_v: Vec3
+    /// Half-extent of the covered world square, in metres.
+    pub extent: f64
+    /// Depth normalizer: distance along `direction` of the nearest caster.
+    pub far: f64
+    pub size: i64
+    pub empty: bool
+}
+
+pub fn shadow_map_empty() -> ShadowMap {
+    ShadowMap {
+        cells: Vec.new<f64>()
+        direction: Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+        axis_u: Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        axis_v: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        extent: SHADOW_MAP_EXTENT
+        far: 1.0
+        size: 0
+        empty: true
+    }
+}
+
+/// Flat index of texel (x, y), clamped into the map so it is never out of range.
+fn shadow_index(map: ShadowMap, x: i64, y: i64) -> u64 {
+    let cx = std.num.clamp(x, 0, map.size - 1)
+    let cy = std.num.clamp(y, 0, map.size - 1)
+    cy.to_u64() * SHADOW_MAP_SIZE + cx.to_u64()
+}
+
+/// Stored occluder depth at texel (x, y).
+pub fn shadow_texel(map: ShadowMap, x: i64, y: i64) -> f64 {
+    if map.empty {
+        return 0.0
+    }
+    map.cells[shadow_index(map, x, y)]
+}
+
+/// Rewrite one texel through an exclusive borrow, keeping the nearest depth.
+fn shadow_write(mut map: ShadowMap, x: i64, y: i64, depth: f64) {
+    let index = shadow_index(map, x, y)
+    if depth > map.cells[index] {
+        map.cells[index] = depth
+    }
+}
+
+/// Texel coordinates of a world point projected into the map.
+pub fn shadow_texel_of(map: ShadowMap, world: Vec3) -> (i64, i64) {
+    let scale = SHADOW_MAP_SIZE.to_f64() / (2.0 * map.extent)
+    let u = world.dot(map.axis_u) * scale
+    let v = world.dot(map.axis_v) * scale
+    let h = SHADOW_MAP_SIZE.to_f64() * 0.5
+    (std.f64.floor(u + h).to_i64(), std.f64.floor(v + h).to_i64())
+}
+
+/// Tangent frame of the map. With a light straight above, +u runs along +X and
+/// +v along +Z; for any other direction (u, v, direction) stays right-handed.
+fn shadow_axis(direction: Vec3) -> (Vec3, Vec3) {
+    let helper = if std.f64.abs(direction.y) < 0.9 {
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    } else {
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    }
+    let axis_u = direction.cross(helper).normalized()
+    let axis_v = axis_u.cross(direction).normalized()
+    (axis_u, axis_v)
+}
+
+/// Nearest caster distance along the light axis, clipped at zero.
+fn shadow_caster_extent(triangles: Vec<ShadowTriangle>, direction: Vec3) -> f64 {
+    let best: f64 = 0.0
+    for i in 0..triangles.len() {
+        let t = triangles[i]
+        let m = std.f64.max(t.a.dot(direction), std.f64.max(t.b.dot(direction), t.c.dot(direction)))
+        if m > best {
+            best = m
+        }
+    }
+    best
+}
+
+/// Rasterize every world-space triangle into the map. Triangles are visited in
+/// insertion order and a texel keeps the nearest depth, so the buffer is a pure
+/// function of the scene. `extent` is half the covered world square; the
+/// renderer sizes it from the scene bounds so a small scene gets fine texels.
+pub fn shadow_map_build(triangles: Vec<ShadowTriangle>, direction: Vec3, extent: f64) -> ShadowMap {
+    let dir = if direction.length() == 0.0 || !direction.is_finite() {
+        Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+    } else {
+        direction.normalized()
+    }
+    let axes = shadow_axis(dir)
+    let safe_extent = if std.f64.is_finite(extent) && extent > 0.0 { extent } else { SHADOW_MAP_EXTENT }
+    let caster_extent = shadow_caster_extent(triangles, dir)
+    let far = if caster_extent > 0.0 { caster_extent } else { safe_extent * 2.0 }
+    let map = ShadowMap {
+        cells: Vec.filled<f64>(SHADOW_MAP_SIZE * SHADOW_MAP_SIZE, 0.0f64)
+        direction: dir
+        axis_u: axes.0
+        axis_v: axes.1
+        extent: safe_extent
+        far
+        size: SHADOW_MAP_SIZE.to_i64()
+        empty: triangles.len() == 0
+    }
+    // Every caster is rasterized in insertion order, so the buffer is a pure
+    // function of the scene. An empty caster list simply leaves the map clear.
+    for i in 0..triangles.len() {
+        shadow_raster_triangle(mut map.cells, triangles[i], map.axis_u, map.axis_v, map.direction, map.far, map.extent, map.size)
+    }
+    map
+}
+
+/// Rasterize one triangle straight into a depth buffer. Taking a single `mut`
+/// handle to the buffer keeps the borrow trivially unique, and taking the frame
+/// constants by value keeps the pass a pure function of its inputs.
+fn shadow_raster_triangle(mut cells: Vec<f64>, t: ShadowTriangle, axis_u: Vec3, axis_v: Vec3, direction: Vec3, far: f64, extent: f64, size: i64) {
+    let inv = 1.0 / (2.0 * extent)
+    let half = 256.0
+    let ax = t.a.dot(axis_u) * inv
+    let ay = t.a.dot(axis_v) * inv
+    let bx = t.b.dot(axis_u) * inv
+    let by = t.b.dot(axis_v) * inv
+    let cx = t.c.dot(axis_u) * inv
+    let cy = t.c.dot(axis_v) * inv
+    let az = t.a.dot(direction) / far
+    let bz = t.b.dot(direction) / far
+    let cz = t.c.dot(direction) / far
+    let edge = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if !(std.f64.abs(edge) > 1e-12) {
+        return
+    }
+    let lo_u = std.f64.max(std.f64.min(ax, std.f64.min(bx, cx)), -1.0)
+    let hi_u = std.f64.min(std.f64.max(ax, std.f64.max(bx, cx)), 1.0)
+    let lo_v = std.f64.max(std.f64.min(ay, std.f64.min(by, cy)), -1.0)
+    let hi_v = std.f64.min(std.f64.max(ay, std.f64.max(by, cy)), 1.0)
+    let x0 = std.f64.floor(lo_u * half + half).to_i64()
+    let x1 = std.f64.ceil(hi_u * half + half).to_i64()
+    let y0 = std.f64.floor(lo_v * half + half).to_i64()
+    let y1 = std.f64.ceil(hi_v * half + half).to_i64()
+    for ty in y0..y1 {
+        if ty < 0 || ty >= size {
+            continue
+        }
+        let py = (ty.to_f64() + 0.5 - half) / half
+        for tx in x0..x1 {
+            if tx < 0 || tx >= size {
+                continue
+            }
+            let px = (tx.to_f64() + 0.5 - half) / half
+            let w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) / edge
+            let w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) / edge
+            let w2 = 1.0 - w0 - w1
+            if w0 >= -1e-9 && w1 >= -1e-9 && w2 >= -1e-9 {
+                let depth = az * w0 + bz * w1 + cz * w2
+                let index = ty.to_u64() * SHADOW_MAP_SIZE + tx.to_u64()
+                // Nearest caster wins. A run of candidates that differ only by
+                // float noise therefore resolves to the same value every time.
+                if depth > cells[index] {
+                    cells[index] = depth
+                }
+            }
+        }
+    }
+}
+
+/// Depth stored at the texel of `world`, and the receiver depth at `world`.
+pub fn shadow_texel_probe_value(map: ShadowMap, world: Vec3) -> (f64, f64) {
+    let t = shadow_texel_of(map, world)
+    (world.dot(map.direction) / map.far, shadow_texel(map, t.0, t.1))
+}
+
+/// Count of texels holding any caster.
+pub fn shadow_map_filled(map: ShadowMap) -> u64 {
+    let filled: u64 = 0
+    for i in 0..map.cells.len() {
+        if map.cells[i] > 0.0 {
+            filled += 1
+        }
+    }
+    filled
+}
+
+/// Deepest stored value, i.e. the nearest caster's normalized depth.
+pub fn shadow_map_max_depth(map: ShadowMap) -> f64 {
+    let best: f64 = 0.0
+    for i in 0..map.cells.len() {
+        if map.cells[i] > best {
+            best = map.cells[i]
+        }
+    }
+    best
+}
+
+/// PCF-filtered shadow test.
+///
+/// `radius` is the filter radius in whole texels. Zero takes the single-tap path
+/// and reproduces an unfiltered hard shadow exactly; any positive value averages
+/// four rotated-grid taps over the (2r+1) texel neighbourhood. Taps are walked in
+/// a fixed order and the bias is a normal offset, so the result is deterministic.
+pub fn shadow_pcf(map: ShadowMap, world: Vec3, normal: Vec3, radius: i64, normal_offset: f64) -> bool {
+    if map.empty {
+        return false
+    }
+    let norm = SHADOW_MAP_BIAS_TEXELS * (2.0 * map.extent / SHADOW_MAP_SIZE.to_f64()) + normal_offset
+    let biased = world.add(normal.normalized().scale(norm))
+    let texel = shadow_texel_of(map, biased)
+    let half = SHADOW_MAP_SIZE.to_i64() / 2
+    if texel.0 < -half || texel.1 < -half || texel.0 >= half * 3 || texel.1 >= half * 3 {
+        return false
+    }
+    let receiver = biased.dot(map.direction) / map.far + SHADOW_DEPTH_SLACK
+    let r = std.num.clamp(radius, 0, SHADOW_MAX_RADIUS_TEXELS)
+    if r == 0 {
+        return shadow_texel(map, texel.0, texel.1) > receiver
+    }
+    let span = r.to_f64() * 2.0
+    let hits: f64 = 0.0
+    let i: u64 = 0
+    while i < 4 {
+        let sx = std.f64.floor(texel.0.to_f64() + SHADOW_TAPS_U[i] * span).to_i64()
+        let sy = std.f64.floor(texel.1.to_f64() + SHADOW_TAPS_V[i] * span).to_i64()
+        if shadow_texel(map, sx, sy) > receiver {
+            hits += 1.0
+        }
+        i += 1
+    }
+    hits >= 2.0
+}

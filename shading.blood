@@ -1,8 +1,72 @@
 namespace blender
 
+// Surface shading: direct light, hemisphere ambient fill, environment
+// reflection for metals, and deterministic tone mapping.
+//
+// Every knob here is a pure function of its arguments plus RenderOptions, so the
+// same scene and options always produce the same bytes. No clocks, no RNG.
+//
+// Referenced colours: the defaults keep `sky_color` + `ground_color` summing to
+// exactly (1, 1, 1) on every channel. With `ambient_intensity` 0.18 and
+// `tone_map` fiction this makes the legacy (`self.ambient = 0.18`) render
+// reproducible to the byte when the ambient option is switched off in
+// `shade_surface_with_options`, which is what RenderOptions.legacy_lighting does.
+
 const SHADING_AMBIENT: f64 = 0.18
 const SHADING_DEPTH_TINT: f64 = 0.12
+/// Overall diffuse/specular gain. 1.0 keeps the legacy exposure.
+const SHADING_DIFFUSE_GAIN: f64 = 1.0
+const SHADING_SPECULAR_GAIN: f64 = 1.0
+/// Environment reflection gain for metals. Kept below 1.0 so a metal never
+/// reads as a mirror; the sky/ground pair is the same pair the ambient uses.
+const SHADING_ENV_GAIN: f64 = 0.55
+/// Highlight headroom above 1.0 before tone mapping, so a bright sun rolls off
+/// into a glow instead of clipping flat to white.
+const SHADING_HIGHLIGHT_GAIN: f64 = 1.15
 
+/// Tone mapping operators. `fiction` is the backward-compatible curve: it
+/// returns the linear value unchanged.
+@derive(Copy, std.Eq)
+pub enum ToneMap {
+    Fiction
+    Aces
+    Reinhard
+}
+
+pub fn tone_map_needs_encoding(tone: ToneMap) -> bool {
+    tone != ToneMap.Fiction
+}
+
+pub fn tone_map_name(tone: ToneMap) -> str {
+    match tone {
+        .Fiction => "fiction",
+        .Aces => "aces",
+        .Reinhard => "reinhard",
+    }
+}
+
+pub fn tone_map_parse(text: str) -> Option<ToneMap> {
+    if text == "fiction" || text == "off" || text == "none" {
+        .Some(.Fiction)
+    } else if text == "aces" || text == "filmic" {
+        .Some(.Aces)
+    } else if text == "reinhard" {
+        .Some(.Reinhard)
+    } else {
+        .None
+    }
+}
+
+pub enum ShadingError {
+    Invalid { message: str },
+}
+
+fn shading_invalid(message: str) -> ShadingError {
+    ShadingError.Invalid { message: message.clone() }
+}
+
+/// EXACT legacy coefficients. The channels are `base * (ambient + direct) + ...`
+/// with no per-channel ambient weight, so the same formulas are reused verbatim.
 fn shading_channel(value: f64) -> u8 {
     std.f64.clamp(value, 0.0, 255.0).round().to_u8()
 }
@@ -14,6 +78,111 @@ fn shading_intensity(light: Light, shadowed: bool) -> f64 {
     light.energy
 }
 
+/// ACES filmic (Narkowicz fit). Monotone: the derivative
+/// 0.59719 * (1 + 0.6 x)^-2 never reaches zero, so a brighter input is never
+/// darker on output. Input is assumed non-negative, which the clamp guarantees.
+fn tone_map_aces(x: f64) -> f64 {
+    let a = 2.51
+    let b = 0.03
+    let c = 2.43
+    let d = 0.59
+    let e = 0.14
+    let num = x * (a * x + b)
+    let den = x * (c * x + d) + e
+    std.f64.clamp(num / den, 0.0, 1.0)
+}
+
+/// Reinhard. `x / (1 + x)` never decreases, so this is monotone too.
+fn tone_map_reinhard(x: f64) -> f64 {
+    let v = std.f64.max(x, 0.0)
+    std.f64.clamp(v / (1.0 + v), 0.0, 1.0)
+}
+
+/// Apply the selected curve plus exposure to one 0..1 linear channel.
+pub fn tone_map_channel(linear: f64, exposure: f64, tone: ToneMap) -> f64 {
+    let v = std.f64.max(linear, 0.0) * exposure
+    match tone {
+        .Fiction => v,
+        .Aces => tone_map_aces(v),
+        .Reinhard => tone_map_reinhard(v),
+    }
+}
+
+fn shading_sky_color(options: RenderOptions) -> Vec3 {
+    id_to_vec3(options.sky_color)
+}
+
+fn shading_ground_color(options: RenderOptions) -> Vec3 {
+    id_to_vec3(options.ground_color)
+}
+/// The quality preset: hemisphere sky/ground fill lifted a little, ACES tone
+/// mapping for a gentle highlight roll-off, and 1.5 texel PCF. It is what
+/// `--quality` selects, and the `quality` flag in scene.json writes it. Every
+/// value here stays overridable by the individual knobs.
+pub fn quality_render_options() -> RenderOptions {
+    let defaults = default_render_options()
+    RenderOptions {
+        shadows: defaults.shadows
+        ssaa: defaults.ssaa
+        shadow_radius: SHADOW_DEFAULT_RADIUS
+        ambient_intensity: 0.22
+        sky_color: 10079487u32
+        ground_color: 6645093u32
+        exposure: 1.0
+        tone_map: .Aces
+        shadow_bias: SHADOW_DEFAULT_BIAS_TEXELS
+        legacy_lighting: false
+    }
+}
+
+/// Hemisphere sky/ground estimator: `up + down = 1` for every channel, blended
+/// on `n.y`. A surface facing straight up sees only the sky, one facing straight
+/// down sees only the ground, and both sides of a vertical face see the same
+/// average, so a light does not have to touch a side for it to be readable.
+pub fn hemisphere_ambient_color(n_normal: Vec3, options: RenderOptions) -> Vec3 {
+    let up = std.f64.clamp(n_normal.y * 0.5 + 0.5, 0.0, 1.0)
+    let sky = shading_sky_color(options)
+    let ground = shading_ground_color(options)
+    let g = 1.0 - up
+    Vec3 {
+        x: sky.x * up + ground.x * g
+        y: sky.y * up + ground.y * g
+        z: sky.z * up + ground.z * g
+    }
+}
+
+/// Scalar hemisphere weight in 0..1: 1 straight up, 0 straight down. Exposed so
+/// callers (and tests) can talk about the blend without unpacking colours.
+pub fn hemisphere_weight(n_normal: Vec3) -> f64 {
+    std.f64.clamp(n_normal.y * 0.5 + 0.5, 0.0, 1.0)
+}
+
+/// Deterministic stand-in for a reflection probe: a metal reflects the sky above
+/// the horizon and the ground below it, mixed by the reflected direction's Y.
+fn shading_environment(reflected: Vec3, options: RenderOptions) -> Vec3 {
+    let up = hemisphere_weight(reflected)
+    let sky = shading_sky_color(options)
+    let ground = shading_ground_color(options)
+    let g = 1.0 - up
+    Vec3 {
+        x: sky.x * up + ground.x * g
+        y: sky.y * up + ground.y * g
+        z: sky.z * up + ground.z * g
+    }
+}
+
+fn shading_emission(material: ResolvedMaterial) -> f64 {
+    if std.f64.is_finite(material.emission) {
+        std.f64.max(material.emission, 0.0)
+    } else {
+        0.0
+    }
+}
+
+/// The exact legacy shade path. `ambient` is a scalar added to every channel
+/// before the base-colour multiply, and no tone mapping is applied afterwards.
+/// Keeping this as its own function is what guarantees byte-identical output for
+/// callers that request the legacy lighting path.
 pub fn shade_surface(normal: Vec3, view: Vec3, depth: f64, light: Light, material: ResolvedMaterial, shadowed: bool) -> (u8, u8, u8) {
     let n = normal.normalized()
     let l = light_vector(light)
@@ -22,11 +191,7 @@ pub fn shade_surface(normal: Vec3, view: Vec3, depth: f64, light: Light, materia
     let intensity = shading_intensity(light, shadowed)
     let metallic = std.f64.clamp(material.metallic, 0.0, 1.0)
     let roughness = std.f64.clamp(material.roughness, 0.03, 1.0)
-    let emission = if std.f64.is_finite(material.emission) {
-        std.f64.max(material.emission, 0.0)
-    } else {
-        0.0
-    }
+    let emission = shading_emission(material)
     let diffuse = std.f64.max(n.dot(l), 0.0) * intensity * (1.0 - 0.75 * metallic)
     let roughness2 = roughness * roughness
     let power = std.f64.clamp(2.0 / (roughness2 * roughness2) - 2.0, 2.0, 2048.0)
@@ -44,4 +209,92 @@ pub fn shade_surface(normal: Vec3, view: Vec3, depth: f64, light: Light, materia
         shading_channel(255.0 * (material.base.y * (ambient + direct * light_color.y + emission) + light_color.y * specular_tint.y * specular)),
         shading_channel(255.0 * (material.base.z * (ambient + direct * light_color.z + emission) + light_color.z * specular_tint.z * specular)),
     )
+}
+
+/// Opt-in shading path. It shares the legacy diffuse/specular/emission
+/// coefficients exactly and adds:
+///
+/// * hemisphere ambient weighted by `ambient_intensity` and the surface normal,
+/// * an environment reflection for metallic surfaces,
+/// * `exposure` plus the selected tone curve.
+///
+/// With `legacy_lighting` set it forwards straight to `shade_surface`, so the
+/// two paths can never drift apart on anything else.
+pub fn shade_surface_with_options(normal: Vec3, view: Vec3, depth: f64, light: Light, material: ResolvedMaterial, shadowed: bool, options: RenderOptions) -> (u8, u8, u8) {
+    if options.legacy_lighting {
+        return shade_surface(normal, view, depth, light, material, shadowed)
+    }
+    let n = normal.normalized()
+    let l = light_vector(light)
+    let v = view.normalized()
+    let h = l.add(v).normalized()
+    let intensity = shading_intensity(light, shadowed)
+    let metallic = std.f64.clamp(material.metallic, 0.0, 1.0)
+    let roughness = std.f64.clamp(material.roughness, 0.03, 1.0)
+    let emission = shading_emission(material)
+    let light_color = light_color_vec(light)
+    let tint = 1.0 - SHADING_DEPTH_TINT * (1.0 - std.f64.clamp(depth, 0.0, 1.0))
+    let ndl = std.f64.max(n.dot(l), 0.0)
+    let diffuse = ndl * intensity * (1.0 - 0.75 * metallic) * SHADING_DIFFUSE_GAIN
+    let roughness2 = roughness * roughness
+    let power = std.f64.clamp(2.0 / (roughness2 * roughness2) - 2.0, 2.0, 2048.0)
+    let highlight = std.f64.pow(std.f64.max(n.dot(h), 0.0), power)
+    let specular = highlight * (0.04 + 0.96 * metallic) * (1.0 - 0.75 * roughness) * intensity * SHADING_SPECULAR_GAIN
+    let white = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let specular_tint = white.scale(1.0 - metallic).add(material.base.scale(metallic))
+    // Ambient fill. Shadowed surfaces keep it, so a shadow reads as a darker
+    // version of the lit side rather than a black hole.
+    let ambient = hemisphere_ambient_color(n, options).scale(SHADING_AMBIENT)
+    let ambient_gain = options.ambient_intensity / SHADING_AMBIENT
+    let reflection = shading_environment(n.scale(-1.0).add(n.scale(2.0 * ndl)), options)
+    let reflected = reflection.scale(SHADING_ENV_GAIN * metallic * (1.0 - 0.75 * roughness))
+    let linear = Vec3 {
+        x: material.base.x * (ambient.x * ambient_gain + diffuse * tint * light_color.x + emission) + specular_tint.x * light_color.x * specular * tint + reflected.x
+        y: material.base.y * (ambient.y * ambient_gain + diffuse * tint * light_color.y + emission) + specular_tint.y * light_color.y * specular * tint + reflected.y
+        z: material.base.z * (ambient.z * ambient_gain + diffuse * tint * light_color.z + emission) + specular_tint.z * light_color.z * specular * tint + reflected.z
+    }
+    let exposure = options.exposure
+    (
+        shading_channel(255.0 * tone_map_channel(linear.x, exposure, options.tone_map)),
+        shading_channel(255.0 * tone_map_channel(linear.y, exposure, options.tone_map)),
+        shading_channel(255.0 * tone_map_channel(linear.z, exposure, options.tone_map)),
+    )
+}
+
+fn shading_validate_color(raw: str, key: str) -> () fails { ShadingError } {
+    let _ = color_to_id(raw) catch {
+        MaterialError.Invalid { message } => fail shading_invalid("$key: $message"),
+    }
+}
+
+fn shading_validate(text: Options, key: str, lo: f64, hi: f64) -> () fails { ShadingError } {
+    if text.get(key) is .Some(raw) {
+        let value = std.num.parse_f64(raw.trim()) ?? {
+            fail shading_invalid("$key must be a number")
+        }
+        if !std.f64.is_finite(value) || value < lo || value > hi {
+            fail shading_invalid("$key must be between $lo and $hi")
+        }
+    }
+}
+
+/// Validate the lighting knobs carried as text options. Shared by the CLI and
+/// and by any caller that has already flattened its arguments into Options, so
+/// the CLI and JSON-RPC surfaces reject exactly the same values.
+pub fn shading_validate_options(o: Options) -> () fails { ShadingError } {
+    shading_validate(o, "shadow_radius", 0.0, 32.0)?
+    shading_validate(o, "ambient_intensity", 0.0, 4.0)?
+    shading_validate(o, "exposure", 0.0, 64.0)?
+    shading_validate(o, "bias", 0.0, 1.0)?
+    if o.get("sky_color") is .Some(raw) {
+        shading_validate_color(raw, "sky_color")?
+    }
+    if o.get("ground_color") is .Some(raw) {
+        shading_validate_color(raw, "ground_color")?
+    }
+    if o.get("tone_map") is .Some(raw) {
+        if tone_map_parse(raw.trim()).is_none() {
+            fail shading_invalid("tone_map must be aces, reinhard or fiction")
+        }
+    }
 }
