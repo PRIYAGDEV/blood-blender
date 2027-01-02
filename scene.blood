@@ -34,6 +34,28 @@ pub struct Material {
     pub alpha: f64
 }
 
+pub struct ParticleEmitter {
+    pub name: str
+    pub kind: str
+    pub target: Option<str>
+    pub origin: Vec3
+    pub extent: Vec3
+    pub count: u64
+    pub lifetime: u64
+    pub velocity: Vec3
+    pub gravity: bool
+    pub size_min: f64
+    pub size_max: f64
+    pub materials: Vec<str>
+    pub seed: u64
+}
+
+pub struct Particle {
+    pub position: Vec3
+    pub size: f64
+    pub material: Option<str>
+}
+
 pub struct Light {
     pub name: str
     pub kind: str
@@ -108,9 +130,10 @@ pub struct Scene {
     pub lights: Vec<Light>
     pub camera: SceneCamera
     pub settings: SceneSettings
+    pub particles: Vec<ParticleEmitter> = []
 }
 
-pub const SCENE_SCHEMA_VERSION: u64 = 4
+pub const SCENE_SCHEMA_VERSION: u64 = 5
 const MAX_PARENT_DEPTH: u64 = 64
 
 /// Which projection a render should use. Kept as a value rather than a pair of
@@ -168,6 +191,7 @@ pub fn Scene.new(max_tris: u64) -> Scene {
         lights: Vec.new<Light>()
         camera: default_scene_camera()
         settings: default_scene_settings()
+        particles: Vec.new<ParticleEmitter>()
     }
 }
 

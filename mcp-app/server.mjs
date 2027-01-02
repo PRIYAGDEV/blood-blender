@@ -295,6 +295,7 @@ const APP_ONLY_META = {
 
 const dirSchema = z.string().optional().describe("Workspace directory containing scene.json");
 const viewSchema = z.enum(["front", "side", "top", "iso"]).optional().describe("Camera view");
+const vec3Schema = z.union([z.string(), z.array(z.number()).length(3)]);
 
 server.registerTool(
   "open_viewport",
@@ -341,12 +342,13 @@ server.registerTool(
   "scene_create",
   {
     title: "Create Scene (Atomic Batch)",
-    description: "Create an entire Blood Blender scene (objects, named materials, lights, camera) in one atomic validated call.",
+    description: "Create an entire Blood Blender scene (objects, named materials, lights, particles, camera) in one atomic validated call.",
     inputSchema: {
       objects: z.array(z.record(z.any())).optional(),
       nodes: z.array(z.record(z.any())).optional(),
       materials: z.array(z.record(z.any())).optional(),
       lights: z.array(z.record(z.any())).optional(),
+      particles: z.array(z.record(z.any())).optional(),
       camera: z.record(z.any()).optional(),
       units: z.string().optional(),
       max_tris: z.number().int().positive().optional(),
@@ -354,13 +356,14 @@ server.registerTool(
     },
     _meta: INLINE_PANE_META,
   },
-  async ({ objects, nodes, materials, lights, camera, units, max_tris, dir }) => {
+  async ({ objects, nodes, materials, lights, particles, camera, units, max_tris, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
     const params = {};
     if (objects !== undefined) params.objects = objects;
     if (nodes !== undefined) params.nodes = nodes;
     if (materials !== undefined) params.materials = materials;
     if (lights !== undefined) params.lights = lights;
+    if (particles !== undefined) params.particles = particles;
     if (camera !== undefined) params.camera = camera;
     if (units !== undefined) params.units = units;
     if (max_tris !== undefined) params.max_tris = max_tris;
@@ -376,14 +379,16 @@ server.registerTool(
   "scene_patch",
   {
     title: "Patch Scene",
-    description: "Upsert partial objects/materials/lights or remove named items without replacing the whole scene.",
+    description: "Upsert partial objects/materials/lights/particles or remove named items without replacing the whole scene.",
     inputSchema: {
       objects: z.array(z.record(z.any())).optional(),
       materials: z.array(z.record(z.any())).optional(),
       lights: z.array(z.record(z.any())).optional(),
+      particles: z.array(z.record(z.any())).optional(),
       remove_objects: z.array(z.string()).optional(),
       remove_materials: z.array(z.string()).optional(),
       remove_lights: z.array(z.string()).optional(),
+      remove_particles: z.array(z.string()).optional(),
       camera: z.record(z.any()).optional(),
       units: z.string().optional(),
       max_tris: z.number().int().positive().optional(),
@@ -597,6 +602,44 @@ server.registerTool(
     const res = await client.call(targetDir, "render_frame", params);
     recordActivity("render_frame", res?.ok ? `Rendered frame ${rest.frame}` : res?.error?.message || "failed", Boolean(res?.ok));
     const state = await buildUiState(targetDir, { view: rest.view, lastAction: res?.ok ? `Frame ${rest.frame}` : "Frame render failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
+  "scene_particle",
+  {
+    title: "Deterministic Particle Emitter",
+    description: "Set, list, or delete a seeded point, sphere, box, or object-surface particle emitter. Particles have frame lifetime, velocity, optional gravity, per-particle size and named materials, and render as instanced spheres.",
+    inputSchema: {
+      action: z.enum(["set", "list", "delete"]),
+      name: z.string().optional(),
+      kind: z.enum(["point", "sphere", "box", "surface"]).optional(),
+      target: z.string().nullable().optional(),
+      origin: vec3Schema.optional(),
+      pos: vec3Schema.optional(),
+      extent: vec3Schema.optional(),
+      radius: z.number().nonnegative().optional(),
+      count: z.number().int().min(1).max(4096).optional(),
+      lifetime: z.number().int().min(1).max(1000000).optional(),
+      velocity: vec3Schema.optional(),
+      gravity: z.boolean().optional(),
+      size: z.number().positive().optional(),
+      size_min: z.number().positive().optional(),
+      size_max: z.number().positive().optional(),
+      material: z.string().nullable().optional(),
+      materials: z.array(z.string().min(1)).optional(),
+      seed: z.number().int().nonnegative().optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ action, dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const method = action === "set" ? "particle_set" : action === "list" ? "particle_list" : "particle_delete";
+    const res = await client.call(targetDir, method, rest);
+    recordActivity("particle", res?.ok ? `Particle ${action}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Particle ${action}` : "Particle failed" });
     return makeToolResult(JSON.stringify(res), state, !res?.ok);
   },
 );

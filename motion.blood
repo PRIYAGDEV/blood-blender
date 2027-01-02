@@ -209,7 +209,10 @@ pub fn motion_render_png(
     options: RenderOptions
 ) -> Vec<u8> fails { MotionError, MeshError } {
     let posed = motion_sample_scene(move s, frame)?
-    render_png_with_options(posed, view, width, height, options)?
+    let expanded = particle_render_scene(posed, frame) catch {
+        error => fail motion_invalid(particle_error_message(error)),
+    }
+    render_png_with_options(expanded, view, width, height, options)?
 }
 
 /// Render one animation frame through a resolved camera.
@@ -226,7 +229,7 @@ pub fn motion_render_camera_png(
     options: RenderOptions
 ) -> Vec<u8> fails { MotionError, MeshError } {
     let posed = motion_sample_scene(move s, frame)?
-    render_camera_png(posed, request, width, height, options) catch {
+    render_camera_png_frame(posed, request, width, height, options, frame) catch {
         CameraError.Invalid { message } => fail .InvalidCamera { message },
     }
 }

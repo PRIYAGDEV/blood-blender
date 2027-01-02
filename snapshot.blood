@@ -113,6 +113,23 @@ struct SnapshotSettings {
 }
 
 @derive(std.Json)
+struct SnapshotParticle {
+    name: str
+    kind: str
+    target: Option<str> = .None
+    origin: SnapshotVec3
+    extent: SnapshotVec3
+    count: u64
+    lifetime: u64
+    velocity: SnapshotVec3
+    gravity: bool = true
+    size_min: f64 = 0.05
+    size_max: f64 = 0.05
+    materials: Vec<str> = []
+    seed: u64 = 1
+}
+
+@derive(std.Json)
 struct SnapshotDocument {
     schema_version: u64 = 1
     max_tris: u64
@@ -122,6 +139,7 @@ struct SnapshotDocument {
     lights: Vec<SnapshotLight> = []
     camera: Option<SnapshotCamera> = .None
     settings: Option<SnapshotSettings> = .None
+    particles: Vec<SnapshotParticle> = []
 }
 
 fn malformed_snapshot() -> SceneError {
@@ -346,6 +364,10 @@ pub fn scene_to_json(s: Scene) -> str {
     out.push(camera_to_json(s.camera))
     out.push(",\"settings\":")
     out.push(settings_to_json(s.settings))
+    if !s.particles.is_empty() {
+        out.push(",\"particles\":")
+        out.push(particles_to_json(s.particles))
+    }
     out.push(",\"nodes\":[")
     for i in 0..s.nodes.len() {
         if i > 0 {
@@ -436,6 +458,24 @@ fn snapshot_light_from_json(move light: SnapshotLight) -> Light {
         color: light.color
         energy: light.energy
         shadows: light.shadows
+    }
+}
+
+fn snapshot_particle_from_json(move particle: SnapshotParticle) -> ParticleEmitter {
+    ParticleEmitter {
+        name: particle.name
+        kind: particle.kind
+        target: particle.target
+        origin: snapshot_vec(particle.origin)
+        extent: snapshot_vec(particle.extent)
+        count: particle.count
+        lifetime: particle.lifetime
+        velocity: snapshot_vec(particle.velocity)
+        gravity: particle.gravity
+        size_min: particle.size_min
+        size_max: particle.size_max
+        materials: particle.materials
+        seed: particle.seed
     }
 }
 
@@ -580,6 +620,16 @@ pub fn scene_from_json(text: str) -> Scene fails { SceneError } {
         let converted = snapshot_node_from_json(node)
         validate_snapshot_animation(converted)?
         s.add(converted)?
+    }
+    for particle in move doc.particles {
+        let emitter = snapshot_particle_from_json(move particle)
+        if particle_find(s, emitter.name.clone()) is .Some(_) {
+            fail malformed_snapshot()
+        }
+        particle_validate(s, emitter) catch {
+            _ => fail malformed_snapshot(),
+        }
+        let _ = s.particles.push(move emitter)
     }
     s
 }

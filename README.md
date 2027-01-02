@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 267 tests
+   blood test      # 366 tests
    blood build     # produces blender.exe
    ```
 
@@ -67,6 +67,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe keyframe set cube1 0 --pos=0,0,0 --dir . --json
 .\blender.exe keyframe set cube1 24 --pos=3,0,0 --easing smoothstep --loop pingpong --dir . --json
 .\blender.exe render-frame 12 --out frame-12.png --ssaa 2 --dir . --json
+.\blender.exe particle set sparks --kind surface --target cube1 --count 64 --lifetime 48 --velocity 0,1.2,0 --gravity on --size_min 0.04 --size_max 0.12 --seed 42 --dir . --json
 .\blender.exe import quad.obj --name quad --dir . --json
 .\blender.exe export --out out.obj --dir . --json
 .\blender.exe export --out scene.gltf --dir . --json
@@ -90,7 +91,7 @@ Missing `--dir` directories and missing parent directories for `--out` are creat
 
 Each `result` is the same envelope the CLI prints. Errors use the standard codes: `-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32602` invalid params. Notifications (no `id`) are executed but not answered.
 
-## Agent batch API (scene schema v2)
+## Agent batch API (scene schema v5)
 
 Group A batch methods, Group B look controls, Group C geometry operations, Group D file formats and Group E motion controls are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
 
@@ -109,9 +110,9 @@ Group A batch methods, Group B look controls, Group C geometry operations, Group
 | `undo` / `redo` | Restore exact prior scene bytes. New mutations clear the redo branch. |
 | `history` | Return current undo/redo counts. |
 
-Undo/redo covers batch calls and existing `new`, `add`, `op`, `import`, `keyframe set`/`delete`, `light`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 2`; legacy v1 documents without that field still load with empty material/light lists and the default camera. Future schema versions are rejected with a JSON error.
+Undo/redo covers batch calls and existing `new`, `add`, `op`, `import`, `keyframe set`/`delete`, `particle set`/`delete`, `light`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 5`; legacy v1 through v4 documents load with defaults for newer fields, including an empty particle-emitter list. Future schema versions are rejected with a JSON error.
 
-Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials persist `metallic`, `roughness`, `emission`, and `alpha`; lights persist kind/position/direction/color/energy, and the scene persists its camera. Scene schema remains version 2: legacy scene and light records still load, and a missing light `shadows` field defaults to `true`.
+Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials persist `metallic`, `roughness`, `emission`, and `alpha`; lights persist kind/position/direction/color/energy, and the scene persists its camera. Scene schema remains version 5: legacy scene and light records still load, and a missing light `shadows` field defaults to `true`.
 
 ## Lighting, materials and anti-aliasing
 
@@ -194,7 +195,7 @@ Animation kernel (`animation.blood`): `sample_keyframes(keys, frame, easing)` sa
 
 ## Animation and frame rendering
 
-Animation tracks are optional per-node scene fields: `keyframes` contains `{frame, transform}` records, while `easing` and `loop_mode` configure the track. Missing fields default to `[]`, `linear`, and `once`, so legacy scene JSON loads unchanged and animation-free nodes keep their existing encoding. Scene schema remains version 2.
+Animation tracks are optional per-node scene fields: `keyframes` contains `{frame, transform}` records, while `easing` and `loop_mode` configure the track. Missing fields default to `[]`, `linear`, and `once`, so legacy scene JSON loads unchanged and animation-free nodes keep their existing encoding. Scene schema remains version 5.
 
 A keyframe may also carry optional `metallic`, `roughness` and `alpha` values (each 0..1) alongside `transform` and the `emission` multiplier. A channel a key does not carry leaves the material's authored value in force, so scenes without material keys render byte-identically to before. Sampling interpolates each channel across the keys that carry it, with the track easing and the same `once`/`loop`/`pingpong` frame mapping as transform sampling (`sample_material_channels`); a channel no key carries samples as absent. Posed overrides are per-node and never edit the shared material. Metallic and roughness feed the existing shading path; alpha is carried through to the resolved material for the renderer (pixel-level transparency blending is separate future work).
 
@@ -224,6 +225,36 @@ A short agent workflow is one scene call, two keyframe calls, and one pose rende
 
 `render-frame` samples every track into a temporary posed copy and renders it without saving that pose or adding history. The stored scene and `.history.json` remain byte-identical, and repeating the same frame produces byte-identical responses and PNG files.
 
+## Deterministic particle systems (schema v5)
+
+Particle emitters are stored in the optional top-level `particles` array. Legacy scenes without that array load with no emitters. `create_scene` accepts `particles`, `scene_patch` upserts them and accepts `remove_particles`, and `scene_diff` reports emitter additions, removals and changes.
+
+```powershell
+.\blender.exe particle set sparks --kind surface --target cube1 --count 64 --lifetime 48 --velocity 0,1.2,0 --gravity on --size_min 0.04 --size_max 0.12 --materials hot,cool --seed 42 --dir . --json
+.\blender.exe particle list --dir . --json
+.\blender.exe particle delete sparks --dir . --json
+.\blender.exe render-frame 12 --out particles.png --ssaa 2 --dir . --json
+```
+
+RPC exposes `particle` with `action: set|list|delete`, plus explicit `particle_set`, `particle_list` and `particle_delete` methods. The MCP app exposes the same operations as `scene_particle`; `scene_create` and `scene_patch` also accept particle records. Invalid kinds, counts, lifetimes, sizes, vectors, targets and material references return clean JSON errors without changing scene or history.
+
+| Emitter `kind` | Deterministic emission domain |
+|---|---|
+| `point` | Every particle starts at `origin` (or `pos`). |
+| `sphere` | Seeded uniform directions on a sphere surface; `extent.x` or `radius` is the radius. |
+| `box` | Seeded positions inside the `extent` half-extents around `origin`. |
+| `surface` | Seeded triangle and barycentric samples on the named `target` object's posed, world-transformed mesh. |
+
+`count` accepts 1..4096 and `lifetime` accepts 1..1,000,000 frames. All particles are born at frame 0 and are absent at and after `lifetime`. Velocity is in world units per second at a fixed 24 fps; optional gravity applies `-9.81` world units/s² on Y. `size_min`/`size_max` and the optional `materials` list are sampled per particle. A local fixed-seed xorshift64* generator determines every sample; no clock, host RNG or hash iteration participates.
+
+Rendering expands live particles into temporary 8-segment, 4-ring sphere instances (48 triangles each), with per-instance scale and named material. Still `render` evaluates frame 0; `render-frame` evaluates the requested pose and particle age. Expansion never saves instance nodes, changes scene JSON or adds history. Instance triangles count against `max_tris`, and over-budget renders fail with a JSON error.
+
+### Milestone 1 proof
+
+![Deterministic surface particle emitter rendering glowing instanced spheres](proof/milestone-1-particles.png)
+
+This 512×512 SSAA 2 frame uses a 64-particle surface emitter with two materials, seed 42, velocity and gravity at frame 12. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `23dcff05dc2d634139699dce7a988659524ac72e739d7b673d09a439a2c2ff1b`; scene SHA-256: `2a8d6d23dbfbe3cf882355f2fa488f7ea172ab5b3311219b21c3cde21853daf5`. The reproducible input is [proof/milestone-1-particles.scene.json](proof/milestone-1-particles.scene.json). Blood checks pass with 366/366 tests.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -233,12 +264,13 @@ A short agent workflow is one scene call, two keyframe calls, and one pose rende
 | `op <target> <op>` | `transform`, `extrude`, `subdivide`, `bevel`, `material`, `color` or `boolean`; `material` accepts PBR options and `boolean` accepts `mode`, `with`, `resolution` |
 | `import <file.obj>` | Import OBJ positions, UVs, normals and polygon faces as one undoable object addition |
 | `light` | Set directional light name, direction, intensity, truecolor and shadows |
+| `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
 | `keyframe set\|list\|delete <node> [frame]` | Set, list, or delete per-node transform keys with optional track easing and loop mode; `set` also patches `--metallic`/`--roughness`/`--alpha` material channels (0..1) |
 | `render` | Software-render a view (`front`, `side`, `top`, `iso`) to PNG (`--view`, `--out`, `--width`, `--height`, `--ssaa`, `--shadows`; default 512×512, SSAA 2) |
-| `render-frame <frame>` | Sample all animation tracks and render that pose without mutating scene or history |
+| `render-frame <frame>` | Sample animation tracks and particle ages, then render without mutating scene or history |
 | `export` | Write deterministic OBJ, embedded-buffer glTF 2.0, ASCII PLY or ASCII STL; explicit `--format` wins, then extension |
 | `serve` | JSON-RPC over stdin/stdout |
 

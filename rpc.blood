@@ -417,8 +417,67 @@ fn rpc_render_frame(params: std.json.Value, dir: str, max_tris: u64) -> str need
     envelope_ok("{\"rendered\":\"${json_escape(out)}\",\"frame\":$frame,\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", summary_json(s))
 }
 
+fn rpc_particle(method: str, params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    let action = if method == "particle_set" {
+        "set"
+    } else if method == "particle_list" {
+        "list"
+    } else if method == "particle_delete" {
+        "delete"
+    } else {
+        rpc_param_str(params, "action") ?? rpc_param_str(params, "op") ?? ""
+    }
+    if action != "set" && action != "list" && action != "delete" {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "particle action must be set, list or delete" }, "null")
+    }
+    let s = load_scene_ok(dir, max_tris) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+    }
+    if action == "list" {
+        let particles = particles_to_json(s.particles)
+        return envelope_ok(particles, summary_json(s))
+    }
+    let name = rpc_param_str(params, "name") ?? ""
+    if name.is_empty() {
+        return envelope_err(EnvelopeError { kind: .InvalidParams, message: "particle $action needs a name" }, "null")
+    }
+    let before_text = scene_to_json(s)
+    if action == "delete" {
+        let updated = particle_remove(s, name) catch {
+            error => return envelope_err(EnvelopeError { kind: particle_error_kind(error), message: particle_error_message(error) }, "null")
+        }
+        if !commit_scene_ok(dir, move before_text, updated) {
+            return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene" }, "null")
+        }
+        let escaped = json_escape(name)
+        return envelope_ok("{\"deleted\":\"$escaped\"}", summary_json(updated))
+    }
+    let base = if particle_find(s, name.clone()) is .Some(index) {
+        s.particles[index].clone()
+    } else {
+        particle_default(name)
+    }
+    let emitter = particle_from_json(params, base, s) catch {
+        error => return agent_error_envelope(error)
+    }
+    let updated = particle_upsert(s, emitter) catch {
+        error => return envelope_err(EnvelopeError { kind: particle_error_kind(error), message: particle_error_message(error) }, "null")
+    }
+    if !commit_scene_ok(dir, move before_text, updated) {
+        return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene" }, "null")
+    }
+    let index = particle_find(updated, name) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not read saved particle emitter" }, "null")
+    }
+    let encoded = particle_to_json(updated.particles[index].clone())
+    envelope_ok("{\"emitter\":$encoded}", summary_json(updated))
+}
+
 // Execute one method against the scene in `dir`. Returns the envelope text.
 fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    if method == "particle" || method == "particle_set" || method == "particle_list" || method == "particle_delete" {
+        return rpc_particle(method, params, dir, max_tris)
+    }
     if method == "keyframe" || method == "keyframe_set" || method == "keyframe_list" || method == "keyframe_delete" {
         return rpc_keyframe(method, params, dir, max_tris)
     }
@@ -690,7 +749,7 @@ pub fn handle_line(line: str, dir: str, max_tris: u64) -> str needs { std.sys.Fs
         return rpc_error(id, RPC_INVALID_REQUEST, "method must be a string")
     }
     let params = request.get_view("params") ?? rpc_null_id()
-    let known = method_name == "new" || method_name == "light" || method_name == "add" || method_name == "op" || method_name == "import" || method_name == "keyframe" || method_name == "keyframe_set" || method_name == "keyframe_list" || method_name == "keyframe_delete" || method_name == "render_frame" || method_name == "render-frame" || method_name == "inspect" || method_name == "export" || method_name == "snapshot" || method_name == "rollback" || method_name == "render" || method_name == "create_scene" || method_name == "scene_patch" || method_name == "scene_diff" || method_name == "auto_layout" || method_name == "undo" || method_name == "redo" || method_name == "history"
+    let known = method_name == "new" || method_name == "light" || method_name == "add" || method_name == "op" || method_name == "import" || method_name == "keyframe" || method_name == "keyframe_set" || method_name == "keyframe_list" || method_name == "keyframe_delete" || method_name == "render_frame" || method_name == "render-frame" || method_name == "inspect" || method_name == "export" || method_name == "snapshot" || method_name == "rollback" || method_name == "render" || method_name == "create_scene" || method_name == "scene_patch" || method_name == "scene_diff" || method_name == "auto_layout" || method_name == "undo" || method_name == "redo" || method_name == "history" || method_name == "particle" || method_name == "particle_set" || method_name == "particle_list" || method_name == "particle_delete"
     if !known {
         if !has_id {
             return ""

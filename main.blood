@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op import light inspect snapshot rollback keyframe render render-frame export serve proof-scene"
+const VERBS: str = "new add op import light particle inspect snapshot rollback keyframe render render-frame export serve proof-scene"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -117,6 +117,13 @@ fn cli_number_option(o: Options, key: str, fallback: f64) -> Option<f64> {
             return .None
         }
         return .Some(value)
+    }
+    .Some(fallback)
+}
+
+fn cli_u64_option(o: Options, key: str, fallback: u64) -> Option<u64> {
+    if o.get(key) is .Some(text) {
+        return .Some(std.num.parse_u64(text.trim()) ?? { return .None })
     }
     .Some(fallback)
 }
@@ -722,17 +729,24 @@ pub fn cli_camera_request(cli: Cli, s: Scene, width: u32, height: u32) -> Option
 /// Both projections go through the same option bundle, so shadows, SSAA and tone
 /// mapping behave identically. A mesh fault is folded into `CameraError` with an
 /// explicit message so callers have exactly one error type to handle.
-pub fn render_camera_png(s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions) -> Vec<u8> fails { CameraError } {
+pub fn render_camera_png_frame(move s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions, frame: u64) -> Vec<u8> fails { CameraError } {
+    let expanded = particle_render_scene(move s, frame) catch {
+        error => fail camera_invalid(particle_error_message(error)),
+    }
     let png: Option<Vec<u8>> = try {
         match request.projection {
-            .Orthographic => render_png_with_options(s, request.view, width, height, options)?
-            .Perspective => render_perspective_png(s, request.camera, width, height, options)?
+            .Orthographic => render_png_with_options(expanded, request.view, width, height, options)?
+            .Perspective => render_perspective_png(expanded, request.camera, width, height, options)?
         }
     }
     match png {
         .Some(bytes) => bytes,
         .None => fail camera_invalid("could not render scene: the mesh or the output dimensions were rejected"),
     }
+}
+
+pub fn render_camera_png(s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions) -> Vec<u8> fails { CameraError } {
+    render_camera_png_frame(s.clone(), request, width, height, options, 0)?
 }
 
 /// The `camera` half of a render response.
@@ -990,6 +1004,137 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with("{\"rendered\":\"$escaped_out\",\"frame\":$frame,\"view\":$view,\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", cli.json, summary_json(s))
 }
 
+fn cli_particle_materials(o: Options, base: Vec<str>) -> Option<Vec<str>> {
+    if o.get("materials") is .Some(text) {
+        let materials = Vec.new<str>()
+        let parts = text.split(",")
+        for i in 0..parts.len() {
+            let name = parts[i].trim()
+            if name.is_empty() {
+                return .None
+            }
+            let _ = materials.push(move name.clone())
+        }
+        return .Some(materials)
+    }
+    if o.get("material") is .Some(text) {
+        let materials = Vec.new<str>()
+        if text != "null" && !text.is_empty() {
+            let _ = materials.push(move text.clone())
+        }
+        return .Some(materials)
+    }
+    .Some(base.clone())
+}
+
+fn cli_particle_from_options(o: Options, base: ParticleEmitter) -> Option<ParticleEmitter> {
+    let kind = o.get("kind") ?? o.get("emitter") ?? base.kind.clone()
+    let target = if o.get("target") is .Some(text) {
+        if text == "null" || text.is_empty() {
+            Option<str>.None
+        } else {
+            Option<str>.Some(text.clone())
+        }
+    } else {
+        base.target.clone()
+    }
+    let origin = if o.get("origin") is .Some(text) {
+        parse_vec3(text) ?? { return .None }
+    } else if o.get("pos") is .Some(text) {
+        parse_vec3(text) ?? { return .None }
+    } else {
+        base.origin
+    }
+    let extent = if o.get("extent") is .Some(text) {
+        parse_vec3(text) ?? { return .None }
+    } else if o.get("radius") is .Some(_) {
+        let radius = cli_number_option(o, "radius", base.extent.x) ?? { return .None }
+        Vec3 { x: radius, y: radius, z: radius }
+    } else {
+        base.extent
+    }
+    let velocity = if o.get("velocity") is .Some(text) {
+        parse_vec3(text) ?? { return .None }
+    } else {
+        base.velocity
+    }
+    let size = if o.get("size") is .Some(_) {
+        cli_number_option(o, "size", base.size_min) ?? { return .None }
+    } else {
+        base.size_min
+    }
+    let size_max_default = if o.get("size") is .Some(_) { size } else { base.size_max }
+    .Some(ParticleEmitter {
+        name: base.name.clone()
+        kind
+        target
+        origin
+        extent
+        count: cli_u64_option(o, "count", base.count) ?? { return .None }
+        lifetime: cli_u64_option(o, "lifetime", base.lifetime) ?? { return .None }
+        velocity
+        gravity: cli_bool_option(o, "gravity", base.gravity) ?? { return .None }
+        size_min: cli_number_option(o, "size_min", size) ?? { return .None }
+        size_max: cli_number_option(o, "size_max", size_max_default) ?? { return .None }
+        materials: cli_particle_materials(o, base.materials.clone()) ?? { return .None }
+        seed: cli_u64_option(o, "seed", base.seed) ?? { return .None }
+    })
+}
+
+fn run_particle(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 2 {
+        return fail_with(.Usage, "particle needs set, list or delete", cli.json, "null")
+    }
+    let action = cli.positional[1].clone()
+    if action != "set" && action != "list" && action != "delete" {
+        return fail_with(.Usage, "unknown particle action '$action'; expected set, list or delete", cli.json, "null")
+    }
+    let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    if action == "list" {
+        let particles = particles_to_json(s.particles)
+        return ok_with(particles, cli.json, summary_json(s))
+    }
+    let name = if cli.positional.len() > 2 {
+        cli.positional[2].clone()
+    } else {
+        cli.opts.get("name") ?? ""
+    }
+    if name.is_empty() {
+        return fail_with(.Usage, "particle $action needs an emitter name", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    if action == "delete" {
+        let updated = particle_remove(s, name) catch {
+            error => return fail_with(particle_error_kind(error), particle_error_message(error), cli.json, "null")
+        }
+        if !commit_scene_ok(cli.dir, move before_text, updated) {
+            return fail_with(.Io, "could not save scene", cli.json, "null")
+        }
+        return ok_with("{\"deleted\":\"${json_escape(name)}\"}", cli.json, summary_json(updated))
+    }
+    let base = if particle_find(s, name.clone()) is .Some(index) {
+        s.particles[index].clone()
+    } else {
+        particle_default(name)
+    }
+    let emitter = cli_particle_from_options(cli.opts, base) ?? {
+        return fail_with(.InvalidParams, "invalid particle options; use finite vectors/numbers, non-negative integer count/lifetime/seed and comma-separated materials", cli.json, "null")
+    }
+    let updated = particle_upsert(s, emitter) catch {
+        error => return fail_with(particle_error_kind(error), particle_error_message(error), cli.json, "null")
+    }
+    if !commit_scene_ok(cli.dir, move before_text, updated) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    let index = particle_find(updated, name) ?? {
+        return fail_with(.InvalidScene, "could not read saved particle emitter", cli.json, "null")
+    }
+    let encoded = particle_to_json(updated.particles[index].clone())
+    ok_with("{\"emitter\":$encoded}", cli.json, summary_json(updated))
+}
+
 fn parse_boolean_mode(text: str) -> Option<BoolOp> {
     if text == "union" {
         return .Some(BoolOp.Union)
@@ -1168,6 +1313,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_add(cli)
     } else if verb == "light" {
         run_light(cli)
+    } else if verb == "particle" {
+        run_particle(cli)
     } else if verb == "inspect" {
         run_inspect(cli)
     } else if verb == "export" {

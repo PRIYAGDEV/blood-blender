@@ -553,6 +553,11 @@ fn agent_validate_scene(s: Scene) -> () fails { AgentError } {
         let name = s.nodes[i].name.clone()
         let _ = s.world_transform(name) catch { error => fail agent_scene_error(error) }
     }
+    for i in 0..s.particles.len() {
+        particle_validate(s, s.particles[i].clone()) catch {
+            error => fail particle_agent_error(error),
+        }
+    }
 }
 
 pub fn agent_create_scene(params: std.json.Value, max_tris: u64) -> Scene fails { AgentError } {
@@ -599,6 +604,18 @@ pub fn agent_create_scene(params: std.json.Value, max_tris: u64) -> Scene fails 
             let node = agent_node(value, .None, s)?
             s.add(node) catch { error => fail agent_scene_error(error) }
             agent_apply_pbr(mut s, s.nodes.len() - 1, value)?
+        }
+    }
+    if params.get_view("particles") is .Some(list) {
+        let count = agent_array_len(list, "particles")?
+        for i in 0..count {
+            let value = list.at_view(i) ?? { fail agent_invalid("invalid particle emitter at index $i") }
+            let emitter = particle_from_json(value, particle_default(""), s)?
+            if particle_find(s, emitter.name.clone()) is .Some(index) {
+                s.particles[index] = emitter
+            } else {
+                let _ = s.particles.push(move emitter)
+            }
         }
     }
     agent_validate_scene(s)?
@@ -681,6 +698,14 @@ fn agent_light_records(s: Scene) -> Vec<AgentDiffRecord> {
     records
 }
 
+fn agent_particle_records(s: Scene) -> Vec<AgentDiffRecord> {
+    let records = Vec.new<AgentDiffRecord>()
+    for i in 0..s.particles.len() {
+        let _ = records.push(move AgentDiffRecord { name: s.particles[i].name.clone(), json: particle_to_json(s.particles[i].clone()) })
+    }
+    records
+}
+
 pub fn agent_diff_json(before: Scene, after: Scene) -> str {
     let changed = if scene_to_json(before) == scene_to_json(after) { "false" } else { "true" }
     let camera_changed = if camera_to_json(before.camera) == camera_to_json(after.camera) { "false" } else { "true" }
@@ -689,7 +714,8 @@ pub fn agent_diff_json(before: Scene, after: Scene) -> str {
     let objects = agent_record_diff(agent_node_records(before), agent_node_records(after))
     let materials = agent_record_diff(agent_material_records(before), agent_material_records(after))
     let lights = agent_record_diff(agent_light_records(before), agent_light_records(after))
-    "{\"changed\":$changed,\"objects\":$objects,\"materials\":$materials,\"lights\":$lights,\"camera_changed\":$camera_changed,\"units_changed\":$units_changed,\"max_tris_changed\":$budget_changed}"
+    let particles = agent_record_diff(agent_particle_records(before), agent_particle_records(after))
+    "{\"changed\":$changed,\"objects\":$objects,\"materials\":$materials,\"lights\":$lights,\"particles\":$particles,\"camera_changed\":$camera_changed,\"units_changed\":$units_changed,\"max_tris_changed\":$budget_changed}"
 }
 
 fn agent_string_list(value: std.json.Value, context: str) -> Vec<str> fails { AgentError } {
@@ -733,6 +759,13 @@ pub fn agent_patch_scene(move s: Scene, params: std.json.Value) -> Scene fails {
         for name in names {
             let index = s.find(name) ?? { fail agent_missing("cannot remove missing object '$name'") }
             let _ = s.nodes.remove(index) catch { _ => fail agent_missing("cannot remove object '$name'") }
+        }
+    }
+    if root.get_view("remove_particles") is .Some(list) {
+        let names = agent_string_list(list, "remove_particles")?
+        for name in names {
+            let index = particle_find(s, name) ?? { fail agent_missing("cannot remove missing particle emitter '$name'") }
+            let _ = s.particles.remove(index) catch { _ => fail agent_missing("cannot remove particle emitter '$name'") }
         }
     }
     if root.get_view("remove_materials") is .Some(list) {
@@ -820,6 +853,28 @@ pub fn agent_patch_scene(move s: Scene, params: std.json.Value) -> Scene fails {
             }
             let node_index = if existing is .Some(index) { index } else { s.nodes.len() - 1 }
             agent_apply_pbr(mut s, node_index, value)?
+        }
+    }
+    if root.get_view("particles") is .Some(list) {
+        let count = agent_array_len(list, "particles")?
+        for i in 0..count {
+            let value = list.at_view(i) ?? { fail agent_invalid("invalid particle emitter at index $i") }
+            let name = agent_string_field(value, "name", "")?
+            if name.is_empty() {
+                fail agent_invalid("particle patch name must not be empty")
+            }
+            let existing = particle_find(s, name)
+            let base = if existing is .Some(index) {
+                s.particles[index].clone()
+            } else {
+                particle_default(name)
+            }
+            let emitter = particle_from_json(value, base, s)?
+            if existing is .Some(index) {
+                s.particles[index] = emitter
+            } else {
+                let _ = s.particles.push(move emitter)
+            }
         }
     }
     agent_validate_scene(s)?
