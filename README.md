@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 501 tests
+   blood test      # 506 tests
    blood build     # produces blender.exe
    ```
 
@@ -79,6 +79,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe render-layers --data '{"layers":[{"name":"hero","objects":["cube1"],"passes":["combined","depth","normal","mask"]}],"composite":[{"layer":"hero"}],"background":"#101820"}' --out layers --dir . --json
 .\blender.exe sequence-render --data '{"fps":24,"start":0,"end":23,"width":256,"height":192,"clips":[{"name":"scene","kind":"scene","start":0,"end":23},{"name":"fade","kind":"color","color":"#ff6038","start":0,"end":23,"opacity":0.2,"fade_in":6,"fade_out":6}]}' --out sequence --dir . --json
 .\blender.exe grease-render --data '{"start":0,"end":23,"width":256,"height":192,"scene":true,"strokes":[{"name":"orbit","color":"#00e5ff","width":2.4,"easing":"smoothstep","keys":[{"frame":0,"points":[[0.1,0.5],[0.5,0.2],[0.9,0.5]]},{"frame":23,"points":[[0.1,0.5],[0.5,0.8],[0.9,0.5]]}]}]}' --out grease --dir . --json
+.\blender.exe asset-index --data '{"root":".","out":"asset-browser","recursive":true,"width":128,"height":128}' --dir . --json
 .\blender.exe physics body cube1 --mass 2 --velocity 0.8,-1.5,0 --angular_velocity 0,0,35 --gravity on --restitution 0.55 --dir . --json
 .\blender.exe physics cloth cube1 --pinned 0,1,2 --gravity on --damping 0.96 --stiffness 0.65 --dir . --json
 .\blender.exe physics bake cube1 --start 0 --end 48 --dir . --json
@@ -775,6 +776,27 @@ Strokes use fixed-order capsule coverage with round caps. Maximum coverage acros
 
 This 256×192, 24-frame scene-backed animation moves and rotates a cube while a cyan smoothstep orbit bends, a yellow underline fades, and a magenta spark travels and pulses. [First](proof/milestone-21-first.png) and [last](proof/milestone-21-last.png) frames are included. Two fresh CLI workflows and a repeat render produced byte-identical scene JSON, input, manifest, and all 24 PNGs. Mid-frame SHA-256: `840841bf663fdb8f66fb5ecef9999472306cc83d2b218a1598ba5c45623f8846`; first-frame SHA-256: `0b1014a8a244389dd429b5619a6c9cabcae607c1d2cbd4559e15fa04e4a5d7fd`; last-frame SHA-256: `dbd90d085f7c4305bcf2d56bff64a84e985a2d1abd6bdddd0fb82352d8bac3ef`; manifest SHA-256: `81bfd65da554e87a1bd3106765243a6211ee05e716d0ffd45ec8ed52501558ef`; scene SHA-256: `233b37adbae4b55c1beb5a32db25082ef9bfe97708b4c41c4cfbc6c24f2c2d7b`; input SHA-256: `d09d717da685b688e062756bf75c3af7a0a4d3b2003ced4b05419df8f68faab9`. Reproduce with [proof/milestone-21-grease.scene.json](proof/milestone-21-grease.scene.json), [proof/milestone-21-grease.json](proof/milestone-21-grease.json), and [proof/milestone-21-grease-manifest.json](proof/milestone-21-grease-manifest.json). Blood checks pass with 501/501 tests, including exact capsule/alpha pixels, easing, self-overlap, portable manifests, animated backgrounds, and RPC atomicity; MCP unit tests pass 11/11, and the grease MCP integration verifies two independent workflows, repeat bytes, and atomic errors.
 
+## Deterministic asset browser
+
+`asset-index` scans a project in one call and writes a portable JSON index plus fixed-size PNG thumbnails without mutating scene.json or history. The JSON `data` object accepts `root` (default `.`), `out` (default `asset-browser`), `recursive` (default `true`), and thumbnail `width`/`height` (16..256, default 96). Roots and outputs must be relative to `--dir` and cannot contain `..`; `root` and `out` must differ.
+
+```powershell
+.\blender.exe asset-index --data $assetJson --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"asset_index","params":{"data":{"root":".","out":"asset-browser","recursive":true,"width":128,"height":128}}}' | .\blender.exe serve --dir .
+```
+
+MCP uses `scene_asset_index` with the same `data` and `dir`. Supported inputs are `scene.json`/`*.scene.json`, OBJ, ASCII FBX, ASCII USDA/USD, supported uncompressed BLEND meshes, and PNG. Hidden files/directories, symlinks, unsupported formats, and the output directory itself are skipped. Entries are sorted by normalized relative `/` path and record kind, source bytes, SHA-256, object/triangle counts or source-image dimensions, and a scene-relative thumbnail path. Outputs are `<out>/index.json` and `<out>/thumbnails/000000.png` upward.
+
+Mesh and scene previews use a fixed orthographic iso camera and fixed ACES lighting with the asset's own geometry, materials, lights, and textures; scene cameras and HDRI are not used. PNGs use deterministic nearest-neighbor contain scaling, straight-alpha compositing, and a dark letterbox. Every source and preview is processed in memory before any output is written, so invalid assets return clean JSON errors without a partial index.
+
+**Limit:** scans cap at 64 supported assets, 4,096 visited entries, 16 recursion levels, 16MiB per source, 64MiB total source bytes, 4M pixels per source PNG, and 4M total thumbnail pixels. This is a deterministic file indexer/preview browser, not a cloud asset service or a thumbnail cache with filesystem-watcher invalidation.
+
+### Milestone 22 proof
+
+![Scene asset thumbnail](proof/milestone-22-assets/browser/thumbnails/000001.png)
+
+The self-contained [proof project](proof/milestone-22-assets/) contains a scene, its OBJ export, a 256×192 PNG render, the generated [index](proof/milestone-22-assets/browser/index.json), and three 128×128 thumbnails: [PNG](proof/milestone-22-assets/browser/thumbnails/000000.png), [scene](proof/milestone-22-assets/browser/thumbnails/000001.png), and [OBJ](proof/milestone-22-assets/browser/thumbnails/000002.png). Two fresh CLI workflows and a repeat index produced byte-identical sources, index, and thumbnails. Index SHA-256: `5395205335694f2c1c48ca556bfaca5a8553035ab331be057734969347d0b2fc`; scene thumbnail SHA-256: `eef1335c7d0efc136fc3a18ddb49b398214b84401e1e9ec5c951b1d45c0a3e60`; source scene SHA-256: `7a0cc9bc69b2ee12eb7a20b0dda921e8a02fa20ee71a18ffc8cf5be4203f4d47`. Blood checks pass with 506/506 tests, including exact PNG scaling/alpha, geometry metadata, recursion, portable independent-root indexes, output exclusion, and RPC atomicity; MCP unit tests pass 11/11, and the asset MCP integration verifies independent workflows, repeat bytes, and unchanged scene/history.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -796,6 +818,7 @@ This 256×192, 24-frame scene-backed animation moves and rotates a cube while a 
 | `render-layers` | Render named object layers to combined/depth/normal/emission/mask PNGs and an ordered over/add composite from one `--data` call |
 | `sequence-render` | Render scene/color/PNG timeline clips with opacity and fades to numbered PNGs, deterministic raw AVI, and a portable JSON manifest |
 | `grease-render` | Render keyframed 2D strokes with linear/smoothstep easing, round caps, opacity, and transparent/color/current-scene backgrounds to numbered PNGs and a portable JSON manifest |
+| `asset-index` | Recursively index scene/OBJ/FBX/USD/BLEND/PNG assets with SHA-256 metadata and deterministic fixed-size PNG thumbnails from one `--data` call |
 | `render-frame <frame>` | Sample animation tracks, rig poses, physics, and particle ages, then render without mutating scene or history; path mode also supports five-tap motion blur |
 | `export` | Write deterministic OBJ, embedded-buffer glTF 2.0, ASCII PLY/STL/FBX/USDA; explicit `--format` wins, then extension |
 | `serve` | JSON-RPC over stdin/stdout |
@@ -877,6 +900,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Render layers are raster-only, disable refraction/bloom/fog in pass outputs, and cap total work at 16M samples; compositing is ordered over/add rather than a full node graph.
 - The sequencer is raster-only, stretches PNG clips, and writes uncompressed silent AVI with 240-frame/4M-pixel/24MB caps rather than compressed audio-video codecs.
 - Grease pencil supports normalized polyline strokes with round caps and linear/smoothstep keys, not pressure-sensitive brushes, fills, or Blender's full 2D animation stack; scene backgrounds are raster-only and total work is capped at 240 frames/4M pixels.
+- The asset browser indexes scene/OBJ/FBX/USD/BLEND/PNG files only, uses fixed iso previews rather than each scene's camera/HDRI, and caps scans at 64 assets/4096 entries/64MiB sources/4M thumbnail pixels; other formats are ignored.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.

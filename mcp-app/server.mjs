@@ -1002,6 +1002,26 @@ server.registerTool(
 );
 
 server.registerTool(
+  "scene_asset_index",
+  {
+    title: "Index Assets and Render Thumbnails",
+    description: "Recursively index scene, OBJ, FBX, USD, BLEND, and PNG assets with SHA-256 metadata and deterministic fixed-size PNG thumbnails.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ root?: '.', out?: 'asset-browser', recursive?: true, width?: 16..256, height?: 16..256 }"),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "asset_index", { data: data || {} });
+    recordActivity("asset_index", res?.ok ? `Indexed ${res?.data?.count ?? 0} assets` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Indexed ${res?.data?.count ?? 0} assets` : "Asset index failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
   "scene_snapshot",
   {
     title: "Snapshot Scene",

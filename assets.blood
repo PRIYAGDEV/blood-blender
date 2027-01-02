@@ -1,0 +1,326 @@
+namespace blender
+
+const ASSET_MAX_FILES: u64 = 64
+const ASSET_MAX_VISITED: u64 = 4096
+const ASSET_MAX_DEPTH: u64 = 16
+const ASSET_MAX_FILE_BYTES: u64 = 16_777_216
+const ASSET_MAX_TOTAL_BYTES: u64 = 67_108_864
+const ASSET_MAX_THUMBNAIL_PIXELS: u64 = 4_000_000
+const ASSET_MAX_IMAGE_PIXELS: u64 = 4_000_000
+
+pub struct AssetConfig {
+    pub root: str
+    pub out: str
+    pub recursive: bool
+    pub width: u32
+    pub height: u32
+}
+
+pub struct AssetEntry {
+    pub path: str
+    pub kind: str
+    pub bytes: u64
+    pub sha256: str
+    pub thumbnail: str
+    pub png: Vec<u8>
+    pub objects: u64
+    pub triangles: u64
+    pub source_width: u32
+    pub source_height: u32
+}
+
+pub struct AssetScan {
+    pub entries: Vec<AssetEntry>
+    pub visited: u64
+    pub total_bytes: u64
+    pub total_pixels: u64
+}
+
+pub struct AssetResult {
+    pub index_path: str
+    pub index: str
+    pub entries: Vec<AssetEntry>
+}
+
+pub struct AssetPreview {
+    pub png: Vec<u8>
+    pub objects: u64
+    pub triangles: u64
+    pub source_width: u32
+    pub source_height: u32
+}
+
+fn asset_path(path: str, label: str) -> () fails { WaveError } {
+    if path.is_empty() || path.starts_with("/") || path.starts_with("\\") || path.contains("..") || (path.len() > 1u64 && path.byte(1) == 58u8) {
+        fail wave_invalid("asset $label must be a relative path without '..'")
+    }
+}
+
+fn asset_slash(path: str) -> str {
+    std.text.replace_ascii_byte(path, 92u8, 47u8)
+}
+
+pub fn asset_parse(data: std.json.Value) -> AssetConfig fails { WaveError } {
+    if !data.is_object() {
+        fail wave_invalid("asset data must be an object")
+    }
+    let root = wave_string(data, "root", ".")?
+    let out = wave_string(data, "out", "asset-browser")?
+    asset_path(root, "root")?
+    asset_path(out, "out")?
+    let width = wave_u64(data, "width", 96u64)?
+    let height = wave_u64(data, "height", 96u64)?
+    if width < 16u64 || height < 16u64 || width > 256u64 || height > 256u64 {
+        fail wave_invalid("asset thumbnail dimensions must be between 16 and 256")
+    }
+    let recursive = wave_bool(data, "recursive", true)?
+    let normalized_root = std.path.normalize(root)
+    let normalized_out = std.path.normalize(out)
+    if normalized_root == normalized_out {
+        fail wave_invalid("asset out must differ from root so the index does not scan itself")
+    }
+    AssetConfig { root: normalized_root, out: normalized_out, recursive, width: width.to_u32(), height: height.to_u32() }
+}
+
+fn asset_kind(path: str) -> str {
+    let lower = std.text.ascii_lower_str(asset_slash(path))
+    if lower == "scene.json" || lower.ends_with("/scene.json") || lower.ends_with(".scene.json") {
+        return "scene"
+    }
+    if lower.ends_with(".obj") { return "obj" }
+    if lower.ends_with(".fbx") { return "fbx" }
+    if lower.ends_with(".usd") || lower.ends_with(".usda") { return "usd" }
+    if lower.ends_with(".blend") { return "blend" }
+    if lower.ends_with(".png") { return "png" }
+    ""
+}
+
+fn asset_sha256(bytes: Vec<u8>) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+fn asset_png_thumbnail(decoded: image.Image, width: u32, height: u32) -> Vec<u8> fails { WaveError } {
+    if decoded.w == 0u32 || decoded.h == 0u32 || decoded.pixels.len() != decoded.w.to_u64() * decoded.h.to_u64() * 4u64 {
+        fail wave_invalid("asset PNG has invalid dimensions")
+    }
+    let scale = std.f64.min(width.to_f64() / decoded.w.to_f64(), height.to_f64() / decoded.h.to_f64())
+    let target_w = std.f64.max(1.0, std.f64.floor(decoded.w.to_f64() * scale)).to_u32()
+    let target_h = std.f64.max(1.0, std.f64.floor(decoded.h.to_f64() * scale)).to_u32()
+    let offset_x = (width - target_w) / 2u32
+    let offset_y = (height - target_h) / 2u32
+    let pixels = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4u64, 255u8)
+    for i in 0..width.to_u64() * height.to_u64() {
+        pixels[i * 4u64] = 16u8
+        pixels[i * 4u64 + 1u64] = 24u8
+        pixels[i * 4u64 + 2u64] = 32u8
+    }
+    for y in 0..target_h {
+        for x in 0..target_w {
+            let source_x = x.to_u64() * decoded.w.to_u64() / target_w.to_u64()
+            let source_y = y.to_u64() * decoded.h.to_u64() / target_h.to_u64()
+            let source = (source_y * decoded.w.to_u64() + source_x) * 4u64
+            let destination = ((y + offset_y).to_u64() * width.to_u64() + (x + offset_x).to_u64()) * 4u64
+            let alpha = decoded.pixels[source + 3u64].to_u64()
+            for channel in 0..3u64 {
+                let value = decoded.pixels[source + channel].to_u64() * alpha + pixels[destination + channel].to_u64() * (255u64 - alpha)
+                pixels[destination + channel] = ((value + 127u64) / 255u64).to_u8()
+            }
+            pixels[destination + 3u64] = 255u8
+        }
+    }
+    image.png.encode(image.Image { w: width, h: height, pixels }) catch {
+        _ => fail wave_invalid("could not encode asset PNG thumbnail")
+    }
+}
+
+fn asset_mesh_scene(kind: str, path: str) -> Scene needs { std.sys.Fs } fails { WaveError } {
+    let empty = Scene.new(DEFAULT_MAX_TRIS)
+    if kind == "scene" {
+        let text = std.sys.Fs.read_text(path) catch {
+            _ => fail wave_invalid("could not read asset scene '$path'")
+        }
+        let loaded = scene_from_json(text) catch {
+            _ => fail wave_invalid("could not parse asset scene '$path'")
+        }
+        let parent = if std.path.parent_view(path) is .Some(value) { value.to_owned() } else { "." }
+        let textured = texture_load_scene(loaded, parent) catch {
+            error => fail wave_invalid("could not load asset scene textures '$path': ${texture_error_message(error)}")
+        }
+        let prepared = wave_prepare_scene(textured, 0u64) catch {
+            error => fail wave_invalid("could not prepare asset scene '$path': ${wave_error_message(error)}")
+        }
+        return particle_render_scene(prepared, 0u64) catch {
+            error => fail wave_invalid("could not expand asset scene particles '$path': ${particle_error_message(error)}")
+        }
+    }
+    if kind == "obj" {
+        return import_obj_scene(empty, path, "asset") catch {
+            _ => fail wave_invalid("could not import OBJ asset '$path'")
+        }
+    }
+    let format = if kind == "fbx" { ImportFormat.Fbx } else if kind == "usd" { ImportFormat.Usd } else { ImportFormat.Blend }
+    import_interop_scene(empty, path, "asset", format) catch {
+        _ => fail wave_invalid("could not import $kind asset '$path'")
+    }
+}
+
+fn asset_preview(kind: str, path: str, bytes: Vec<u8>, config: AssetConfig) -> AssetPreview needs { std.sys.Fs } fails { WaveError } {
+    if kind == "png" {
+        let decoded = image.decode(bytes, image.Caps { max_pixels: ASSET_MAX_IMAGE_PIXELS }) catch {
+            _ => fail wave_invalid("asset PNG '$path' is invalid or exceeds 4000000 pixels")
+        }
+        let source_width = decoded.w
+        let source_height = decoded.h
+        let png = asset_png_thumbnail(decoded, config.width, config.height)?
+        return AssetPreview { png, objects: 0u64, triangles: 0u64, source_width, source_height }
+    }
+    let s = asset_mesh_scene(kind, path)?
+    if s.nodes.len() == 0u64 {
+        fail wave_invalid("asset scene '$path' contains no objects")
+    }
+    let options = default_render_options()
+    options.ssaa = 1u32
+    options.shadows = true
+    options.legacy_lighting = false
+    options.tone_map = .Aces
+    options.ambient_intensity = 0.35
+    options.bloom_intensity = 0.0
+    options.path_tracing = false
+    options.denoise = false
+    options.motion_blur = false
+    options.dof_aperture = 0.0
+    options.transparent_background = false
+    let png = render_png_with_options(s, .Iso, config.width, config.height, options) catch {
+        _ => fail wave_invalid("could not render thumbnail for asset '$path'")
+    }
+    AssetPreview { png, objects: s.nodes.len(), triangles: s.total_tris(), source_width: 0u32, source_height: 0u32 }
+}
+
+fn asset_scan_dir(config: AssetConfig, out_full: str, current: str, prefix: str, depth: u64, move state: AssetScan) -> AssetScan needs { std.sys.Fs } fails { WaveError } {
+    let entries = std.sys.Fs.list(current) catch {
+        _ => fail wave_invalid("could not list asset directory '$current'")
+    }
+    for entry in entries {
+        state.visited += 1u64
+        if state.visited > ASSET_MAX_VISITED {
+            fail wave_invalid("asset scan exceeds 4096 directory entries")
+        }
+        if entry.hidden || entry.name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join(current, entry.name)
+        let relative = if prefix.is_empty() { entry.name.clone() } else { "${prefix}/${entry.name}" }
+        if entry.kind is std.sys.FileKind.Dir {
+            if std.path.normalize(full) == std.path.normalize(out_full) {
+                continue
+            }
+            if config.recursive {
+                if depth >= ASSET_MAX_DEPTH {
+                    fail wave_invalid("asset scan exceeds 16 recursion levels at '$relative'")
+                }
+                state = asset_scan_dir(config, out_full, full, relative, depth + 1u64, move state)?
+            }
+        } else if entry.kind is std.sys.FileKind.File {
+            let kind = asset_kind(relative)
+            if kind == "" {
+                continue
+            }
+            if state.entries.len() >= ASSET_MAX_FILES {
+                fail wave_invalid("asset index exceeds 64 supported files")
+            }
+            let bytes = std.sys.Fs.read(full) catch {
+                _ => fail wave_invalid("could not read asset '$relative'")
+            }
+            if bytes.len() > ASSET_MAX_FILE_BYTES {
+                fail wave_invalid("asset '$relative' exceeds the 16777216-byte file cap")
+            }
+            state.total_bytes += bytes.len()
+            if state.total_bytes > ASSET_MAX_TOTAL_BYTES {
+                fail wave_invalid("asset index exceeds the 67108864-byte total source cap")
+            }
+            state.total_pixels += config.width.to_u64() * config.height.to_u64()
+            if state.total_pixels > ASSET_MAX_THUMBNAIL_PIXELS {
+                fail wave_invalid("asset index exceeds 4000000 total thumbnail pixels")
+            }
+            let preview = asset_preview(kind, full, bytes.clone(), config)?
+            let file_bytes = bytes.len()
+            let hash = asset_sha256(bytes)
+            let _ = state.entries.push(AssetEntry {
+                path: asset_slash(relative)
+                kind
+                bytes: file_bytes
+                sha256: hash
+                thumbnail: ""
+                png: preview.png
+                objects: preview.objects
+                triangles: preview.triangles
+                source_width: preview.source_width
+                source_height: preview.source_height
+            })
+        }
+    }
+    state
+}
+
+fn asset_frame_number(index: u64) -> str {
+    let number = ""
+    std.text.push_u64_pad_start(mut number, index, 6u64, std.text.Char(48u32))
+    number
+}
+
+fn asset_entry_json(entry: AssetEntry) -> str {
+    let path = json_escape(entry.path)
+    let kind = json_escape(entry.kind)
+    let hash = json_escape(entry.sha256)
+    let thumbnail = json_escape(entry.thumbnail)
+    "{\"path\":\"$path\",\"kind\":\"$kind\",\"bytes\":${entry.bytes},\"sha256\":\"$hash\",\"thumbnail\":\"$thumbnail\",\"objects\":${entry.objects},\"triangles\":${entry.triangles},\"source_width\":${entry.source_width},\"source_height\":${entry.source_height}}"
+}
+
+fn asset_index_json(config: AssetConfig, entries: [AssetEntry]) -> str {
+    let root = json_escape(asset_slash(config.root))
+    let out = json_escape(asset_slash(config.out))
+    let recursive = inspect_bool(config.recursive)
+    let json = "{\"schema_version\":1,\"root\":\"$root\",\"out\":\"$out\",\"recursive\":$recursive,\"width\":${config.width},\"height\":${config.height},\"count\":${entries.len()},\"assets\":["
+    for i in 0..entries.len() {
+        if i > 0u64 {
+            json.push(",")
+        }
+        json.push(asset_entry_json(entries[i]))
+    }
+    json.push("]}")
+    json
+}
+
+pub fn asset_index(config: AssetConfig, dir: str) -> AssetResult needs { std.sys.Fs } fails { WaveError } {
+    let root_full = std.path.join(dir, config.root)
+    let out_full = std.path.join(dir, config.out)
+    let state = AssetScan { entries: Vec.new<AssetEntry>(), visited: 0u64, total_bytes: 0u64, total_pixels: 0u64 }
+    let scanned = asset_scan_dir(config, out_full, root_full, "", 0u64, move state)?
+    let entries = scanned.entries
+    entries.sort_by(|a: AssetEntry, b: AssetEntry| -> std.Ordering { a.path.cmp(b.path) })
+    for i in 0..entries.len() {
+        let number = asset_frame_number(i)
+        entries[i].thumbnail = asset_slash(std.path.join(config.out, std.path.join("thumbnails", "${number}.png")))
+    }
+    let index = asset_index_json(config, entries)
+    let index_path = std.path.join(out_full, "index.json")
+    AssetResult { index_path, index, entries }
+}
+
+pub fn asset_write(result: AssetResult, dir: str) -> () needs { std.sys.Fs } fails { WaveError } {
+    for entry in result.entries {
+        let path = std.path.join(dir, entry.thumbnail)
+        make_parent_dirs(path) catch {
+            _ => fail wave_invalid("could not create thumbnail directory for '$path'")
+        }
+        std.sys.Fs.write(path, entry.png) catch {
+            _ => fail wave_invalid("could not write asset thumbnail '$path'")
+        }
+    }
+    make_parent_dirs(result.index_path) catch {
+        _ => fail wave_invalid("could not create asset index directory '${result.index_path}'")
+    }
+    std.sys.write_text(result.index_path, result.index) catch {
+        _ => fail wave_invalid("could not write asset index '${result.index_path}'")
+    }
+}

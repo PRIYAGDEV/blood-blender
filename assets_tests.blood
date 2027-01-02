@@ -1,0 +1,147 @@
+namespace blender
+
+fn asset_test_data(text: str) -> std.json.Value fails { WaveError } {
+    wave_json_value(text)?
+}
+
+fn asset_test_obj() -> str {
+    "v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3\n"
+}
+
+fn asset_test_put(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_parent_dirs(path)?
+    std.sys.write_text(path, text)?
+}
+
+fn asset_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "cube", parent: .None, transform: default_transform(), mesh: cube(1.0)?, material: .None })?
+    s
+}
+
+fn asset_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "asset configuration validates paths dimensions and self scanning" {
+    let config = asset_parse(asset_test_data("{\"root\":\"input\",\"out\":\"browser\",\"width\":32,\"height\":24,\"recursive\":false}")?)?
+    assert config.root == "input" && config.out == "browser"
+    assert config.width == 32u32 && config.height == 24u32 && !config.recursive
+    let absolute: Option<AssetConfig> = try { asset_parse(asset_test_data("{\"root\":\"/tmp\"}")?)? }
+    assert absolute.is_none()
+    let parent: Option<AssetConfig> = try { asset_parse(asset_test_data("{\"out\":\"../escape\"}")?)? }
+    assert parent.is_none()
+    let dimensions: Option<AssetConfig> = try { asset_parse(asset_test_data("{\"width\":8}")?)? }
+    assert dimensions.is_none()
+    let same: Option<AssetConfig> = try { asset_parse(asset_test_data("{\"root\":\"input\",\"out\":\"input\"}")?)? }
+    assert same.is_none()
+}
+
+test "asset PNG thumbnails have exact nearest scaling alpha metadata and repeat bytes" {
+    provide { std.sys.MemFs } {
+        let pixels = Vec.new<u8>()
+        let values: [u8; 8] = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 128u8]
+        for value in values {
+            let _ = pixels.push(value)
+        }
+        let encoded = image.png.encode(image.Image { w: 2u32, h: 1u32, pixels })?
+        let source_bytes = encoded.len()
+        make_parent_dirs("input/image.png")?
+        std.sys.Fs.write("input/image.png", encoded)?
+        let config = asset_parse(asset_test_data("{\"root\":\"input\",\"out\":\"browser\",\"width\":16,\"height\":16}")?)?
+        let result = asset_index(config, ".")?
+        let repeated = asset_index(config, ".")?
+        assert result.entries.len() == 1u64
+        let entry = result.entries[0]
+        assert entry.path == "image.png" && entry.kind == "png" && entry.bytes == source_bytes
+        assert entry.source_width == 2u32 && entry.source_height == 1u32
+        assert entry.objects == 0u64 && entry.triangles == 0u64
+        assert entry.thumbnail == "browser/thumbnails/000000.png"
+        assert entry.png == repeated.entries[0].png
+        assert result.index == repeated.index
+        assert result.index.contains("\"count\":1") && result.index.contains("\"sha256\":\"")
+        let thumbnail = image.decode(entry.png, image.Caps { max_pixels: 256u64 })?
+        assert thumbnail.w == 16u32 && thumbnail.h == 16u32
+        assert thumbnail.pixels[0] == 16u8 && thumbnail.pixels[1] == 24u8 && thumbnail.pixels[2] == 32u8 && thumbnail.pixels[3] == 255u8
+        let left = 4u64 * 16u64 * 4u64
+        assert thumbnail.pixels[left] == 255u8 && thumbnail.pixels[left + 1u64] == 0u8 && thumbnail.pixels[left + 2u64] == 0u8
+        let right = left + 8u64 * 4u64
+        assert thumbnail.pixels[right] == 8u8 && thumbnail.pixels[right + 1u64] == 140u8 && thumbnail.pixels[right + 2u64] == 16u8 && thumbnail.pixels[right + 3u64] == 255u8
+    }
+}
+
+test "asset scene and OBJ previews report geometry and exclude nested output on repeat" {
+    provide { std.sys.MemFs } {
+        asset_test_put("input/triangle.obj", asset_test_obj())?
+        asset_test_put("input/scene.json", scene_to_json(asset_test_scene()?))?
+        let config = asset_parse(asset_test_data("{\"root\":\"input\",\"out\":\"input/browser\",\"width\":16,\"height\":16}")?)?
+        let result = asset_index(config, ".")?
+        assert result.entries.len() == 2u64
+        assert result.entries[0].path == "scene.json" && result.entries[0].kind == "scene"
+        assert result.entries[0].objects == 1u64 && result.entries[0].triangles == 12u64
+        assert result.entries[1].path == "triangle.obj" && result.entries[1].kind == "obj"
+        assert result.entries[1].objects == 1u64 && result.entries[1].triangles == 1u64
+        asset_write(result, ".")?
+        let index = std.sys.Fs.read_text("input/browser/index.json")?
+        let first = std.sys.Fs.read("input/browser/thumbnails/000000.png")?
+        let second = std.sys.Fs.read("input/browser/thumbnails/000001.png")?
+        let repeated = asset_index(config, ".")?
+        assert repeated.entries.len() == 2u64
+        assert repeated.index == index
+        asset_write(repeated, ".")?
+        assert std.sys.Fs.read_text("input/browser/index.json")? == index
+        assert std.sys.Fs.read("input/browser/thumbnails/000000.png")? == first
+        assert std.sys.Fs.read("input/browser/thumbnails/000001.png")? == second
+    }
+}
+
+test "asset recursion is sorted and independent roots produce portable identical indexes" {
+    provide { std.sys.MemFs } {
+        for root in ["a", "b"] {
+            asset_test_put("$root/input/z.obj", asset_test_obj())?
+            asset_test_put("$root/input/a/nested.obj", asset_test_obj())?
+            asset_test_put("$root/input/.hidden.obj", asset_test_obj())?
+            asset_test_put("$root/input/note.txt", "ignored")?
+        }
+        let config = asset_parse(asset_test_data("{\"root\":\"input\",\"out\":\"browser\",\"width\":16,\"height\":16}")?)?
+        let a = asset_index(config, "a")?
+        let b = asset_index(config, "b")?
+        assert a.entries.len() == 2u64
+        assert a.entries[0].path == "a/nested.obj" && a.entries[1].path == "z.obj"
+        assert a.index == b.index
+        assert a.entries[0].png == b.entries[0].png && a.entries[1].png == b.entries[1].png
+        assert !a.index.contains("note.txt") && !a.index.contains(".hidden")
+        let flat = asset_parse(asset_test_data("{\"root\":\"input\",\"out\":\"browser\",\"recursive\":false,\"width\":16,\"height\":16}")?)?
+        let shallow = asset_index(flat, "a")?
+        assert shallow.entries.len() == 1u64 && shallow.entries[0].path == "z.obj"
+    }
+}
+
+test "asset JSON-RPC repeats bytes preserves scene state and failures write nothing" {
+    provide { std.sys.MemFs } {
+        asset_test_put("input/triangle.obj", asset_test_obj())?
+        let created = handle_line(asset_test_rpc("1", "create_scene", r##"{"objects":[{"name":"cube","kind":"cube"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let params = r##"{"data":{"root":"input","out":"browser","width":16,"height":16}}"##
+        let rpc = asset_test_rpc("2", "asset_index", params)
+        assert handle_line(rpc, ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        let index = std.sys.Fs.read_text("browser/index.json")?
+        let thumbnail = std.sys.Fs.read("browser/thumbnails/000000.png")?
+        let alias = asset_test_rpc("3", "asset-index", params)
+        assert handle_line(alias, ".", DEFAULT_MAX_TRIS).contains("\"ok\":true")
+        assert std.sys.Fs.read_text("browser/index.json")? == index
+        assert std.sys.Fs.read("browser/thumbnails/000000.png")? == thumbnail
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+        asset_test_put("input/bad.obj", "not an obj")?
+        let bad = asset_test_rpc("4", "asset_index", r##"{"data":{"root":"input","out":"bad","width":16,"height":16}}"##)
+        assert handle_line(bad, ".", DEFAULT_MAX_TRIS).contains("\"ok\":false")
+        assert !std.sys.Fs.exists("bad/index.json")?
+        assert !std.sys.Fs.exists("bad/thumbnails/000000.png")?
+        assert std.sys.Fs.read_text("browser/index.json")? == index
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+    }
+}

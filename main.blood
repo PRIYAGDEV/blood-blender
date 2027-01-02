@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op import light particle rig physics wave inspect snapshot rollback keyframe render render-layers sequence-render grease-render render-frame export serve proof-scene"
+const VERBS: str = "new add op import light particle rig physics wave inspect snapshot rollback keyframe render render-layers sequence-render grease-render asset-index render-frame export serve proof-scene"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -970,6 +970,25 @@ fn run_grease(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with(result.manifest, cli.json, summary_json(s))
 }
 
+fn run_asset_index(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = cli.opts.get("data") ?? {
+        return fail_with(.Usage, "asset-index requires --data with optional root, out, recursive, width and height", cli.json, "null")
+    }
+    let data = wave_json_value(text) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let config = asset_parse(data) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let result = asset_index(config, cli.dir) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    asset_write(result, cli.dir) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    ok_with(result.index, cli.json, "null")
+}
+
 fn run_render_layers(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let text = cli.opts.get("data") ?? {
         return fail_with(.Usage, "render-layers requires --data with layers and optional composite", cli.json, "null")
@@ -1830,6 +1849,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_sequence(cli)
     } else if verb == "grease-render" {
         run_grease(cli)
+    } else if verb == "asset-index" {
+        run_asset_index(cli)
     } else if verb == "keyframe" {
         run_keyframe(cli)
     } else if verb == "render-frame" {
