@@ -1,0 +1,522 @@
+namespace blender
+
+pub const SHADER_MAX_NODES: u64 = 64
+pub const SHADER_MAX_EDGES: u64 = 128
+pub const SHADER_MAX_RESOLUTION: u64 = 256
+
+pub struct ShaderNode {
+    pub id: str
+    pub op: str
+    pub inputs: std.json.Value
+}
+
+pub struct ShaderEdge {
+    pub from: str
+    pub to: str
+    pub input: str
+}
+
+pub struct ShaderGraph {
+    pub nodes: Vec<ShaderNode>
+    pub edges: Vec<ShaderEdge>
+    pub output: str
+    pub target: str
+    pub resolution: u64
+    pub material: str
+    pub previous_material: str
+}
+
+fn shader_invalid(message: str) -> WaveError {
+    wave_invalid(message)
+}
+
+fn shader_string_value(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+fn shader_node_index(nodes: Vec<ShaderNode>, id: str) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn shader_edge_before(a: ShaderEdge, b: ShaderEdge) -> bool {
+    if a.to != b.to {
+        return a.to < b.to
+    }
+    if a.input != b.input {
+        return a.input < b.input
+    }
+    a.from < b.from
+}
+
+pub fn shader_parse(name: str, data: std.json.Value) -> ShaderGraph fails { WaveError } {
+    if !data.is_object() {
+        fail shader_invalid("shader data must be an object")
+    }
+    let node_value = data.get_view("nodes") ?? {
+        fail shader_invalid("shader nodes must be an array")
+    }
+    if !node_value.is_array() || node_value.len() == 0 || node_value.len() > SHADER_MAX_NODES {
+        fail shader_invalid("shader nodes must contain 1..$SHADER_MAX_NODES entries")
+    }
+    let nodes = Vec.new<ShaderNode>()
+    for i in 0..node_value.len() {
+        let value = node_value.at_view(i) ?? {
+            fail shader_invalid("shader node $i is missing")
+        }
+        if !value.is_object() {
+            fail shader_invalid("shader node $i must be an object")
+        }
+        let id = wave_string(value, "id", "")?
+        let op = wave_string(value, "op", "")?
+        if id.is_empty() || op.is_empty() {
+            fail shader_invalid("shader node $i needs non-empty id and op")
+        }
+        if shader_node_index(nodes, id).is_some() {
+            fail shader_invalid("duplicate shader node id '$id'")
+        }
+        let inputs = if value.get_view("inputs") is .Some(raw) {
+            wave_canonical(raw.clone())?
+        } else {
+            let empty = std.json.object()
+            empty.finish()
+        }
+        if !inputs.is_object() {
+            fail shader_invalid("shader node '$id' inputs must be an object")
+        }
+        let _ = nodes.push(ShaderNode { id, op, inputs })
+    }
+    let output = wave_string(data, "output", nodes[nodes.len() - 1u64].id)?
+    let output_index = shader_node_index(nodes, output) ?? {
+        fail shader_invalid("shader output '$output' was not found")
+    }
+    if nodes[output_index].op != "principled" {
+        fail shader_invalid("shader output '$output' must use the principled op")
+    }
+    let target = wave_string(data, "target", "")?
+    if target.is_empty() {
+        fail shader_invalid("shader target is required")
+    }
+    let resolution = wave_u64(data, "resolution", 64)?
+    if resolution == 0 || resolution > SHADER_MAX_RESOLUTION {
+        fail shader_invalid("shader resolution must be between 1 and $SHADER_MAX_RESOLUTION")
+    }
+    let previous_material = wave_string(data, "previous_material", "")?
+    let edges = Vec.new<ShaderEdge>()
+    if data.get_view("edges") is .Some(edge_value) {
+        if !edge_value.is_array() || edge_value.len() > SHADER_MAX_EDGES {
+            fail shader_invalid("shader edges must be an array with at most $SHADER_MAX_EDGES entries")
+        }
+        for i in 0..edge_value.len() {
+            let value = edge_value.at_view(i) ?? {
+                fail shader_invalid("shader edge $i is missing")
+            }
+            if !value.is_object() {
+                fail shader_invalid("shader edge $i must be an object")
+            }
+            let from = wave_string(value, "from", "")?
+            let to = wave_string(value, "to", "")?
+            let input = wave_string(value, "input", "")?
+            if input.is_empty() {
+                fail shader_invalid("shader edge $i needs a named input")
+            }
+            if shader_node_index(nodes, from).is_none() || shader_node_index(nodes, to).is_none() {
+                fail shader_invalid("shader edge $i references missing node '$from' -> '$to'")
+            }
+            for j in 0..edges.len() {
+                if edges[j].to == to && edges[j].input == input {
+                    fail shader_invalid("shader input '$to:$input' has more than one edge")
+                }
+            }
+            let _ = edges.push(ShaderEdge { from, to, input })
+        }
+    }
+    let i = 1u64
+    while i < edges.len() {
+        let current = edges[i].clone()
+        let j = i
+        while j > 0 && shader_edge_before(current, edges[j - 1]) {
+            edges[j] = edges[j - 1].clone()
+            j -= 1
+        }
+        edges[j] = current
+        i += 1
+    }
+    ShaderGraph {
+        nodes
+        edges
+        output
+        target
+        resolution
+        material: "${name}__material"
+        previous_material
+    }
+}
+
+pub fn shader_canonical(graph: ShaderGraph) -> std.json.Value fails { WaveError } {
+    let node_items = std.buf.new<std.json.Value>()
+    for i in 0..graph.nodes.len() {
+        let node = graph.nodes[i].clone()
+        let builder = std.json.object()
+        builder.push("id", shader_string_value(node.id))
+        builder.push("op", shader_string_value(node.op))
+        builder.push("inputs", node.inputs)
+        node_items.push(builder.finish())
+    }
+    let edge_items = std.buf.new<std.json.Value>()
+    for i in 0..graph.edges.len() {
+        let edge = graph.edges[i].clone()
+        let builder = std.json.object()
+        builder.push("from", shader_string_value(edge.from))
+        builder.push("to", shader_string_value(edge.to))
+        builder.push("input", shader_string_value(edge.input))
+        edge_items.push(builder.finish())
+    }
+    let root = std.json.object()
+    root.push("nodes", .List { items: node_items })
+    root.push("edges", .List { items: edge_items })
+    root.push("output", shader_string_value(graph.output))
+    root.push("target", shader_string_value(graph.target))
+    root.push("resolution", std.json.Value.from_u64(graph.resolution))
+    root.push("material", shader_string_value(graph.material))
+    root.push("previous_material", shader_string_value(graph.previous_material))
+    wave_canonical(root.finish())?
+}
+
+fn shader_color(data: std.json.Value, key: str, fallback: Vec3) -> Vec3 fails { WaveError } {
+    if data.get_view(key) is .Some(raw) {
+        if raw.is_str() {
+            let text = wave_string(data, key, "")?
+            return color_to_vec3(text) catch {
+                _ => fail shader_invalid("$key must use #rrggbb or a three-component vector"),
+            }
+        }
+    }
+    wave_vec3(data, key, fallback)?
+}
+
+@overflow(wrap)
+fn shader_hash(x: u64, y: u64, seed: u64) -> u64 {
+    let value = seed ^ (x * 0x9e3779b97f4a7c15u64) ^ (y * 0xc2b2ae3d27d4eb4fu64)
+    value ^= value >> 12
+    value ^= value << 25
+    value ^= value >> 27
+    value * 2685821657736338717u64
+}
+
+fn shader_unit(x: u64, y: u64, seed: u64) -> f64 {
+    (shader_hash(x, y, seed) >> 11).to_f64() / 9007199254740992.0
+}
+
+fn shader_lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+fn shader_noise(uv: Vec3, scale: f64, seed: u64) -> f64 {
+    let x = uv.x * scale
+    let y = uv.y * scale
+    let x0 = std.f64.floor(x)
+    let y0 = std.f64.floor(y)
+    let tx = x - x0
+    let ty = y - y0
+    let sx = tx * tx * (3.0 - 2.0 * tx)
+    let sy = ty * ty * (3.0 - 2.0 * ty)
+    let ix = x0.to_u64()
+    let iy = y0.to_u64()
+    let a = shader_unit(ix, iy, seed)
+    let b = shader_unit(ix + 1u64, iy, seed)
+    let c = shader_unit(ix, iy + 1u64, seed)
+    let d = shader_unit(ix + 1u64, iy + 1u64, seed)
+    shader_lerp(shader_lerp(a, b, sx), shader_lerp(c, d, sx), sy)
+}
+
+fn shader_input_edges(graph: ShaderGraph, current: u64) -> Vec<ShaderEdge> {
+    let id = graph.nodes[current].id.clone()
+    let edges = Vec.new<ShaderEdge>()
+    for i in 0..graph.edges.len() {
+        if graph.edges[i].to == id {
+            let _ = edges.push(move graph.edges[i].clone())
+        }
+    }
+    edges
+}
+
+fn shader_input_value(graph: ShaderGraph, edges: Vec<ShaderEdge>, values: Vec<Vec3>, name: str) -> Option<Vec3> {
+    for i in 0..edges.len() {
+        if edges[i].input == name {
+            let from = shader_node_index(graph.nodes, edges[i].from) ?? {
+                return .None
+            }
+            return .Some(values[from])
+        }
+    }
+    .None
+}
+
+fn shader_eval_node(graph: ShaderGraph, current: u64, values: Vec<Vec3>, uv: Vec3) -> Vec3 fails { WaveError } {
+    let node = graph.nodes[current].clone()
+    let edges = shader_input_edges(graph, current)
+    let data = node.inputs.clone()
+    let id = node.id.clone()
+    let op = node.op.clone()
+    if op == "rgb" {
+        if !edges.is_empty() {
+            fail shader_invalid("shader rgb '$id' cannot have input edges")
+        }
+        return shader_color(data, "color", shader_color(data, "value", Vec3 { x: 1.0, y: 1.0, z: 1.0 })?)?
+    }
+    if op == "value" {
+        if !edges.is_empty() {
+            fail shader_invalid("shader value '$id' cannot have input edges")
+        }
+        let value = wave_number(data, "value", 0.0)?
+        return Vec3 { x: value, y: value, z: value }
+    }
+    if op == "texcoord" {
+        if !edges.is_empty() {
+            fail shader_invalid("shader texcoord '$id' cannot have input edges")
+        }
+        return uv
+    }
+    if op == "noise" {
+        if !edges.is_empty() {
+            fail shader_invalid("shader noise '$id' cannot have input edges")
+        }
+        let scale = wave_number(data, "scale", 4.0)?
+        if scale <= 0.0 || scale > 1024.0 {
+            fail shader_invalid("shader noise scale must be greater than 0 and at most 1024")
+        }
+        let value = shader_noise(uv, scale, wave_u64(data, "seed", 0)?)
+        return Vec3 { x: value, y: value, z: value }
+    }
+    if op == "principled" {
+        for i in 0..edges.len() {
+            if edges[i].input != "base_color" {
+                fail shader_invalid("shader principled '$id' only accepts a linked base_color; PBR channels are constants")
+            }
+        }
+        if edges.len() > 1 {
+            fail shader_invalid("shader principled '$id' accepts at most one base_color edge")
+        }
+        let linked = shader_input_value(graph, edges, values, "base_color")
+        if linked is .Some(color) {
+            return color
+        }
+        return shader_color(data, "base_color", Vec3 { x: 1.0, y: 1.0, z: 1.0 })?
+    }
+    let a = shader_input_value(graph, edges.clone(), values.clone(), "a") ?? {
+        fail shader_invalid("shader node '$id' op '$op' needs input a")
+    }
+    let b = shader_input_value(graph, edges.clone(), values, "b") ?? {
+        fail shader_invalid("shader node '$id' op '$op' needs input b")
+    }
+    if op == "mix" {
+        let factor = if shader_input_value(graph, edges, values, "factor") is .Some(value) {
+            std.f64.clamp(value.x, 0.0, 1.0)
+        } else {
+            let constant = wave_number(data, "factor", 0.5)?
+            if constant < 0.0 || constant > 1.0 {
+                fail shader_invalid("shader mix factor must be between 0 and 1")
+            }
+            constant
+        }
+        return a.scale(1.0 - factor).add(b.scale(factor))
+    }
+    if op == "math" {
+        let operation = wave_string(data, "operation", "add")?
+        let result = Vec3 {
+            x: shader_math_channel(operation, a.x, b.x)?,
+            y: shader_math_channel(operation, a.y, b.y)?,
+            z: shader_math_channel(operation, a.z, b.z)?,
+        }
+        if !result.is_finite() {
+            fail shader_invalid("shader math '$id' produced a non-finite value")
+        }
+        return result
+    }
+    fail shader_invalid("unknown shader op '$op' at node '$id'; expected rgb, value, texcoord, noise, mix, math or principled")
+}
+
+fn shader_math_channel(operation: str, a: f64, b: f64) -> f64 fails { WaveError } {
+    if operation == "add" {
+        return a + b
+    }
+    if operation == "subtract" {
+        return a - b
+    }
+    if operation == "multiply" {
+        return a * b
+    }
+    if operation == "divide" {
+        if b == 0.0 {
+            fail shader_invalid("shader math divide by zero")
+        }
+        return a / b
+    }
+    if operation == "power" {
+        return std.f64.pow(a, b)
+    }
+    fail shader_invalid("shader math operation must be add, subtract, multiply, divide or power")
+}
+
+pub fn shader_eval_color(graph: ShaderGraph, uv: Vec3) -> Vec3 fails { WaveError } {
+    let count = graph.nodes.len()
+    let indegree = Vec.filled<u64>(count, 0u64)
+    for i in 0..graph.edges.len() {
+        let to = shader_node_index(graph.nodes, graph.edges[i].to) ?? 0u64
+        indegree[to] += 1
+    }
+    let states = Vec.filled<u64>(count, 0u64)
+    let values = Vec.filled<Vec3>(count, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    for _ in 0..count {
+        let current = count
+        for i in 0..count {
+            if states[i] == 0 && indegree[i] == 0 {
+                current = i
+                break
+            }
+        }
+        if current == count {
+            fail shader_invalid("shader graph contains a cycle")
+        }
+        values[current] = shader_eval_node(graph.clone(), current, values.clone(), uv)?
+        states[current] = 1
+        let id = graph.nodes[current].id.clone()
+        for i in 0..graph.edges.len() {
+            if graph.edges[i].from == id {
+                let to = shader_node_index(graph.nodes, graph.edges[i].to) ?? 0u64
+                indegree[to] -= 1
+            }
+        }
+    }
+    let output = shader_node_index(graph.nodes, graph.output) ?? {
+        fail shader_invalid("shader output '${graph.output}' was not found")
+    }
+    values[output]
+}
+
+pub fn shader_bake(graph: ShaderGraph) -> TextureAsset fails { WaveError } {
+    let width = graph.resolution.to_u32()
+    let height = graph.resolution.to_u32()
+    let pixels = Vec.filled<u8>(graph.resolution * graph.resolution * 4u64, 255u8)
+    let denominator = std.f64.max(1.0, (graph.resolution - 1u64).to_f64())
+    for y in 0..graph.resolution {
+        for x in 0..graph.resolution {
+            let uv = Vec3 { x: x.to_f64() / denominator, y: 1.0 - y.to_f64() / denominator, z: 0.0 }
+            let color = shader_eval_color(graph.clone(), uv)?
+            if !color.is_finite() {
+                fail shader_invalid("shader graph produced a non-finite color")
+            }
+            let index = (y * graph.resolution + x) * 4u64
+            pixels[index] = (std.f64.clamp(color.x, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            pixels[index + 1] = (std.f64.clamp(color.y, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            pixels[index + 2] = (std.f64.clamp(color.z, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            pixels[index + 3] = 255u8
+        }
+    }
+    TextureAsset { width, height, pixels }
+}
+
+fn shader_material(graph: ShaderGraph, asset: TextureAsset) -> Material fails { WaveError } {
+    let output = shader_node_index(graph.nodes, graph.output) ?? {
+        fail shader_invalid("shader output '${graph.output}' was not found")
+    }
+    let data = graph.nodes[output].inputs.clone()
+    let metallic = wave_number(data, "metallic", 0.0)?
+    let roughness = wave_number(data, "roughness", 0.5)?
+    let emission = wave_number(data, "emission", 0.0)?
+    let alpha = wave_number(data, "alpha", 1.0)?
+    let transmission = wave_number(data, "transmission", 0.0)?
+    if metallic < 0.0 || metallic > 1.0 || roughness < 0.0 || roughness > 1.0 || alpha < 0.0 || alpha > 1.0 || transmission < 0.0 || transmission > 1.0 {
+        fail shader_invalid("shader metallic, roughness, alpha and transmission must be between 0 and 1")
+    }
+    if emission < 0.0 || emission > 4.0 {
+        fail shader_invalid("shader emission must be between 0 and 4")
+    }
+    refraction_validate_values(transmission, 1.45, 0.5) catch {
+        _ => fail shader_invalid("shader transmission/IOR/thickness values are invalid"),
+    }
+    let mapping = default_texture_mapping()
+    mapping.image = .Some("shader://${graph.material}")
+    mapping.base_asset = asset.clone()
+    Material {
+        name: graph.material.clone()
+        base_color: "#ffffff"
+        metallic
+        roughness
+        emission
+        alpha
+        transmission
+        ior: 1.45
+        thickness: 0.5
+        texture: .Some(mapping)
+    }
+}
+
+fn shader_apply(move s: Scene, graph: ShaderGraph, asset: TextureAsset) -> Scene fails { WaveError } {
+    let material = shader_material(graph.clone(), asset)?
+    if s.find_material(graph.material) is .Some(index) {
+        s.materials[index] = material
+    } else {
+        let _ = s.materials.push(move material)
+    }
+    let target = s.find(graph.target) ?? {
+        fail WaveError.NotFound { message: "shader target '${graph.target}' was not found" }
+    }
+    s.nodes[target].material = .Some(graph.material.clone())
+    s.nodes[target].mesh.material_id = WHITE_COLOR_ID
+    s
+}
+
+pub fn shader_regenerate(move s: Scene, name: str, data: std.json.Value) -> Scene fails { WaveError } {
+    let graph = shader_parse(name, data)?
+    let asset = shader_bake(graph.clone())?
+    shader_apply(move s, graph, asset)?
+}
+
+pub fn shader_set(move s: Scene, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
+    wave_validate_name(name)?
+    let graph = shader_parse(name.clone(), data)?
+    let target = s.find(graph.target) ?? {
+        fail WaveError.NotFound { message: "shader target '${graph.target}' was not found" }
+    }
+    let existing = wave_find(s, "shader", name.clone())
+    if s.find_material(graph.material).is_some() && existing.is_none() {
+        fail shader_invalid("shader material '${graph.material}' already exists")
+    }
+    if existing is .Some(index) {
+        let previous = shader_parse(name.clone(), s.extensions[index].data.clone())?
+        graph.previous_material = previous.previous_material
+    } else {
+        graph.previous_material = s.nodes[target].material.clone() ?? ""
+    }
+    let canonical = shader_canonical(graph.clone())?
+    let asset = shader_bake(graph.clone())?
+    let updated = shader_apply(move s, graph, asset)?
+    let extension = WaveExtension { feature: "shader", name: name.clone(), data: canonical }
+    let updated = wave_upsert(move updated, extension.clone())?
+    WaveOutcome { scene: updated, result: std.json.encode(extension), changed: true }
+}
+
+pub fn shader_remove(move s: Scene, name: str) -> Scene fails { WaveError } {
+    let index = wave_find(s, "shader", name) ?? {
+        fail WaveError.NotFound { message: "no shader extension named '$name'" }
+    }
+    let graph = shader_parse(name, s.extensions[index].data.clone())?
+    if s.find(graph.target) is .Some(target) {
+        if graph.previous_material.is_empty() {
+            s.nodes[target].material = .None
+            s.nodes[target].mesh.material_id = 0u32
+        } else {
+            s.nodes[target].material = .Some(graph.previous_material.clone())
+            if s.find_material(graph.previous_material) is .Some(material) {
+                s.nodes[target].mesh.material_id = color_to_id(s.materials[material].base_color) catch { _ => 0u32 }
+            }
+        }
+    }
+    s
+}

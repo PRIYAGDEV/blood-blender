@@ -103,7 +103,7 @@ pub fn texture_load_scene(move s: Scene, dir: str) -> Scene needs { std.sys.Fs }
         if s.materials[i].texture is .Some(existing) {
             let mapping = existing.clone()
             texture_validate_mapping(mapping)?
-            if mapping.image is .Some(path) && mapping.base_asset.width == 0 {
+            if mapping.image is .Some(path) && mapping.base_asset.width == 0 && !path.starts_with("shader://") {
                 mapping.base_asset = texture_load_asset(dir, path)?
             }
             if mapping.normal_image is .Some(path) && mapping.normal_asset.width == 0 {

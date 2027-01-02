@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 453 tests
+   blood test      # 460 tests
    blood build     # produces blender.exe
    ```
 
@@ -585,6 +585,46 @@ MCP uses `scene_wave` with `feature: "geometry"` and the structured graph in `da
 
 This 640×420 SSAA 2 perspective ACES render uses one atomic scene call and one graph call to array three cubes, translate them, and apply smoothing subdivision. Two fresh CLI/RPC workflows and a repeat render produced byte-identical compact scene JSON and PNG. PNG SHA-256: `d450cf31146cceae0bedd44befaee1f10a21c66f49ffa6e14d2010c519374160`; scene SHA-256: `dd28cceba0d799710682ad077a08b9550fb83e3763334e6466e0ff26f0a6240e`. The reproducible input is [proof/milestone-13-geometry.scene.json](proof/milestone-13-geometry.scene.json). Blood checks pass with 453/453 tests; MCP unit tests pass 11/11, and the geometry MCP integration verifies 36 triangles in its fixture, canonical reordering, compact persistence, deterministic renders and cycle-error atomicity.
 
+## Shader node graphs
+
+`wave shader set` assigns a generated `<name>__material` to a target object and bakes a deterministic UV texture from a validated graph. Supported nodes are `rgb`, `value`, `texcoord`, seeded lattice `noise`, two-color `mix` with constant or linked `factor`, component-wise `math` (`add`, `subtract`, `multiply`, `divide`, `power`), and a required `principled` output. Color, factor, and math links are evaluated per texel in stable topological order. `metallic`, `roughness`, `emission`, `alpha`, and `transmission` are validated constants on the principled node; only `base_color` accepts a link.
+
+```json
+{
+  "nodes": [
+    {"id":"warm","op":"rgb","inputs":{"color":"#ff6038"}},
+    {"id":"cool","op":"rgb","inputs":{"color":"#44aaff"}},
+    {"id":"noise","op":"noise","inputs":{"scale":5,"seed":42}},
+    {"id":"mix","op":"mix","inputs":{}},
+    {"id":"out","op":"principled","inputs":{"metallic":0.35,"roughness":0.25,"emission":0.15}}
+  ],
+  "edges": [
+    {"from":"warm","to":"mix","input":"a"},
+    {"from":"cool","to":"mix","input":"b"},
+    {"from":"noise","to":"mix","input":"factor"},
+    {"from":"mix","to":"out","input":"base_color"}
+  ],
+  "output":"out",
+  "target":"shader-sphere",
+  "resolution":64
+}
+```
+
+```powershell
+.\blender.exe wave shader set --name shader --data $graphJson --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"wave","params":{"feature":"shader","action":"set","name":"shader","data":{"nodes":[{"id":"out","op":"principled","inputs":{"base_color":"#ff6038"}}],"edges":[],"output":"out","target":"cube","resolution":64}}}' | .\blender.exe serve --dir .
+```
+
+MCP uses `scene_wave` with `feature: "shader"`. Resolution accepts 1..256. The material stores a `shader://` texture reference while RGBA pixels remain runtime-only and regenerate on scene load; they are not duplicated into scene.json. Delete restores the target's previous material. Cycles, missing targets/references, duplicate inputs, linked PBR channels, divide by zero, non-finite output, and invalid ranges are atomic JSON errors. Ordinary PNG texture loading is unchanged.
+
+**Limit:** graphs bake to a fixed UV texture with constant PBR channels; this is not a fully dynamic per-ray shader VM, OSL, or Blender's complete shader-node ecosystem.
+
+### Milestone 14 proof
+
+![Deterministic shader graph proof](proof/milestone-14-shader.png)
+
+This 640×420 SSAA 2 perspective ACES render compares a 64×64 seeded two-color noise shader on the left sphere with the original smooth material on the right. Two fresh CLI/RPC workflows and a repeat render produced byte-identical compact scene JSON and PNG. PNG SHA-256: `e41f0627e26985ef11313012d4cdb5915ebcf2fde32034704c83b97885b02ad1`; scene SHA-256: `a999a8e9ca0a1a7692631fefd039d86c31b08e256fc97ac2655eac927c6447dd`. The reproducible input is [proof/milestone-14-shader.scene.json](proof/milestone-14-shader.scene.json). Blood checks pass with 460/460 tests; MCP unit tests pass 11/11, and the shader plus ordinary texture MCP integrations verify compact textures, deterministic renders, restore behavior and atomic errors.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -597,7 +637,7 @@ This 640×420 SSAA 2 perspective ACES render uses one atomic scene call and one 
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
 | `physics body\|cloth\|bake <node>` | Configure fixed-step rigid bodies or pinned cloth, or bake a rigid body to linear transform keyframes |
-| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog`, `hair`/`fur`, `ocean`, and validated procedural `geometry` graphs |
+| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog`, `hair`/`fur`, `ocean`, procedural `geometry` graphs, and baked `shader` graphs |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
@@ -676,6 +716,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Hair/fur uses capped deterministic tube strands, not groomed curves or hair dynamics.
 - Ocean is a four-component directional-wave surface, not CFD, spray, or a conservative water-volume solver.
 - Geometry graphs support a fixed deterministic mesh-op subset, not Blender fields, instances, or node groups.
+- Shader graphs bake fixed UV textures with constant PBR channels, not a dynamic per-ray shader VM or OSL.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
