@@ -2,7 +2,7 @@
 
 A headless, deterministic 3D modelling and scene kernel written in [Blood](https://github.com/anomalyco/blood) 0.0.28. It is driven entirely by a command line interface and by newline-delimited JSON-RPC 2.0, so an AI agent can build, inspect, render and export scenes without a GUI.
 
-Everything is deterministic: the same commands produce byte-identical JSON, PNG and OBJ output. There is no GUI, no FFI and no GPU — rendering is a pure-CPU software rasterizer.
+Everything is deterministic: the same commands produce byte-identical JSON, PNG, OBJ, glTF, PLY and STL output. There is no GUI, no FFI and no GPU — rendering is a pure-CPU software rasterizer.
 
 Blood itself is pre-alpha with no backward compatibility before 1.0. This project pins compiler version 0.0.28.
 
@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 137 tests
+   blood test      # 247 tests
    blood build     # produces blender.exe
    ```
 
@@ -52,14 +52,29 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe new --dir . --json
 .\blender.exe add cube --name cube1 --size 2 --dir . --json
 .\blender.exe add cylinder --name cyl1 --radius 0.8 --height 3 --dir . --json
+.\blender.exe add cone --name cone1 --radius 0.8 --height 2 --color "#ff8800" --dir . --json
+.\blender.exe add pyramid --name pyramid1 --size 2 --height 3 --color "#66ccff" --dir . --json
+.\blender.exe add capsule --name capsule1 --radius 0.65 --height 1.4 --segments 24 --rings 6 --dir . --json
+.\blender.exe add torus --name ring1 --major-radius 1.5 --minor-radius 0.5 --color=#ff8800 --dir . --json
+.\blender.exe add lathe --name lathe1 --profile "0,-1;1,-1;1,1;0,1" --segments 24 --dir . --json
 .\blender.exe op cube1 transform pos=1,0,0 --dir . --json
 .\blender.exe op cube1 subdivide levels=1 --dir . --json
+.\blender.exe add cube --name metal --color "#cc3333" --metallic 0.9 --roughness 0.16 --emission 0.02 --dir . --json
+.\blender.exe op metal material --roughness 0.3 --emission 0.1 --dir . --json
+.\blender.exe light --name key --direction=-0.5,-1,-0.25 --intensity 1.7 --color "#fff2df" --shadows on --dir . --json
 .\blender.exe inspect --dir . --json
-.\blender.exe render --view iso --out iso.png --dir . --json
+.\blender.exe render --view iso --out iso.png --ssaa 2 --shadows on --dir . --json
+.\blender.exe import quad.obj --name quad --dir . --json
 .\blender.exe export --out out.obj --dir . --json
+.\blender.exe export --out scene.gltf --dir . --json
+.\blender.exe export --out scene.ply --dir . --json
+.\blender.exe export --out scene.stl --dir . --json
+.\blender.exe export --out forced.obj --format ply --dir . --json
 ```
 
 `inspect` reports each object's AABB, world AABB, vertex/triangle counts, watertight/oriented/manifold flags, and pairwise AABB overlap warnings.
+
+Missing `--dir` directories and missing parent directories for `--out` are created automatically. Scene writes use a temporary file and rename; nested paths such as `--dir builds/scene/a --out builds/scene/renders/iso.png` work without a separate `mkdir` step.
 
 ## JSON-RPC
 
@@ -72,18 +87,122 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 
 Each `result` is the same envelope the CLI prints. Errors use the standard codes: `-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32602` invalid params. Notifications (no `id`) are executed but not answered.
 
+## Agent batch API (scene schema v2)
+
+Group A batch methods, Group B look controls, Group C geometry operations and Group D file formats are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
+
+```powershell
+'{"jsonrpc":"2.0","id":1,"method":"create_scene","params":{"materials":[{"name":"red","base_color":"#ff0000","metallic":0.1,"roughness":0.4}],"lights":[{"name":"sun","kind":"directional","direction":[0,-1,0],"energy":2}],"camera":{"pos":[6,4,6],"target":[0,0,0],"fov_deg":45},"objects":[{"name":"box","kind":"cube","size":2,"material":"red","pos":[0,1,0]}]}}',
+'{"jsonrpc":"2.0","id":2,"method":"auto_layout","params":{"mode":"grid","columns":2,"gap":1,"ground":0}}',
+'{"jsonrpc":"2.0","id":3,"method":"render","params":{"view":"iso","out":"renders/iso.png"}}' | .\blender.exe serve --dir builds/demo
+```
+
+| Method | Behavior |
+|---|---|
+| `create_scene` | Build `objects` (or `nodes`), `materials`, `lights`, and `camera` together. Objects support all primitives, TRS, parent and named-material references. |
+| `scene_patch` | Upsert partial objects/materials/lights and update `units`, `max_tris`, or `camera`. `remove_objects`, `remove_materials`, and `remove_lights` accept name arrays. Unspecified fields are preserved. |
+| `scene_diff` | Compare the current scene with `scene`/`other`, or compare explicit `before` and `after` documents. Returns stable added/removed/changed name lists. |
+| `auto_layout` | `grid` (AABB spacing, automatic columns when `columns:0`), `align` (`x`/`y`/`z`, `min`/`center`/`max`, optional `at`), and `snap_to_ground`. Optional `objects` selects root nodes; default is every root node in insertion order. |
+| `undo` / `redo` | Restore exact prior scene bytes. New mutations clear the redo branch. |
+| `history` | Return current undo/redo counts. |
+
+Undo/redo covers batch calls and existing `new`, `add`, `op`, `light`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 2`; legacy v1 documents without that field still load with empty material/light lists and the default camera. Future schema versions are rejected with a JSON error.
+
+Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials persist `metallic`, `roughness`, `emission`, and `alpha`; lights persist kind/position/direction/color/energy, and the scene persists its camera. Scene schema remains version 2: legacy scene and light records still load, and a missing light `shadows` field defaults to `true`.
+
+## Lighting, materials and anti-aliasing
+
+The first directional light in insertion order is active. If a scene has no directional light, rendering uses a backward-compatible default: direction `(-0.4,-0.8,-0.6)`, intensity `1.0`, white color, and shadows enabled. Other light kinds remain valid scene records but do not yet affect the software renderer.
+
+Set the active light through CLI or RPC:
+
+```powershell
+.\blender.exe light --name key --direction=-0.5,-1,-0.25 --intensity 1.7 --shadows on --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"light","params":{"name":"key","direction":[-0.5,-1,-0.25],"intensity":1.7,"shadows":true}}' | .\blender.exe serve --dir .
+```
+
+CLI and RPC `light` accept `intensity` or its `energy` alias. Light records in `create_scene` and `scene_patch` accept both names too. Directions must be finite and non-zero; intensity must be finite and non-negative. Invalid requests return a JSON error without changing the scene or history.
+
+`add` and `op <target> material` accept `--metallic`, `--roughness`, and `--emission`; the same fields are accepted by RPC `add`/`op`, object entries in `create_scene`/`scene_patch`, and named material records. Metallic and roughness are in `0..1`; emission is non-negative. Unspecified fields in a named-material patch are preserved. Legacy color-only edits on objects without a named material keep their original behavior.
+
+The CPU shader combines directional diffuse lighting, ambient/depth tint, Blinn specular highlights, and emission. Metallic reduces diffuse response and tints specular reflection with the base color; roughness changes highlight width and intensity; emission is self-lit and independent of light intensity and shadows. Truecolor base and light colors are supported. Emission does not add bloom, and persisted `alpha` is not yet rendered as transparency.
+
+Shadows are deterministic hard ray/triangle tests on the CPU, not soft shadow mapping. They are enabled by default and can be controlled per light with `shadows` and per render with `shadows`. Render supersampling accepts `ssaa: 1`, `2`, or `4` (CLI `--ssaa 1|2|4`), with default `2`; requested output dimensions never change. The renderer caps work at 33,554,432 samples and 2048×2048 output, returning a JSON error instead of crashing when a request exceeds those limits. Render responses report the active light, `ssaa`, and `shadows` values.
+
+```powershell
+.\blender.exe render --view iso --out look.png --width 512 --height 512 --ssaa 2 --shadows on --dir . --json
+'{"jsonrpc":"2.0","id":2,"method":"render","params":{"view":"iso","out":"look.png","width":512,"height":512,"ssaa":2,"shadows":true}}' | .\blender.exe serve --dir .
+```
+
+## Capsule, lathe and boolean geometry
+
+`capsule` and `lathe` work through CLI `add`, RPC `add`, and object entries in `create_scene`/`scene_patch`.
+
+```powershell
+.\blender.exe add capsule --name cap --radius 0.65 --height 1.4 --segments 24 --rings 6 --dir . --json
+.\blender.exe add lathe --name vase --profile "0,0;0.8,0;1,0.4;0.75,1.2;0,2" --segments 32 --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"add","params":{"kind":"lathe","name":"vase","profile":[[0,0],[0.8,0],[1,0.4],[0.75,1.2],[0,2]],"segments":32}}' | .\blender.exe serve --dir .
+```
+
+Capsule `height` is the cylindrical midsection length, so total height is `height + 2*radius`; `rings` is the latitude-band count per hemisphere. It has analytic normals and exact counts: `vertices = 2 + 2*segments*rings`, `triangles = 4*segments*rings`. The default is 24 segments and 6 rings per hemisphere.
+
+Lathe profiles contain at least two `[radius,y]` points, with no identical consecutive pair. Every value must be finite, every radius must be `>= 0`, and at least one radius must be positive. CLI uses `profile=r,y;r,y;...`; RPC accepts an array such as `[[0,0],[1,0],[1,2],[0,2]]`. Axis points become single shared pole vertices. A profile that starts and ends on the axis produces a closed solid; otherwise `inspect` reports the actual open `boundary_edges`, `watertight: false`, and `manifold: false` instead of hiding the boundary.
+
+Boolean operations replace only the target mesh and preserve its name, parent, transform, named material and material id. The other object is transformed into target-local space and remains in the scene. Each successful operation is one undoable history mutation.
+
+```powershell
+.\blender.exe add cube --name left --size 2 --dir . --json
+.\blender.exe add cube --name right --size 2 --pos 0.5,0,0 --dir . --json
+.\blender.exe op left boolean mode=union with=right resolution=12 --dir . --json
+'{"jsonrpc":"2.0","id":2,"method":"op","params":{"target":"left","op":"boolean","mode":"difference","with":"right","resolution":12}}' | .\blender.exe serve --dir .
+```
+
+`mode` accepts `union`, `difference`, or `intersection`; `resolution` defaults to 16 and is clamped to 4..128 by the voxel remesher. Cell count, output triangles and total scene triangles are budget-checked. Unknown modes, missing operands, using the same object twice, invalid resolutions and over-budget requests return clean JSON errors without changing scene or history. `inspect` computes watertight/oriented/manifold flags and boundary counts from the resulting mesh.
+
+## File formats
+
+### OBJ import
+
+`import` reads a Wavefront OBJ and adds one object in a single undoable mutation. CLI accepts a positional path or `--file`; RPC accepts `path` (or `file`) and an optional `name`. The default object name is the file basename without its extension. Input and output paths follow the existing process-working-directory convention; `--dir` selects the scene directory.
+
+```powershell
+.\blender.exe import quad.obj --name quad --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"import","params":{"path":"quad.obj","name":"quad"}}' | .\blender.exe serve --dir .
+```
+
+The parser supports `v`, `vt`, `vn` and `f`, including `v/vt/vn`, `v//vn`, polygon fan triangulation, inline comments and positive or negative indices. Distinct `(position, texture, normal)` tuples are welded in first-use order so independent OBJ indices are preserved. Missing UVs default to zero and missing normals are computed; supplied normals are preserved and normalized. Missing files, invalid UTF-8, malformed records, bad indices and degenerate faces return clean JSON errors without changing scene or history.
+
+### glTF, PLY and STL export
+
+`export --format gltf` writes deterministic glTF 2.0 JSON with one embedded base64 buffer. Positions and normals are little-endian float32, indices are little-endian uint32, and accessors include position bounds. Geometry is flattened into world space in node order, and each primitive references a material `baseColorFactor` resolved from the node's named or legacy material. Empty geometry nodes are skipped. No external `.bin` file or network access is needed.
+
+`export --format ply` writes deterministic ASCII PLY with `vertex` and `face` elements, world-space positions and cumulative face indices across nodes.
+
+```powershell
+.\blender.exe export --out scene.gltf --dir . --json
+.\blender.exe export --out scene.ply --dir . --json
+.\blender.exe export --out forced.obj --format ply --dir . --json
+'{"jsonrpc":"2.0","id":2,"method":"export","params":{"out":"scene.gltf","format":"gltf"}}' | .\blender.exe serve --dir .
+```
+
+An explicit `--format` (`obj`, `gltf`, `ply` or `stl`) always wins, even when it conflicts with the output extension. Without it, `.gltf`, `.ply` and `.stl` select those formats case-insensitively; `.obj`, unknown extensions and missing extensions default to OBJ for backward compatibility. Export responses include the resolved `format`. Repeating an export from the same scene produces byte-identical OBJ, glTF, PLY and STL files.
+
+Animation kernel (`animation.blood`): `sample_keyframes(keys, frame, easing)` samples a keyframe track deterministically — end keys hold outside the track, progress between keys passes through `linear`, `ease_in`, `ease_out`, `ease_in_out` or `smoothstep`, and unknown easings or empty tracks return `.None` instead of guessing. Playback loop modes (`once` clamp, `loop` wrap with period last-first, `pingpong` reflect) map any absolute frame into the track via `looped_frame` / `sample_keyframes_looped`; unknown modes are `.None` too. Pure functions only: no clock or randomness, so any frame renders byte-identically on repeat. (Group E will persist tracks in scene.json and expose CLI/RPC keyframe commands on top of this kernel.)
+
 ## Verbs
 
 | Verb | Purpose |
 |---|---|
 | `new` | Create an empty scene |
-| `add <kind>` | Add a `cube`, `sphere`, `cylinder` or `plane` |
-| `op <target> <op>` | `transform`, `extrude`, `subdivide` or `bevel` an existing object |
+| `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe` or `torus` (torus takes `--major-radius`/`--minor-radius`, `--segments`, `--rings`), with optional TRS, truecolor, metallic, roughness and emission |
+| `op <target> <op>` | `transform`, `extrude`, `subdivide`, `bevel`, `material`, `color` or `boolean`; `material` accepts PBR options and `boolean` accepts `mode`, `with`, `resolution` |
+| `import <file.obj>` | Import OBJ positions, UVs, normals and polygon faces as one undoable object addition |
+| `light` | Set directional light name, direction, intensity, truecolor and shadows |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
-| `render` | Software-render a view (`front`, `side`, `top`, `iso`) to PNG (`--view`, `--out`, `--width`, `--height`; default 512×512) |
-| `export` | Write a Wavefront OBJ file |
+| `render` | Software-render a view (`front`, `side`, `top`, `iso`) to PNG (`--view`, `--out`, `--width`, `--height`, `--ssaa`, `--shadows`; default 512×512, SSAA 2) |
+| `export` | Write deterministic OBJ, embedded-buffer glTF 2.0, ASCII PLY or ASCII STL; explicit `--format` wins, then extension |
 | `serve` | JSON-RPC over stdin/stdout |
 
 Global options: `--json`, `--dir DIR`, `--max-tris N`. Operation parameters may be written as bare `key=value`, e.g. `op cube1 transform pos=1,0,0`.
@@ -102,7 +221,7 @@ Under `--json`, every verb prints one envelope, including on failure:
 
 Exit codes: `0` success, `1` operational failure, `2` usage error.
 
-Scene state persists at `<dir>/scene.json`, so separate invocations share a scene. Snapshots are stored under `<dir>/.snapshots/`.
+Scene state persists at `<dir>/scene.json`, so separate invocations share a scene. Snapshots are stored under `<dir>/.snapshots/`; undo/redo history is stored separately at `<dir>/.history.json`.
 
 ## Side-pane Studio UI (MCP App)
 
@@ -125,9 +244,27 @@ npm run build   # writes self-contained dist/viewport.html
 
 Register `mcp-app/server.mjs` in a plugin's `mcp_config.json` (with `BLOOD_BLENDER_BIN` and `BLOOD_BLENDER_DIR` pointing at your `blender.exe` and workspace directory), then open **Blood Blender** from the side pane **+** menu or ask your agent to call `open_viewport`.
 
+## Group A render
+
+![Deterministic grid layout with truecolor cube, cone, pyramid and sphere](artifacts/group-a-grid.png)
+
+This 512×512 render was produced headlessly with three RPC calls: `create_scene`, `auto_layout`, and `render`. Repeating the same requests produces byte-identical scene JSON, history, and PNG output.
+
+## Group B render
+
+![Directional shadows, metallic and rough materials, smooth specular highlights and an emissive pyramid](artifacts/group-b-lighting.png)
+
+This 512×512 SSAA 2 render uses one `create_scene` call followed by two `render` calls (shadows on and off). It contains five objects, five materials, one directional light, and 1,078 triangles. The lighting PNG SHA-256 is `1ae240928a2e79c6b4800a42f9bed68b06b1a3253af498a3d4c164f7d63d0a89`; the shadows-off comparison is `3586dc8c94da43cb5b5ab284dbb0f0554190c03b198db6a218c843464fff632d`. Two fresh runs produced byte-identical responses, scene JSON, history, and both PNG files.
+
+## Group C render
+
+![Capsule, closed lathe and deterministic voxel boolean union](artifacts/group-c-geometry.png)
+
+This 512×512 SSAA 2 render uses `create_scene`, one boolean `op`, a `scene_patch` that removes the original operand, and `render`. The final scene has four objects and 2,234 triangles: capsule 576, lathe 256, boolean union 1,400, and ground 2. Capsule, lathe and boolean results all inspect as watertight and manifold with zero boundary edges. PNG SHA-256 is `d06510e0b365e6cca3417df0855a3bb0db6cf2b367e50e833b1765d7093644ea`. Two fresh runs produced byte-identical responses, scene JSON, history, and PNG.
+
 ## Known limitations
 
-- Voxel booleans (`boolean.apply` in the library) remesh at a chosen resolution. They are watertight and deterministic but not an exact B-rep. They are not exposed as a CLI `op`.
+- Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.
-- `blood lint` still reports `silent_catch` and `unwired_export` warnings; there are no lint errors.
+- `blood lint` still reports 36 pre-existing `silent_catch` / `empty_catch_swallow` / `unwired_export` warnings and `large_copy_struct` advice. Group D adds no new findings and resolves one existing `run_export` `silent_catch` warning; Group C resolved one `boolean.apply` warning and Group A removed four existing `silent_catch` warnings.

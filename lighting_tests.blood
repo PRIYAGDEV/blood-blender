@@ -1,0 +1,80 @@
+namespace blender
+
+test "lighting default directional light preserves legacy direction and intensity" {
+    let s = Scene.new(100)
+    let light = active_directional_light(s)
+    let actual = light_vector(light)
+    let expected = Vec3 { x: 0.4, y: 0.8, z: 0.6 }.normalized()
+    assert approx(actual.x, expected.x, 0.000000001)
+    assert approx(actual.y, expected.y, 0.000000001)
+    assert approx(actual.z, expected.z, 0.000000001)
+    assert approx(light.energy, 1.0, 0.000000001)
+    assert light.shadows
+}
+
+test "lighting set directional updates first light and round trips shadows" {
+    let s = Scene.new(100)
+    s.add_light(Light {
+        name: "key"
+        kind: "directional"
+        pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        direction: Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+        color: "#ffffff"
+        energy: 1.0
+        shadows: true
+    })?
+    set_directional_light(mut s, .None, Vec3 { x: 0.0, y: -2.0, z: 0.0 }, 2.5, "#ff0000", false)?
+    assert s.lights.len() == 1
+    assert s.lights[0].name == "key"
+    assert approx(s.lights[0].direction.y, -1.0, 0.000000001)
+    assert approx(s.lights[0].energy, 2.5, 0.000000001)
+    assert s.lights[0].color == "#ff0000"
+    assert !s.lights[0].shadows
+    let restored = scene_from_json(scene_to_json(s))?
+    assert !restored.lights[0].shadows
+    assert approx(restored.lights[0].energy, 2.5, 0.000000001)
+}
+
+test "lighting legacy light JSON without shadows defaults to enabled" {
+    let text = r##"{"schema_version":2,"max_tris":100,"units":"m","nodes":[],"lights":[{"name":"old","kind":"directional","pos":{"x":0,"y":0,"z":0},"direction":{"x":0,"y":-1,"z":0},"color":"#ffffff","energy":1}]}"##
+    let s = scene_from_json(text)?
+    assert s.lights.len() == 1
+    assert s.lights[0].shadows
+}
+
+test "lighting rejects invalid direction intensity and color" {
+    let s = Scene.new(100)
+    let direction: Option<()> = try { set_directional_light(mut s, .None, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 1.0, "#ffffff", true)? }
+    assert direction.is_none()
+    let intensity: Option<()> = try { set_directional_light(mut s, .None, Vec3 { x: 0.0, y: -1.0, z: 0.0 }, -1.0, "#ffffff", true)? }
+    assert intensity.is_none()
+    let color: Option<()> = try { set_directional_light(mut s, .None, Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 1.0, "bad", true)? }
+    assert color.is_none()
+}
+
+test "lighting deterministic ray test detects occluder and clear ray" {
+    let triangles = Vec.new<ShadowTriangle>()
+    let _ = triangles.push(move ShadowTriangle {
+        a: Vec3 { x: -1.0, y: 1.0, z: -1.0 }
+        b: Vec3 { x: 1.0, y: 1.0, z: -1.0 }
+        c: Vec3 { x: 0.0, y: 1.0, z: 1.0 }
+    })
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    assert shadow_test(triangles, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, up, up)
+    assert !shadow_test(triangles, Vec3 { x: 0.0, y: 2.0, z: 0.0 }, up, up)
+    assert !shadow_test(triangles, Vec3 { x: 3.0, y: 0.0, z: 3.0 }, up, up)
+    assert shadow_test(triangles, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, up, up) == shadow_test(triangles, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, up, up)
+}
+
+test "lighting shadow triangle build preserves scene triangle order and count" {
+    let s = Scene.new(100)
+    s.add(Node { name: "cube", parent: .None, transform: default_transform(), mesh: cube(2.0)? })?
+    let triangles = build_shadow_triangles(s)?
+    assert triangles.len() == 12
+    let again = build_shadow_triangles(s)?
+    for i in 0..triangles.len() {
+        assert triangles[i].a.x == again[i].a.x
+        assert triangles[i].a.y == again[i].a.y
+        assert triangles[i].a.z == again[i].a.z
+    }
+}

@@ -1,0 +1,74 @@
+namespace blender
+
+fn shading_test_light(direction: Vec3, energy: f64) -> Light {
+    Light {
+        name: "test"
+        kind: "directional"
+        pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        direction
+        color: "#ffffff"
+        energy
+        shadows: true
+    }
+}
+
+fn shading_test_material(metallic: f64, roughness: f64, emission: f64) -> ResolvedMaterial {
+    ResolvedMaterial {
+        base: Vec3 { x: 0.4, y: 0.4, z: 0.4 }
+        metallic
+        roughness
+        emission
+    }
+}
+
+test "shading diffuse follows directional light and intensity" {
+    let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let view = normal
+    let material = shading_test_material(0.0, 1.0, 0.0)
+    let bright = shade_surface(normal, view, 1.0, shading_test_light(Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 2.0), material, false)
+    let dim = shade_surface(normal, view, 1.0, shading_test_light(Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 0.5), material, false)
+    let dark = shade_surface(normal, view, 1.0, shading_test_light(Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 0.0), material, false)
+    let away = shade_surface(normal, view, 1.0, shading_test_light(Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 2.0), material, false)
+    assert bright.0 > dim.0
+    assert dim.0 > dark.0
+    assert bright.0 > away.0
+}
+
+test "shading emission is self lit and independent of shadows" {
+    let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let light = shading_test_light(Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 0.0)
+    let emissive = shading_test_material(0.0, 0.5, 2.0)
+    let plain = shading_test_material(0.0, 0.5, 0.0)
+    let lit = shade_surface(normal, normal, 1.0, light, emissive, false)
+    let shadowed = shade_surface(normal, normal, 1.0, light, emissive, true)
+    let dark = shade_surface(normal, normal, 1.0, light, plain, false)
+    assert lit == shadowed
+    assert lit.0 > dark.0
+    assert lit.1 > dark.1
+    assert lit.2 > dark.2
+}
+
+test "shading roughness changes highlight intensity and shape" {
+    let light = shading_test_light(Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 1.0)
+    let view = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let smooth = shading_test_material(0.5, 0.1, 0.0)
+    let rough = shading_test_material(0.5, 0.9, 0.0)
+    let smooth_peak = shade_surface(view, view, 1.0, light, smooth, false)
+    let rough_peak = shade_surface(view, view, 1.0, light, rough, false)
+    assert smooth_peak.0 > rough_peak.0
+    let off_normal = Vec3 { x: 1.0, y: 1.0, z: 0.0 }.normalized()
+    let smooth_off = shade_surface(off_normal, view, 1.0, light, smooth, false)
+    let rough_off = shade_surface(off_normal, view, 1.0, light, rough, false)
+    assert rough_off.0 > smooth_off.0
+}
+
+test "shading metallic increases specular response deterministically" {
+    let normal = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let light = shading_test_light(Vec3 { x: 0.0, y: -1.0, z: 0.0 }, 1.0)
+    let plain = shading_test_material(0.0, 0.2, 0.0)
+    let metal = shading_test_material(1.0, 0.2, 0.0)
+    let plain_pixel = shade_surface(normal, normal, 1.0, light, plain, false)
+    let metal_pixel = shade_surface(normal, normal, 1.0, light, metal, false)
+    assert metal_pixel.0 > plain_pixel.0
+    assert metal_pixel == shade_surface(normal, normal, 1.0, light, metal, false)
+}

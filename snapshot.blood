@@ -41,13 +41,47 @@ struct SnapshotNode {
     parent: Option<str>
     transform: SnapshotTransform
     mesh: SnapshotMesh
+    material: Option<str> = .None
+}
+
+@derive(std.Json)
+struct SnapshotMaterial {
+    name: str
+    base_color: str
+    metallic: f64
+    roughness: f64
+    emission: f64
+    alpha: f64
+}
+
+@derive(std.Json)
+struct SnapshotLight {
+    name: str
+    kind: str
+    pos: SnapshotVec3
+    direction: SnapshotVec3
+    color: str
+    energy: f64
+    shadows: bool = true
+}
+
+@derive(std.Json)
+struct SnapshotCamera {
+    pos: SnapshotVec3
+    target: SnapshotVec3
+    up: SnapshotVec3
+    fov_deg: f64
 }
 
 @derive(std.Json)
 struct SnapshotDocument {
+    schema_version: u64 = 1
     max_tris: u64
     units: str
     nodes: Vec<SnapshotNode>
+    materials: Vec<SnapshotMaterial> = []
+    lights: Vec<SnapshotLight> = []
+    camera: Option<SnapshotCamera> = .None
 }
 
 fn malformed_snapshot() -> SceneError {
@@ -115,31 +149,110 @@ fn push_json_transform(move out: str, t: Transform) -> str {
     out
 }
 
+fn push_json_material(move out: str, m: Material) -> str {
+    out.push("{\"name\":")
+    push_json_string(mut out, m.name)
+    out.push(",\"base_color\":")
+    push_json_string(mut out, m.base_color)
+    let metallic = format_f64(m.metallic)
+    let roughness = format_f64(m.roughness)
+    let emission = format_f64(m.emission)
+    let alpha = format_f64(m.alpha)
+    out.push(",\"metallic\":$metallic,\"roughness\":$roughness,\"emission\":$emission,\"alpha\":$alpha}")
+    out
+}
+
+pub fn material_to_json(m: Material) -> str {
+    push_json_material("", m)
+}
+
+fn push_json_light(move out: str, light: Light) -> str {
+    out.push("{\"name\":")
+    push_json_string(mut out, light.name)
+    out.push(",\"kind\":")
+    push_json_string(mut out, light.kind)
+    out.push(",\"pos\":")
+    push_json_vec3(mut out, light.pos)
+    out.push(",\"direction\":")
+    push_json_vec3(mut out, light.direction)
+    out.push(",\"color\":")
+    push_json_string(mut out, light.color)
+    let energy = format_f64(light.energy)
+    out.push(",\"energy\":$energy,\"shadows\":")
+    out.push(inspect_bool(light.shadows))
+    out.push("}")
+    out
+}
+
+pub fn light_to_json(light: Light) -> str {
+    push_json_light("", light)
+}
+
+pub fn camera_to_json(camera: SceneCamera) -> str {
+    let out = "{\"pos\":"
+    push_json_vec3(mut out, camera.pos)
+    out.push(",\"target\":")
+    push_json_vec3(mut out, camera.target)
+    out.push(",\"up\":")
+    push_json_vec3(mut out, camera.up)
+    let fov = format_f64(camera.fov_deg)
+    out.push(",\"fov_deg\":$fov}")
+    out
+}
+
+pub fn node_to_json(node: Node) -> str {
+    let out = "{\"name\":"
+    push_json_string(mut out, node.name)
+    out.push(",\"parent\":")
+    if node.parent is .Some(parent) {
+        push_json_string(mut out, parent)
+    } else {
+        out.push("null")
+    }
+    if node.material is .Some(material) {
+        out.push(",\"material\":")
+        push_json_string(mut out, material)
+    } else {
+        out.push(",\"material\":null")
+    }
+    out.push(",\"transform\":")
+    let out = push_json_transform(move out, node.transform)
+    out.push(",\"mesh\":")
+    let out = push_json_mesh(move out, node.mesh)
+    out.push("}")
+    out
+}
+
 /// Encode a complete scene as compact JSON. Nodes, vertices and triangles keep
 /// insertion order; all floating-point values use the shared six-place format.
 pub fn scene_to_json(s: Scene) -> str {
-    let out = "{\"max_tris\":"
+    let out = "{\"schema_version\":"
+    let schema_version = s.schema_version
     let max_tris = s.max_tris
-    out.push("$max_tris,\"units\":")
+    out.push("$schema_version,\"max_tris\":$max_tris,\"units\":")
     push_json_string(mut out, s.units)
+    out.push(",\"materials\":[")
+    for i in 0..s.materials.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(material_to_json(s.materials[i]))
+    }
+    out.push("],\"lights\":[")
+    for i in 0..s.lights.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(light_to_json(s.lights[i]))
+    }
+    out.push("],\"camera\":")
+    out.push(camera_to_json(s.camera))
     out.push(",\"nodes\":[")
     for i in 0..s.nodes.len() {
         if i > 0 {
             out.push(",")
         }
-        out.push("{\"name\":")
-        push_json_string(mut out, s.nodes[i].name)
-        out.push(",\"parent\":")
-        if s.nodes[i].parent is .Some(parent) {
-            push_json_string(mut out, parent)
-        } else {
-            out.push("null")
-        }
-        out.push(",\"transform\":")
-        out = push_json_transform(move out, s.nodes[i].transform)
-        out.push(",\"mesh\":")
-        out = push_json_mesh(move out, s.nodes[i].mesh)
-        out.push("}")
+        out.push(node_to_json(s.nodes[i]))
     }
     out.push("]}")
     out
@@ -178,6 +291,39 @@ fn snapshot_node_from_json(move n: SnapshotNode) -> Node {
         parent: n.parent
         transform
         mesh: snapshot_mesh_from_json(n.mesh)
+        material: n.material
+    }
+}
+
+fn snapshot_material_from_json(move m: SnapshotMaterial) -> Material {
+    Material {
+        name: m.name
+        base_color: m.base_color
+        metallic: m.metallic
+        roughness: m.roughness
+        emission: m.emission
+        alpha: m.alpha
+    }
+}
+
+fn snapshot_light_from_json(move light: SnapshotLight) -> Light {
+    Light {
+        name: light.name
+        kind: light.kind
+        pos: snapshot_vec(light.pos)
+        direction: snapshot_vec(light.direction)
+        color: light.color
+        energy: light.energy
+        shadows: light.shadows
+    }
+}
+
+fn snapshot_camera_from_json(camera: SnapshotCamera) -> SceneCamera {
+    SceneCamera {
+        pos: snapshot_vec(camera.pos)
+        target: snapshot_vec(camera.target)
+        up: snapshot_vec(camera.up)
+        fov_deg: camera.fov_deg
     }
 }
 
@@ -185,8 +331,20 @@ fn snapshot_node_from_json(move n: SnapshotNode) -> Node {
 /// SceneError rather than leaking the standard library's distinct error types.
 pub fn scene_from_json(text: str) -> Scene fails { SceneError } {
     let doc = std.json.decode<SnapshotDocument>(text) catch { _ => fail malformed_snapshot() }
+    if doc.schema_version > SCENE_SCHEMA_VERSION {
+        fail .UnsupportedSchema { version: doc.schema_version }
+    }
     let s = Scene.new(doc.max_tris)
     s.units = doc.units
+    if doc.camera is .Some(camera) {
+        s.camera = snapshot_camera_from_json(camera)
+    }
+    for material in move doc.materials {
+        s.add_material(snapshot_material_from_json(material))?
+    }
+    for light in move doc.lights {
+        s.add_light(snapshot_light_from_json(light))?
+    }
     for node in move doc.nodes {
         s.add(snapshot_node_from_json(node))?
     }

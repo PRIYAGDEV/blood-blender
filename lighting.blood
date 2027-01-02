@@ -1,0 +1,187 @@
+namespace blender
+
+@derive(Show) pub enum LightError {
+    Invalid { message: str },
+}
+
+pub struct ShadowTriangle {
+    pub a: Vec3
+    pub b: Vec3
+    pub c: Vec3
+}
+
+fn light_invalid(message: str) -> LightError {
+    LightError.Invalid { message: message.clone() }
+}
+
+pub fn default_directional_light() -> Light {
+    Light {
+        name: "default"
+        kind: "directional"
+        pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        direction: Vec3 { x: -0.4, y: -0.8, z: -0.6 }
+        color: "#ffffff"
+        energy: 1.0
+        shadows: true
+    }
+}
+
+pub fn active_directional_light(s: Scene) -> Light {
+    for i in 0..s.lights.len() {
+        if s.lights[i].kind == "directional" {
+            return s.lights[i].clone()
+        }
+    }
+    default_directional_light()
+}
+
+pub fn light_vector(light: Light) -> Vec3 {
+    if light.direction.length() == 0.0 {
+        return default_directional_light().direction.scale(-1.0).normalized()
+    }
+    light.direction.scale(-1.0).normalized()
+}
+
+pub fn light_color_vec(light: Light) -> Vec3 {
+    color_to_vec3(light.color) catch {
+        MaterialError.Invalid { .. } => Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    }
+}
+
+pub fn light_state_json(light: Light) -> str {
+    let name = json_escape(light.name)
+    let x = format_f64(light.direction.x)
+    let y = format_f64(light.direction.y)
+    let z = format_f64(light.direction.z)
+    let intensity = format_f64(light.energy)
+    let shadows = inspect_bool(light.shadows)
+    "{\"name\":\"$name\",\"direction\":[$x,$y,$z],\"intensity\":$intensity,\"shadows\":$shadows}"
+}
+
+fn validate_light_color(raw: str) -> () fails { LightError } {
+    let _ = color_to_id(raw) catch {
+        MaterialError.Invalid { message } => fail light_invalid(message),
+    }
+}
+
+fn first_directional_index(s: Scene) -> Option<u64> {
+    for i in 0..s.lights.len() {
+        if s.lights[i].kind == "directional" {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn set_directional_light(mut s: Scene, name: Option<str>, direction: Vec3, intensity: f64, color: str, shadows: bool) -> () fails { LightError, SceneError } {
+    if !direction.is_finite() || direction.length() == 0.0 {
+        fail light_invalid("light direction must be finite and non-zero")
+    }
+    if !std.f64.is_finite(intensity) || intensity < 0.0 {
+        fail light_invalid("light intensity must be finite and non-negative")
+    }
+    validate_light_color(color)?
+    if name is .Some(value) && value.is_empty() {
+        fail light_invalid("light name must not be empty")
+    }
+    let existing = if name is .Some(value) {
+        s.find_light(value)
+    } else {
+        let first = first_directional_index(s)
+        if first is .Some(_) { first } else { s.find_light("sun") }
+    }
+    if existing is .Some(index) {
+        return set_existing_light(mut s, index, direction, intensity, color, shadows)?
+    }
+    let light_name = name ?? "sun"
+    let light = Light {
+        name: light_name.clone()
+        kind: "directional"
+        pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        direction: direction.normalized()
+        color: color.clone()
+        energy: intensity
+        shadows
+    }
+    s.add_light(light)?
+}
+
+fn set_existing_light(mut s: Scene, index: u64, direction: Vec3, intensity: f64, color: str, shadows: bool) -> () fails { LightError } {
+    if index >= s.lights.len() {
+        fail light_invalid("light index is out of range")
+    }
+    s.lights[index].kind = "directional"
+    s.lights[index].direction = direction.normalized()
+    s.lights[index].energy = intensity
+    s.lights[index].color = color.clone()
+    s.lights[index].shadows = shadows
+}
+
+pub fn build_shadow_triangles(s: Scene) -> Vec<ShadowTriangle> fails { MeshError } {
+    let triangles = Vec.new<ShadowTriangle>()
+    for node_index in 0..s.nodes.len() {
+        let mesh = s.nodes[node_index].mesh
+        mesh.validate_topology()?
+        let name = s.nodes[node_index].name.clone()
+        let world = s.world_transform(name) catch {
+            _ => fail MeshError.NonFiniteVertex { at: node_index }
+        }
+        let positions = Vec.with_capacity<Vec3>(mesh.positions.len())
+        for i in 0..mesh.positions.len() {
+            let point = world.transform_point(mesh.positions[i])
+            if !point.is_finite() {
+                fail MeshError.NonFiniteVertex { at: i }
+            }
+            let _ = positions.push(move point)
+        }
+        for i in 0..mesh.triangles.len() {
+            let triangle = mesh.triangles[i]
+            let _ = triangles.push(move ShadowTriangle {
+                a: positions[triangle.a.to_u64()]
+                b: positions[triangle.b.to_u64()]
+                c: positions[triangle.c.to_u64()]
+            })
+        }
+    }
+    triangles
+}
+
+fn ray_triangle_distance(origin: Vec3, direction: Vec3, triangle: ShadowTriangle) -> Option<f64> {
+    let edge1 = triangle.b.sub(triangle.a)
+    let edge2 = triangle.c.sub(triangle.a)
+    let p = direction.cross(edge2)
+    let determinant = edge1.dot(p)
+    if std.f64.abs(determinant) < 0.0000000001 {
+        return .None
+    }
+    let inverse = 1.0 / determinant
+    let offset = origin.sub(triangle.a)
+    let u = offset.dot(p) * inverse
+    if u < 0.0 || u > 1.0 {
+        return .None
+    }
+    let q = offset.cross(edge1)
+    let v = direction.dot(q) * inverse
+    if v < 0.0 || u + v > 1.0 {
+        return .None
+    }
+    let distance = edge2.dot(q) * inverse
+    if distance > 0.00001 {
+        return .Some(distance)
+    }
+    .None
+}
+
+pub fn shadow_test(triangles: Vec<ShadowTriangle>, origin: Vec3, normal: Vec3, direction: Vec3) -> bool {
+    if direction.length() == 0.0 {
+        return false
+    }
+    let ray = direction.normalized()
+    let start = origin.add(normal.normalized().scale(0.0005))
+    for i in 0..triangles.len() {
+        if ray_triangle_distance(start, ray, triangles[i]) is .Some(_) {
+            return true
+        }
+    }
+    false
+}

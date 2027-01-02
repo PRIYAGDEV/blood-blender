@@ -10,6 +10,10 @@ fn args_of(items: [str]) -> Vec<str> {
     out
 }
 
+fn cli_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
 test "bare operation parameters are options not positionals" {
     let cli = parse_args(args_of(["op", "cube1", "transform", "pos=1,0,0", "levels=2", "--json"]))
     assert cli.positional.len() == 3
@@ -61,4 +65,167 @@ test "scene report includes aabb and overlap warnings" {
     let cube_box = s.world_aabb("cube1")?
     assert approx(cube_box.min.x, 0.0, 0.000000001)
     assert approx(cube_box.max.x, 2.0, 0.000000001)
+}
+
+test "truecolor option parsing accepts hex and numeric material ids" {
+    let o = Options.new()
+    let _ = o.keys.push(move "color")
+    let _ = o.values.push(move "#12aBcF")
+    assert parse_material_color(o) == 16777216u32 + 1223631u32
+    let numeric = Options.new()
+    let _ = numeric.keys.push(move "material_id")
+    let _ = numeric.values.push(move "42")
+    assert parse_material_color(numeric) == 42u32
+    let malformed = Options.new()
+    let _ = malformed.keys.push(move "color")
+    let _ = malformed.values.push(move "not-a-color")
+    assert parse_material_color(malformed) == 0u32
+}
+
+test "scene and render outputs create missing parent directories" {
+    provide { std.sys.MemFs } {
+        let s = Scene.new(1000)
+        save_scene("nested/deeper", s)?
+        assert std.sys.Fs.exists("nested/deeper/scene.json")?
+        make_parent_dirs("nested/deeper/renders/iso.png")?
+        std.sys.write_text("nested/deeper/renders/iso.png", "ok")?
+        assert std.sys.Fs.read_text("nested/deeper/renders/iso.png")? == "ok"
+        let created = handle_line(cli_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"c\",\"kind\":\"cube\"}]}"), "rpc/nested", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let rendered = handle_line(cli_test_rpc("2", "render", "{\"view\":\"iso\",\"out\":\"rpc/nested/images/iso.png\",\"width\":32,\"height\":32}"), "rpc/nested", DEFAULT_MAX_TRIS)
+        assert rendered.contains("\"ok\":true")
+        let png = std.sys.Fs.read("rpc/nested/images/iso.png")?
+        assert png.len() > 8
+        assert png[0] == 137u8
+        assert png[1] == 80u8
+    }
+}
+
+test "group-b CLI render and light option parsers are strict" {
+    let o = Options.new()
+    let _ = o.keys.push(move "shadows")
+    let _ = o.values.push(move "off")
+    let _ = o.keys.push(move "ssaa")
+    let _ = o.values.push(move "4")
+    let options = cli_render_options(o) ?? {
+        assert false
+        default_render_options()
+    }
+    assert !options.shadows
+    assert options.ssaa == 4u32
+    let bad_ssaa = Options.new()
+    let _ = bad_ssaa.keys.push(move "ssaa")
+    let _ = bad_ssaa.values.push(move "3")
+    assert cli_render_options(bad_ssaa).is_none()
+    let bad_shadows = Options.new()
+    let _ = bad_shadows.keys.push(move "shadows")
+    let _ = bad_shadows.values.push(move "maybe")
+    assert cli_render_options(bad_shadows).is_none()
+    assert parse_vec3("1,2,nope").is_none()
+    let parsed = parse_vec3("1,2,3") ?? {
+        assert false
+        zero3()
+    }
+    assert approx(parsed.x, 1.0, 0.000000001)
+    assert approx(parsed.y, 2.0, 0.000000001)
+    assert approx(parsed.z, 3.0, 0.000000001)
+    let bad_intensity = Options.new()
+    let _ = bad_intensity.keys.push(move "intensity")
+    let _ = bad_intensity.values.push(move "loud")
+    assert cli_number_option(bad_intensity, "intensity", 1.0).is_none()
+}
+
+test "group-c CLI primitive options build capsule and lathe" {
+    let capsule_options = Options.new()
+    let _ = capsule_options.keys.push(move "radius")
+    let _ = capsule_options.values.push(move "0.75")
+    let _ = capsule_options.keys.push(move "height")
+    let _ = capsule_options.values.push(move "2")
+    let _ = capsule_options.keys.push(move "segments")
+    let _ = capsule_options.values.push(move "8")
+    let _ = capsule_options.keys.push(move "rings")
+    let _ = capsule_options.values.push(move "3")
+    let cap = make_primitive("capsule", capsule_options)?
+    assert cap.positions.len() == 50
+    assert cap.triangles.len() == 96
+    let lathe_options = Options.new()
+    let _ = lathe_options.keys.push(move "profile")
+    let _ = lathe_options.values.push(move "0,-1;1,-1;1,1;0,1")
+    let _ = lathe_options.keys.push(move "segments")
+    let _ = lathe_options.values.push(move "8")
+    let revolved = make_primitive("lathe", lathe_options)?
+    assert revolved.positions.len() == 18
+    assert revolved.triangles.len() == 32
+    assert watertight(revolved)
+    let parsed = parse_args(args_of(["add", "lathe", "--profile=0,-1;1,-1;1,1;0,1", "--segments", "8"]))
+    assert parsed.opts.get("profile") == .Some("0,-1;1,-1;1,1;0,1")
+    let invalid = Options.new()
+    let _ = invalid.keys.push(move "profile")
+    let _ = invalid.values.push(move "0,0;-1,1")
+    let rejected: Option<IndexedMesh> = try { make_primitive("lathe", invalid)? }
+    assert rejected.is_none()
+}
+
+test "group-c CLI boolean mode and resolution parsers are strict" {
+    assert parse_boolean_mode("union") is .Some(BoolOp.Union)
+    assert parse_boolean_mode("difference") is .Some(BoolOp.Diff)
+    assert parse_boolean_mode("intersection") is .Some(BoolOp.Intersection)
+    assert parse_boolean_mode("rotate").is_none()
+    let options = Options.new()
+    let _ = options.keys.push(move "resolution")
+    let _ = options.values.push(move "12")
+    assert boolean_resolution(options) == .Some(12u32)
+    let invalid = Options.new()
+    let _ = invalid.keys.push(move "resolution")
+    let _ = invalid.values.push(move "loud")
+    assert boolean_resolution(invalid).is_none()
+    let negative = Options.new()
+    let _ = negative.keys.push(move "resolution")
+    let _ = negative.values.push(move "-1")
+    assert boolean_resolution(negative).is_none()
+    assert boolean_resolution(Options.new()) == .Some(16u32)
+}
+
+fn option_of(key: str, value: str) -> Options {
+    let keys = Vec.new<str>()
+    let values = Vec.new<str>()
+    let _ = keys.push(move key.clone())
+    let _ = values.push(move value.clone())
+    Options { keys, values }
+}
+
+test "truecolor material parses hex with or without hash" {
+    assert parse_material_color(option_of("color", "#ff8000")) == 33521664u32
+    assert parse_material_color(option_of("color", "FF8000")) == 33521664u32
+    assert parse_material_color(option_of("color", "#000000")) == 16777216u32
+}
+
+test "malformed color falls back to zero and material_id passes through" {
+    assert parse_material_color(option_of("color", "#fff")) == 0u32
+    assert parse_material_color(option_of("color", "#gggggg")) == 0u32
+    assert parse_material_color(option_of("material_id", "7")) == 7u32
+    assert parse_material_color(Options.new()) == 0u32
+}
+
+test "make_primitive builds cone and pyramid with color" {
+    let cone_mesh = make_primitive("cone", option_of("color", "#00ff00"))?
+    assert cone_mesh.triangles.len() == 48
+    assert cone_mesh.material_id == 16777216u32 + 65280u32
+    let pyr = make_primitive("pyramid", Options.new())?
+    assert pyr.triangles.len() == 8
+    assert pyr.material_id == 0u32
+}
+
+test "material op recolours an existing object" {
+    let s = Scene.new(200000)
+    s.add(Node { name: "c", parent: .None, transform: Transform { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 } }, mesh: cube(2.0)? })?
+    let updated = apply_op(move s, "c", "color", option_of("color", "#0000ff"))?
+    assert updated.nodes[0].mesh.material_id == 16777216u32 + 255u32
+}
+
+test "make_primitive builds torus with defaults and color" {
+    let m = make_primitive("torus", option_of("color", "#ff8800"))?
+    assert m.positions.len() == 288
+    assert m.triangles.len() == 576
+    assert m.material_id == 16777216u32 + 16746496u32
 }

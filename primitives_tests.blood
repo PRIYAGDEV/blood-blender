@@ -582,3 +582,257 @@ test "cylinder stays valid at extreme sizes" {
     let huge = cylinder(1e6, 1e6, 64u32, true)?
     assert_valid(huge)
 }
+
+test "cone capped and uncapped counts topology and determinism" {
+    let capped = cone(1.0, 3.0, 8u32, true)?
+    check_channels(capped)
+    assert capped.positions.len() == 10
+    assert capped.triangles.len() == 16
+    assert_valid(capped)
+    assert watertight(capped)
+    assert manifold(capped)
+    let box = capped.aabb()
+    assert approx(box.min.y, -1.5, 0.000000001)
+    assert approx(box.max.y, 1.5, 0.000000001)
+    let uncapped = cone(1.0, 3.0, 8u32, false)?
+    assert uncapped.positions.len() == 9
+    assert uncapped.triangles.len() == 8
+    assert_valid(uncapped)
+    assert !watertight(uncapped)
+    assert mesh_hash_with_normals(capped) == mesh_hash_with_normals(cone(1.0, 3.0, 8u32, true)?)
+    assert mesh_hash_with_normals(capped) != mesh_hash_with_normals(uncapped)
+}
+
+test "pyramid has square base width size and valid closed topology" {
+    let p = pyramid(2.0, 3.0)?
+    check_channels(p)
+    assert p.positions.len() == 6
+    assert p.triangles.len() == 8
+    assert_valid(p)
+    assert watertight(p)
+    assert manifold(p)
+    let box = p.aabb()
+    assert approx(box.min.x, -1.0, 0.000000001)
+    assert approx(box.max.x, 1.0, 0.000000001)
+    assert approx(box.min.z, -1.0, 0.000000001)
+    assert approx(box.max.z, 1.0, 0.000000001)
+    assert approx(box.min.y, -1.5, 0.000000001)
+    assert approx(box.max.y, 1.5, 0.000000001)
+    assert mesh_hash_with_normals(p) == mesh_hash_with_normals(pyramid(2.0, 3.0)?)
+}
+
+test "cone and pyramid reject invalid dimensions and segment counts" {
+    let bad_radius: Option<IndexedMesh> = try { cone(0.0, 1.0, 8u32, true)? }
+    assert bad_radius.is_none()
+    let bad_height: Option<IndexedMesh> = try { cone(1.0, -1.0, 8u32, true)? }
+    assert bad_height.is_none()
+    let bad_segments: Option<IndexedMesh> = try { cone(1.0, 1.0, 2u32, true)? }
+    assert bad_segments.is_none()
+    let bad_pyramid: Option<IndexedMesh> = try { pyramid(0.0, 1.0)? }
+    assert bad_pyramid.is_none()
+}
+
+test "capsule has exact counts topology analytic normals and deterministic hashes" {
+    let m = capsule(0.75, 2.0, 8u32, 3u32)?
+    assert m.positions.len() == 50
+    assert m.triangles.len() == 96
+    assert m.uvs.len() == 50
+    assert m.normals.len() == 50
+    assert_valid(m)
+    check_channels(m)
+    let edges = check_watertight(m)
+    assert edges == 144
+    assert m.positions.len() + m.triangles.len() == edges + 2
+    assert watertight(m)
+    assert watertight_oriented(m)
+    assert manifold(m)
+    check_outward(m)
+    let box = m.aabb()
+    assert_approx("capsule min y", box.min.y, -1.75, 0.000000001)
+    assert_approx("capsule max y", box.max.y, 1.75, 0.000000001)
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        let expected = if p.y < -1.0 {
+            Vec3 { x: p.x, y: p.y + 1.0, z: p.z }.normalized()
+        } else if p.y > 1.0 {
+            Vec3 { x: p.x, y: p.y - 1.0, z: p.z }.normalized()
+        } else {
+            Vec3 { x: p.x, y: 0.0, z: p.z }.normalized()
+        }
+        assert m.normals[i].dot(expected) > 0.999999
+    }
+    let repeated = capsule(0.75, 2.0, 8u32, 3u32)?
+    assert mesh_hash_with_normals(m) == mesh_hash_with_normals(repeated)
+    for i in 0..m.positions.len() {
+        assert m.positions[i].x.to_bits() == repeated.positions[i].x.to_bits()
+        assert m.positions[i].y.to_bits() == repeated.positions[i].y.to_bits()
+        assert m.positions[i].z.to_bits() == repeated.positions[i].z.to_bits()
+    }
+}
+
+test "capsule rejects invalid dimensions and ring counts" {
+    let bad_radius: Option<IndexedMesh> = try { capsule(0.0, 1.0, 8u32, 3u32)? }
+    assert bad_radius.is_none()
+    let bad_height: Option<IndexedMesh> = try { capsule(1.0, -1.0, 8u32, 3u32)? }
+    assert bad_height.is_none()
+    let bad_segments: Option<IndexedMesh> = try { capsule(1.0, 1.0, 2u32, 3u32)? }
+    assert bad_segments.is_none()
+    let bad_rings: Option<IndexedMesh> = try { capsule(1.0, 1.0, 8u32, 0u32)? }
+    assert bad_rings.is_none()
+    let extreme: Option<IndexedMesh> = try { capsule(1.0, 1.0, 2147483648u32, 2147483648u32)? }
+    assert extreme.is_none()
+}
+
+test "lathe closed axis profile is watertight with exact Euler count" {
+    let profile = Vec.new<(f64, f64)>()
+    let _ = profile.push(move (0.0, -1.0))
+    let _ = profile.push(move (1.0, -1.0))
+    let _ = profile.push(move (1.0, 1.0))
+    let _ = profile.push(move (0.0, 1.0))
+    let m = lathe(profile, 8u32)?
+    assert m.positions.len() == 18
+    assert m.triangles.len() == 32
+    assert_valid(m)
+    check_channels(m)
+    let edges = check_watertight(m)
+    assert edges == 48
+    assert m.positions.len() + m.triangles.len() == edges + 2
+    assert watertight(m)
+    assert watertight_oriented(m)
+    assert manifold(m)
+    assert describe(m).boundary_edges == 0
+    assert point_inside(m, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    let repeated_profile = Vec.new<(f64, f64)>()
+    let _ = repeated_profile.push(move (0.0, -1.0))
+    let _ = repeated_profile.push(move (1.0, -1.0))
+    let _ = repeated_profile.push(move (1.0, 1.0))
+    let _ = repeated_profile.push(move (0.0, 1.0))
+    let repeated = lathe(repeated_profile, 8u32)?
+    assert mesh_hash_with_normals(m) == mesh_hash_with_normals(repeated)
+}
+
+test "lathe open and reversed profiles report honest topology" {
+    let open_profile = Vec.new<(f64, f64)>()
+    let _ = open_profile.push(move (1.0, -1.0))
+    let _ = open_profile.push(move (1.0, 1.0))
+    let open = lathe(open_profile, 8u32)?
+    assert open.positions.len() == 16
+    assert open.triangles.len() == 16
+    assert_valid(open)
+    check_channels(open)
+    assert boundary_edges(open) == 16
+    assert !watertight(open)
+    assert !manifold(open)
+    assert describe(open).boundary_edges == 16
+    let reverse_profile = Vec.new<(f64, f64)>()
+    let _ = reverse_profile.push(move (0.0, 1.0))
+    let _ = reverse_profile.push(move (1.0, 1.0))
+    let _ = reverse_profile.push(move (1.0, -1.0))
+    let _ = reverse_profile.push(move (0.0, -1.0))
+    let reversed = lathe(reverse_profile, 8u32)?
+    assert_valid(reversed)
+    let _ = check_watertight(reversed)
+    assert watertight_oriented(reversed)
+    assert point_inside(reversed, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+}
+
+test "lathe profile parser and validation reject malformed input" {
+    let parsed = parse_lathe_profile("0,-1;1,-1;1,1;0,1")?
+    assert parsed.len() == 4
+    assert approx(parsed[0].0, 0.0, 0.0)
+    assert approx(parsed[0].1, -1.0, 0.0)
+    assert approx(parsed[3].0, 0.0, 0.0)
+    assert approx(parsed[3].1, 1.0, 0.0)
+    let short: Option<Vec<(f64, f64)>> = try { parse_lathe_profile("1,0")? }
+    assert short.is_none()
+    let malformed: Option<Vec<(f64, f64)>> = try { parse_lathe_profile("0,0;nope")? }
+    assert malformed.is_none()
+    let negative = Vec.new<(f64, f64)>()
+    let _ = negative.push(move (-1.0, 0.0))
+    let _ = negative.push(move (1.0, 1.0))
+    let bad_negative: Option<IndexedMesh> = try { lathe(negative, 8u32)? }
+    assert bad_negative.is_none()
+    let nonfinite = Vec.new<(f64, f64)>()
+    let _ = nonfinite.push(move (std.f64.NAN, 0.0))
+    let _ = nonfinite.push(move (1.0, 1.0))
+    let bad_nonfinite: Option<IndexedMesh> = try { lathe(nonfinite, 8u32)? }
+    assert bad_nonfinite.is_none()
+    let axis = Vec.new<(f64, f64)>()
+    let _ = axis.push(move (0.0, 0.0))
+    let _ = axis.push(move (0.0, 1.0))
+    let bad_axis: Option<IndexedMesh> = try { lathe(axis, 8u32)? }
+    assert bad_axis.is_none()
+    let duplicate = Vec.new<(f64, f64)>()
+    let _ = duplicate.push(move (1.0, 0.0))
+    let _ = duplicate.push(move (1.0, 0.0))
+    let bad_duplicate: Option<IndexedMesh> = try { lathe(duplicate, 8u32)? }
+    assert bad_duplicate.is_none()
+    let valid = Vec.new<(f64, f64)>()
+    let _ = valid.push(move (1.0, 0.0))
+    let _ = valid.push(move (1.0, 1.0))
+    let bad_segments: Option<IndexedMesh> = try { lathe(valid, 2u32)? }
+    assert bad_segments.is_none()
+}
+
+test "cone is watertight with exact counts" {
+    let m = cone(1.0, 2.0, 12u32, true)?
+    assert m.positions.len() == 14
+    assert m.triangles.len() == 24
+    assert_valid(m)
+    check_channels(m)
+    let edges = check_watertight(m)
+    assert boundary_edges(m) == 0
+    assert (m.positions.len() + m.triangles.len()) == edges + 2
+    assert_approx("cone min y", aabb_min_y(m), -1.0, 0.000000001)
+    assert_approx("cone max y", aabb_max_y(m), 1.0, 0.000000001)
+}
+
+test "pyramid is watertight with exact counts" {
+    let m = pyramid(2.0, 3.0)?
+    assert m.positions.len() == 6
+    assert m.triangles.len() == 8
+    assert_valid(m)
+    check_channels(m)
+    let edges = check_watertight(m)
+    assert boundary_edges(m) == 0
+    assert (m.positions.len() + m.triangles.len()) == edges + 2
+    assert_approx("pyramid min y", aabb_min_y(m), -1.5, 0.000000001)
+    assert_approx("pyramid max y", aabb_max_y(m), 1.5, 0.000000001)
+}
+
+test "torus is watertight genus one with exact counts" {
+    let m = torus(1.5, 0.5, 16u32, 12u32)?
+    assert m.positions.len() == 192
+    assert m.triangles.len() == 384
+    assert_valid(m)
+    check_channels(m)
+    let edges = check_watertight(m)
+    assert boundary_edges(m) == 0
+    // Genus 1: V - E + F = 0, unlike the genus-0 primitives (Euler 2).
+    assert m.positions.len() + m.triangles.len() == edges
+    assert_approx("torus max x", aabb_max_x(m), 2.0, 0.000000001)
+    assert_approx("torus min x", aabb_min_x(m), -2.0, 0.000000001)
+    assert_approx("torus max y", aabb_max_y(m), 0.5, 0.000000001)
+    assert_approx("torus min y", aabb_min_y(m), -0.5, 0.000000001)
+    assert_approx("torus max z", aabb_max_z(m), 2.0, 0.000000001)
+    assert_approx("torus min z", aabb_min_z(m), -2.0, 0.000000001)
+}
+
+fn torus_rejected(major: f64, minor: f64, segments: u32, rings: u32) -> bool {
+    let result = try { torus(major, minor, segments, rings)? }
+    match result {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+test "torus is deterministic and rejects invalid dimensions" {
+    assert mesh_hash(torus(2.0, 0.75, 24u32, 12u32)?) == mesh_hash(torus(2.0, 0.75, 24u32, 12u32)?)
+    // Tube at or beyond the axis pinches/self-intersects: rejected, not emitted.
+    assert torus_rejected(1.0, 1.0, 12u32, 8u32)
+    assert torus_rejected(1.0, 1.5, 12u32, 8u32)
+    assert torus_rejected(0.0, 0.5, 12u32, 8u32)
+    assert torus_rejected(1.5, -0.5, 12u32, 8u32)
+    assert torus_rejected(1.5, 0.5, 2u32, 8u32)
+    assert torus_rejected(1.5, 0.5, 12u32, 2u32)
+}

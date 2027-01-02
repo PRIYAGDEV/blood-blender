@@ -1,0 +1,185 @@
+namespace blender
+
+// Deterministic keyframe sampling (Group E motion, kernel slice). Pure
+// functions only: same keyframes + frame + easing always give the same
+// Transform, with no clock, randomness, or GUI dependency, so an agent can
+// sample any frame headlessly and get byte-identical downstream renders.
+
+/// One keyframed transform at an integer frame. Tracks are Vecs in frame
+/// order; insertion order is the tie-breaker, never hash order.
+@derive(Copy) pub struct Keyframe {
+    pub frame: u64
+    pub transform: Transform
+}
+
+fn clamp01(t: f64) -> f64 {
+    if !std.f64.is_finite(t) {
+        0.0
+    } else if t < 0.0 {
+        0.0
+    } else if t > 1.0 {
+        1.0
+    } else {
+        t
+    }
+}
+
+/// Easing names an agent may pass. Unknown names are .None so callers fail
+/// with a clean error instead of silently animating linearly.
+pub fn parse_easing(name: str) -> Option<str> {
+    if name == "linear" || name == "ease_in" || name == "ease_out" || name == "ease_in_out" || name == "smoothstep" {
+        .Some(name.clone())
+    } else {
+        .None
+    }
+}
+
+/// Map linear progress t (clamped to 0..1, non-finite treated as 0) through
+/// a named easing. Every easing pins 0 -> 0 and 1 -> 1 exactly.
+pub fn ease_value(name: str, t: f64) -> Option<f64> {
+    let x = clamp01(t)
+    if name == "linear" {
+        .Some(x)
+    } else if name == "ease_in" {
+        .Some(x * x)
+    } else if name == "ease_out" {
+        let inv = 1.0 - x
+        .Some(1.0 - inv * inv)
+    } else if name == "ease_in_out" {
+        if x < 0.5 {
+            .Some(2.0 * x * x)
+        } else {
+            let inv = -2.0 * x + 2.0
+            .Some(1.0 - inv * inv / 2.0)
+        }
+    } else if name == "smoothstep" {
+        .Some(x * x * (3.0 - 2.0 * x))
+    } else {
+        .None
+    }
+}
+
+fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+pub fn lerp_vec3(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    let x = clamp01(t)
+    Vec3 {
+        x: lerp_f64(a.x, b.x, x)
+        y: lerp_f64(a.y, b.y, x)
+        z: lerp_f64(a.z, b.z, x)
+    }
+}
+
+/// Interpolate position, rotation (degrees, shortest path not attempted:
+/// agents key the exact angles they want) and scale component-wise.
+pub fn interpolate_transform(a: Transform, b: Transform, t: f64, easing: str) -> Option<Transform> {
+    let eased = ease_value(easing, t) ?? {
+        return .None
+    }
+    .Some(Transform {
+        pos: lerp_vec3(a.pos, b.pos, eased)
+        rot_deg: lerp_vec3(a.rot_deg, b.rot_deg, eased)
+        scale: lerp_vec3(a.scale, b.scale, eased)
+    })
+}
+
+/// Sample a keyframe track at a frame. Before the first key and after the
+/// last key the end transforms hold (no extrapolation surprises). Between
+/// keys, progress is (frame - start) / (end - start) through the easing.
+/// An empty track or unknown easing is .None. If two keys share a frame,
+/// the later one in the Vec wins at that frame.
+pub fn sample_keyframes(keys: Vec<Keyframe>, frame: u64, easing: str) -> Option<Transform> {
+    if keys.len() == 0 || parse_easing(easing).is_none() {
+        return .None
+    }
+    if frame <= keys[0].frame {
+        // A later duplicate of the first frame still wins.
+        let held = keys[0].transform
+        for i in 0..keys.len() {
+            if keys[i].frame == frame {
+                held = keys[i].transform
+            }
+        }
+        return .Some(held)
+    }
+    for i in 0..keys.len() - 1 {
+        let start = keys[i]
+        let end = keys[i + 1]
+        if frame == end.frame {
+            let held = end.transform
+            for j in i + 1..keys.len() {
+                if keys[j].frame == frame {
+                    held = keys[j].transform
+                }
+            }
+            return .Some(held)
+        }
+        if frame > start.frame && frame < end.frame {
+            let span = (end.frame - start.frame).to_f64()
+            let t = (frame - start.frame).to_f64() / span
+            return interpolate_transform(start.transform, end.transform, t, easing)
+        }
+    }
+    .Some(keys[keys.len() - 1].transform)
+}
+
+/// Playback loop modes an agent may pass. Unknown names are .None so
+/// callers fail with a clean error instead of silently playing once.
+pub fn parse_loop_mode(name: str) -> Option<str> {
+    if name == "once" || name == "loop" || name == "pingpong" {
+        .Some(name.clone())
+    } else {
+        .None
+    }
+}
+
+/// Map an absolute playback frame into the track range first..last.
+/// - once: clamp into the range (end keys hold, as sample_keyframes does).
+/// - loop: cycle with period (last - first), so frame `last` is frame
+///   `first` of the next cycle and the end pose is never held twice.
+/// - pingpong: cycle with period 2 * (last - first), playing forward to
+///   `last` then backward to `first`, each end pose shown once per turn.
+/// Frames before `first` hold `first` in every mode. A zero-length range
+/// always maps to `first`. Unknown mode is .None. Pure integer maths:
+/// the same inputs always map to the same frame on any machine.
+pub fn looped_frame(first: u64, last: u64, frame: u64, mode: str) -> Option<u64> {
+    if parse_loop_mode(mode).is_none() {
+        return .None
+    }
+    if last <= first || frame <= first {
+        return .Some(first)
+    }
+    let span = last - first
+    let offset = frame - first
+    if mode == "once" {
+        if frame > last {
+            .Some(last)
+        } else {
+            .Some(frame)
+        }
+    } else if mode == "loop" {
+        .Some(first + offset % span)
+    } else {
+        let cycle = offset % (2 * span)
+        if cycle <= span {
+            .Some(first + cycle)
+        } else {
+            .Some(first + 2 * span - cycle)
+        }
+    }
+}
+
+/// Sample a keyframe track under a loop mode: map the playback frame with
+/// looped_frame over the first..last key range, then sample_keyframes.
+/// Empty track, unknown easing or unknown mode is .None.
+pub fn sample_keyframes_looped(keys: Vec<Keyframe>, frame: u64, easing: str, mode: str) -> Option<Transform> {
+    if keys.len() == 0 {
+        return .None
+    }
+    let mapped = looped_frame(keys[0].frame, keys[keys.len() - 1].frame, frame, mode) ?? {
+        return .None
+    }
+    sample_keyframes(keys, mapped, easing)
+}

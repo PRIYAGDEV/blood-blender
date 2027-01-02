@@ -1,0 +1,156 @@
+namespace blender
+
+pub const HISTORY_LIMIT: u64 = 32
+
+@derive(std.Json)
+struct HistoryDocument {
+    past: Vec<str> = []
+    future: Vec<str> = []
+}
+
+@derive(Copy, Show) pub enum HistoryError {
+    UndoUnavailable
+    RedoUnavailable
+}
+
+fn history_path(dir: str) -> str {
+    std.path.join(dir, ".history.json")
+}
+
+fn history_empty() -> HistoryDocument {
+    HistoryDocument { past: Vec.new<str>(), future: Vec.new<str>() }
+}
+
+fn history_load(dir: str) -> HistoryDocument needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = history_path(dir)
+    if !(std.sys.Fs.exists(path)?) {
+        return history_empty()
+    }
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<HistoryDocument>(text)?
+}
+
+fn history_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    let result = try { std.sys.Fs.remove(path)? }
+    match result {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+fn history_restore_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let result = try { std.sys.write_text(path, text)? }
+    match result {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+fn history_save(dir: str, history: HistoryDocument) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = history_path(dir)
+    let temporary = "$path.tmp"
+    std.sys.write_text(temporary, std.json.encode(history))?
+    std.sys.Fs.rename(temporary, path) catch {
+        e => {
+            let _ = history_remove_file(temporary)
+            fail e
+        },
+    }
+}
+
+fn write_scene_and_history(
+    dir: str
+    previous_scene_text: str
+    scene_existed: bool
+    updated: Scene
+    move history: HistoryDocument
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_scene(dir, updated)?
+    history_save(dir, history) catch {
+        e => {
+            if scene_existed {
+                let _ = history_restore_file(scene_path(dir), previous_scene_text)
+            } else {
+                let _ = history_remove_file(scene_path(dir))
+            }
+            fail e
+        },
+    }
+}
+
+pub fn commit_scene_ok(dir: str, move before_text: str, updated: Scene) -> bool needs { std.sys.Fs } {
+    let result: Option<()> = try { commit_scene(dir, before_text, updated)? }
+    match result {
+        .Some(()) => true,
+        .None => false,
+    }
+}
+
+pub fn commit_scene(dir: str, move before_text: str, updated: Scene) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = scene_path(dir)
+    let scene_existed = std.sys.Fs.exists(path)?
+    let previous_scene_text = if scene_existed {
+        std.sys.Fs.read_text(path)?
+    } else {
+        ""
+    }
+    let history = history_load(dir)?
+    let _ = history.past.push(move before_text)
+    history.future.clear()
+    if history.past.len() > HISTORY_LIMIT {
+        history.past = history.past.slice(history.past.len() - HISTORY_LIMIT, history.past.len())
+    }
+    write_scene_and_history(dir, previous_scene_text, scene_existed, updated, move history)?
+}
+
+fn history_restore(dir: str, max_tris: u64, undo: bool) -> (Scene, u64, u64) needs { std.sys.Fs } fails { SceneError, HistoryError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let current = load_scene(dir, max_tris)?
+    let path = scene_path(dir)
+    let scene_existed = std.sys.Fs.exists(path)?
+    let previous_scene_text = if scene_existed {
+        std.sys.Fs.read_text(path)?
+    } else {
+        ""
+    }
+    let history = history_load(dir)?
+    if undo {
+        if history.past.is_empty() {
+            fail HistoryError.UndoUnavailable
+        }
+        let index = history.past.len() - 1
+        let restored = scene_from_json(history.past[index])?
+        let current_text = scene_to_json(current)
+        history.past = history.past.slice(0, index)
+        let _ = history.future.push(move current_text)
+        let past_count = history.past.len()
+        let future_count = history.future.len()
+        write_scene_and_history(dir, previous_scene_text, scene_existed, restored, move history)?
+        return (restored, past_count, future_count)
+    }
+    if history.future.is_empty() {
+        fail HistoryError.RedoUnavailable
+    }
+    let index = history.future.len() - 1
+    let restored = scene_from_json(history.future[index])?
+    let current_text = scene_to_json(current)
+    history.future = history.future.slice(0, index)
+    let _ = history.past.push(move current_text)
+    let past_count = history.past.len()
+    let future_count = history.future.len()
+    write_scene_and_history(dir, previous_scene_text, scene_existed, restored, move history)?
+    (restored, past_count, future_count)
+}
+
+pub fn history_undo(dir: str, max_tris: u64) -> (Scene, u64, u64) needs { std.sys.Fs } fails { SceneError, HistoryError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    history_restore(dir, max_tris, true)?
+}
+
+pub fn history_redo(dir: str, max_tris: u64) -> (Scene, u64, u64) needs { std.sys.Fs } fails { SceneError, HistoryError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    history_restore(dir, max_tris, false)?
+}
+
+pub fn history_status(dir: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let history = history_load(dir)?
+    (history.past.len(), history.future.len())
+}

@@ -1,0 +1,61 @@
+namespace blender
+
+fn stl_test_count_lines(text: str, prefix: str) -> u64 {
+    let count: u64 = 0
+    for line in text.lines() {
+        if line.starts_with(prefix) {
+            count += 1
+        }
+    }
+    count
+}
+
+test "STL cube export emits one facet per triangle inside a named solid" {
+    let m = cube(2.0)?
+    let text = export_mesh_stl("cube", m)
+    let lines = text.lines()
+    assert lines[0] == "solid cube"
+    assert lines[lines.len() - 1] == "endsolid cube"
+    assert stl_test_count_lines(text, "  facet normal ") == 12
+    assert stl_test_count_lines(text, "    vertex ") == 36
+    assert stl_test_count_lines(text, "    outer loop") == 12
+    assert stl_test_count_lines(text, "    endloop") == 12
+    assert stl_test_count_lines(text, "  endfacet") == 12
+    // 1 solid + 12 facets * 7 lines + 1 endsolid.
+    assert lines.len() == 86
+}
+
+test "STL mesh export is byte-identical across repeated calls" {
+    let m = cube(2.0)?
+    assert export_mesh_stl("cube", m) == export_mesh_stl("cube", m)
+}
+
+test "STL scene export transforms vertices into world space in node order" {
+    let s = Scene.new(100)
+    s.add(obj_test_node("first", obj_test_transform(0.0, 0.0, 0.0), cube(2.0)?))?
+    s.add(obj_test_node("second", obj_test_transform(10.0, 20.0, 30.0), cube(2.0)?))?
+    let text = export_scene_stl(s)?
+    assert text.starts_with("solid blood-blender")
+    assert text.ends_with("endsolid blood-blender")
+    assert stl_test_count_lines(text, "  facet normal ") == 24
+    assert text.contains("    vertex 9 19 29")
+    assert text == export_scene_stl(s)?
+}
+
+test "export format resolution prefers explicit request then extension" {
+    assert export_format_for_path("out.obj", .None) is .Some(ExportFormat.Obj)
+    assert export_format_for_path("out.stl", .None) is .Some(ExportFormat.Stl)
+    assert export_format_for_path("OUT.STL", .None) is .Some(ExportFormat.Stl)
+    assert export_format_for_path("out", .None) is .Some(ExportFormat.Obj)
+    assert export_format_for_path("out.obj", .Some("stl")) is .Some(ExportFormat.Stl)
+    assert export_format_for_path("out.stl", .Some("obj")) is .Some(ExportFormat.Obj)
+    assert export_format_for_path("out.obj", .Some("xyz")).is_none()
+    assert export_format_name(ExportFormat.Stl) == "stl"
+}
+
+test "export scene format dispatches STL and OBJ" {
+    let s = Scene.new(100)
+    s.add(obj_test_node("box", obj_test_transform(0.0, 0.0, 0.0), cube(2.0)?))?
+    assert export_scene_format(s, ExportFormat.Stl)?.starts_with("solid blood-blender")
+    assert export_scene_format(s, ExportFormat.Obj)?.starts_with("# blood-blender export")
+}

@@ -1,0 +1,235 @@
+namespace blender
+
+@derive(Show) pub enum ObjError {
+    Invalid { message: str },
+}
+
+fn obj_invalid(message: str) -> ObjError {
+    ObjError.Invalid { message: message.clone() }
+}
+
+const OBJ_MISSING_INDEX: u32 = 4294967295u32
+
+priv struct ObjBuilder {
+    mesh: IndexedMesh
+    supplied_normals: Vec<Vec3>
+    has_supplied_normal: Vec<bool>
+    cache: Map<(u32, u32, u32), u32>
+}
+
+fn obj_builder() -> ObjBuilder {
+    ObjBuilder {
+        mesh: IndexedMesh.empty()
+        supplied_normals: Vec.new<Vec3>()
+        has_supplied_normal: Vec.new<bool>()
+        cache: Map.new<(u32, u32, u32), u32>()
+    }
+}
+
+fn obj_mesh_error(error: MeshError) -> ObjError {
+    match error {
+        .IndexOutOfRange { at } => obj_invalid("OBJ index out of range at triangle $at"),
+        .DegenerateTriangle { at } => obj_invalid("OBJ triangle $at is degenerate"),
+        .NonFiniteVertex { at } => obj_invalid("OBJ vertex $at is not finite"),
+        .BudgetExceeded { wanted, cap } => obj_invalid("OBJ triangle budget exceeded: wanted $wanted cap $cap"),
+    }
+}
+
+fn obj_resolve_index(text: str, count: u64, line: u64, channel: str) -> u32 fails { ObjError } {
+    let parsed: Option<i64> = try { std.num.parse_i64(text)? }
+    let raw = parsed ?? {
+        fail obj_invalid("OBJ line $line has invalid $channel index '$text'")
+    }
+    if raw == 0 {
+        fail obj_invalid("OBJ line $line has zero $channel index")
+    }
+    let total = count.to_i64()
+    let resolved = if raw > 0 { raw - 1 } else { total + raw }
+    if resolved < 0 || resolved >= total || resolved > 4294967295i64 {
+        fail obj_invalid("OBJ line $line $channel index '$text' is out of range")
+    }
+    resolved.to_u32()
+}
+
+fn obj_face_vertex(
+    move builder: ObjBuilder
+    token: str
+    positions: Vec<Vec3>
+    uvs: Vec<Vec3>
+    normals: Vec<Vec3>
+    line: u64
+) -> (ObjBuilder, u32) fails { ObjError } {
+    let parts = token.split("/")
+    if parts.len() > 3 {
+        fail obj_invalid("OBJ line $line face corner '$token' has too many indices")
+    }
+    let position = obj_resolve_index(parts[0], positions.len(), line, "position")?
+    let texture = OBJ_MISSING_INDEX
+    let normal = OBJ_MISSING_INDEX
+    if parts.len() >= 2 && parts[1] != "" {
+        texture = obj_resolve_index(parts[1], uvs.len(), line, "texture")?
+    }
+    if parts.len() == 3 && parts[2] != "" {
+        normal = obj_resolve_index(parts[2], normals.len(), line, "normal")?
+    }
+    let key = (position, texture, normal)
+    if builder.cache.lookup(key) is .Some(index) {
+        return (builder, index)
+    }
+    if builder.mesh.positions.len() >= 4294967295u64 {
+        fail obj_invalid("OBJ has too many distinct face corners")
+    }
+    let index = builder.mesh.positions.len().to_u32()
+    let _ = builder.mesh.positions.push(move positions[position.to_u64()])
+    let uv = if texture == OBJ_MISSING_INDEX {
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    } else {
+        uvs[texture.to_u64()]
+    }
+    let _ = builder.mesh.uvs.push(move uv)
+    let supplied = if normal == OBJ_MISSING_INDEX {
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    } else {
+        normals[normal.to_u64()]
+    }
+    let _ = builder.supplied_normals.push(move supplied)
+    let _ = builder.has_supplied_normal.push(move normal != OBJ_MISSING_INDEX)
+    builder.cache.insert(move key, move index)
+    (builder, index)
+}
+
+fn obj_number(text: str, line: u64, channel: str) -> f64 fails { ObjError } {
+    let value = std.num.parse_f64(text) ?? {
+        fail obj_invalid("OBJ line $line has invalid $channel value '$text'")
+    }
+    if !std.f64.is_finite(value) {
+        fail obj_invalid("OBJ line $line $channel value must be finite")
+    }
+    value
+}
+
+pub fn parse_obj(text: str) -> IndexedMesh fails { ObjError } {
+    let positions = Vec.new<Vec3>()
+    let uvs = Vec.new<Vec3>()
+    let normals = Vec.new<Vec3>()
+    let builder = obj_builder()
+    let lines = text.split("\n")
+    for line_index in 0..lines.len() {
+        let line = line_index + 1
+        let raw_fields = std.text.split_whitespace(lines[line_index])
+        let fields = Vec.new<str>()
+        for field_index in 0..raw_fields.len() {
+            if raw_fields[field_index].starts_with("#") {
+                break
+            }
+            let _ = fields.push(move raw_fields[field_index].clone())
+        }
+        if fields.len() == 0 {
+            continue
+        }
+        if fields[0] == "v" {
+            if fields.len() != 4 {
+                fail obj_invalid("OBJ line $line position must have exactly three coordinates")
+            }
+            let point = Vec3 {
+                x: obj_number(fields[1], line, "position x")?
+                y: obj_number(fields[2], line, "position y")?
+                z: obj_number(fields[3], line, "position z")?
+            }
+            let _ = positions.push(move point)
+        } else if fields[0] == "vt" {
+            if fields.len() != 3 && fields.len() != 4 {
+                fail obj_invalid("OBJ line $line texture coordinate must have two or three values")
+            }
+            let z = if fields.len() == 4 { obj_number(fields[3], line, "texture w")? } else { 0.0 }
+            let uv = Vec3 {
+                x: obj_number(fields[1], line, "texture u")?
+                y: obj_number(fields[2], line, "texture v")?
+                z
+            }
+            let _ = uvs.push(move uv)
+        } else if fields[0] == "vn" {
+            if fields.len() != 4 {
+                fail obj_invalid("OBJ line $line normal must have exactly three coordinates")
+            }
+            let normal = Vec3 {
+                x: obj_number(fields[1], line, "normal x")?
+                y: obj_number(fields[2], line, "normal y")?
+                z: obj_number(fields[3], line, "normal z")?
+            }
+            let _ = normals.push(move normal)
+        } else if fields[0] == "f" {
+            if fields.len() < 4 {
+                fail obj_invalid("OBJ line $line face needs at least three corners")
+            }
+            let added = fields.len() - 3
+            if builder.mesh.triangles.len() + added > DEFAULT_MAX_TRIS {
+                fail obj_invalid("OBJ triangle budget exceeded at line $line")
+            }
+            let indices = Vec.new<u32>()
+            for corner in 1..fields.len() {
+                let next = obj_face_vertex(move builder, fields[corner], positions, uvs, normals, line)?
+                builder = next.0
+                let _ = indices.push(move next.1)
+            }
+            for corner in 1..indices.len() - 1 {
+                let _ = builder.mesh.triangles.push(move Triangle {
+                    a: indices[0]
+                    b: indices[corner]
+                    c: indices[corner + 1]
+                })
+            }
+        }
+    }
+    if builder.mesh.triangles.len() == 0 {
+        fail obj_invalid("OBJ contains no faces")
+    }
+    builder.mesh.recompute_normals()
+    for i in 0..builder.mesh.positions.len() {
+        if builder.has_supplied_normal[i] && builder.supplied_normals[i].length() > 0.0 {
+            builder.mesh.normals[i] = builder.supplied_normals[i].normalized()
+        }
+    }
+    builder.mesh.validate() catch { error => fail obj_mesh_error(error) }
+    builder.mesh
+}
+
+pub fn read_obj(path: str) -> IndexedMesh needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ObjError } {
+    let text = std.sys.Fs.read_text(path)?
+    parse_obj(text)?
+}
+
+pub fn import_obj_scene(move s: Scene, path: str, name: str) -> Scene needs { std.sys.Fs } fails { SceneError, std.sys.IoError, std.Malformed, ObjError } {
+    if name.is_empty() {
+        fail obj_invalid("object name must not be empty")
+    }
+    let mesh = read_obj(path)?
+    let node = Node {
+        name: name.clone()
+        parent: .None
+        transform: Transform {
+            pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        }
+        mesh
+        material: .None
+    }
+    s.add(node)?
+    s
+}
+
+pub fn obj_default_name(path: str) -> str {
+    let base = path.clone()
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 || path.byte(i) == 92u8 {
+            base = path[i + 1..path.len()].clone()
+        }
+    }
+    let dot = base.rfind(".") ?? base.len()
+    if dot == 0 {
+        return "object"
+    }
+    let name = base[0..dot].clone()
+    if name.is_empty() { "object" } else { name }
+}

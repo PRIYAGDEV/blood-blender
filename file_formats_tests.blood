@@ -1,0 +1,136 @@
+namespace blender
+
+fn formats_transform(x: f64, y: f64, z: f64) -> Transform {
+    Transform {
+        pos: Vec3 { x, y, z }
+        rot_deg: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    }
+}
+
+fn formats_node(name: str, x: f64, mesh: IndexedMesh) -> Node {
+    Node {
+        name: name.clone()
+        parent: .None
+        transform: formats_transform(x, 0.0, 0.0)
+        mesh: mesh.clone()
+        material: .None
+    }
+}
+
+fn formats_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(1000)
+    s.add_material(Material {
+        name: "paint"
+        base_color: "#ff0000"
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha: 1.0
+    })?
+    let first = formats_node("first", 0.0, cube(2.0)?)
+    first.material = .Some("paint")
+    s.add(first)?
+    s.add(formats_node("second", 10.0, cube(2.0)?))?
+    s
+}
+
+fn formats_read_u32(bytes: Vec<u8>, offset: u64) -> u32 {
+    bytes[offset].to_u32() | (bytes[offset + 1].to_u32() << 8) | (bytes[offset + 2].to_u32() << 16) | (bytes[offset + 3].to_u32() << 24)
+}
+
+test "export format resolution gives explicit format priority and extension defaults" {
+    assert export_format_for_path("scene.obj", .Some("ply")) is .Some(ExportFormat.Ply)
+    assert export_format_for_path("scene.ply", .Some("GLTF")) is .Some(ExportFormat.Gltf)
+    assert export_format_for_path("scene.gltf", .Some("obj")) is .Some(ExportFormat.Obj)
+    assert export_format_for_path("scene.gltf", .Some("stl")) is .Some(ExportFormat.Stl)
+    assert export_format_for_path("scene.gltf", .None) is .Some(ExportFormat.Gltf)
+    assert export_format_for_path("scene.GLTf", .None) is .Some(ExportFormat.Gltf)
+    assert export_format_for_path("scene.ply", .None) is .Some(ExportFormat.Ply)
+    assert export_format_for_path("scene.obj", .None) is .Some(ExportFormat.Obj)
+    assert export_format_for_path("scene.unknown", .None) is .Some(ExportFormat.Obj)
+    assert export_format_name(ExportFormat.Gltf) == "gltf"
+}
+
+test "PLY export is deterministic ASCII with world vertices and offset faces" {
+    let s = formats_scene()?
+    let first = export_scene_ply(s)?
+    let second = export_scene_ply(s)?
+    assert first == second
+    assert first.starts_with("ply\nformat ascii 1.0\ncomment blood-blender export\nelement vertex 16\n")
+    assert first.contains("element face 24\nproperty list uchar uint vertex_indices\nend_header\n")
+    assert first.contains("-1 -1 -1\n")
+    assert first.contains("9 -1 -1\n")
+    assert first.contains("3 0 4 7\n")
+    assert first.contains("3 8 12 15\n")
+    let empty = export_scene_ply(Scene.new(100))?
+    assert empty.contains("element vertex 0\n")
+    assert empty.contains("element face 0\n")
+    assert empty == export_scene_ply(Scene.new(100))?
+}
+
+test "glTF export is valid deterministic JSON with embedded geometry and material color" {
+    let s = Scene.new(1000)
+    s.add_material(Material {
+        name: "paint"
+        base_color: "#ff0000"
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha: 1.0
+    })?
+    let node = formats_node("cube", 0.0, cube(2.0)?)
+    node.material = .Some("paint")
+    s.add(node)?
+    let first = export_scene_gltf(s)?
+    let second = export_scene_gltf(s)?
+    assert first == second
+    let _ = std.json.decode<std.json.Value>(first)?
+    assert first.contains("\"version\":\"2.0\"")
+    assert first.contains("\"byteLength\":336")
+    assert first.contains("\"componentType\":5126")
+    assert first.contains("\"componentType\":5125")
+    assert first.contains("\"count\":36")
+    assert first.contains("\"min\":[-1,-1,-1],\"max\":[1,1,1]")
+    assert first.contains("\"baseColorFactor\":[1,0,0,1]")
+    let prefix = "base64,"
+    let start = (first.find(prefix) ?? 0) + prefix.len()
+    let tail = first[start..first.len()].clone()
+    let end = (tail.find("\"") ?? tail.len()) + start
+    let encoded = first[start..end].clone()
+    let decoded = std.enc.base64_decode_vec(encoded, .Standard)?
+    assert decoded.len() == 336
+    assert decoded[0] == 0u8 && decoded[1] == 0u8 && decoded[2] == 128u8 && decoded[3] == 191u8
+    assert formats_read_u32(decoded, 192) == 0u32
+    assert formats_read_u32(decoded, 196) == 4u32
+    assert formats_read_u32(decoded, 200) == 7u32
+}
+
+test "glTF export orders multiple nodes and skips empty geometry" {
+    let s = formats_scene()?
+    s.add(formats_node("empty", 20.0, IndexedMesh.empty()))?
+    let text = export_scene_gltf(s)?
+    let _ = std.json.decode<std.json.Value>(text)?
+    assert text.contains("\"byteLength\":672")
+    assert text.contains("\"byteOffset\":336,\"byteLength\":96")
+    assert !text.contains("\"count\":0")
+    assert !text.contains("\"name\":\"empty\"")
+    assert text == export_scene_gltf(s)?
+    let empty = export_scene_gltf(Scene.new(100))?
+    let _ = std.json.decode<std.json.Value>(empty)?
+    assert empty.contains("\"nodes\":[]")
+    assert empty.contains("\"meshes\":[]")
+    assert empty.contains("\"buffers\":[]")
+    assert empty.contains("\"bufferViews\":[]")
+    assert empty.contains("\"accessors\":[]")
+}
+
+test "shared export dispatch selects OBJ glTF and PLY deterministically" {
+    let s = formats_scene()?
+    let obj = export_scene_format(s, ExportFormat.Obj)?
+    let gltf = export_scene_format(s, ExportFormat.Gltf)?
+    let ply = export_scene_format(s, ExportFormat.Ply)?
+    assert obj == export_scene_obj(s)?
+    assert gltf == export_scene_gltf(s)?
+    assert ply == export_scene_ply(s)?
+}

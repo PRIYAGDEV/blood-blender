@@ -1,0 +1,925 @@
+namespace blender
+
+pub struct AgentError {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+fn agent_invalid(message: str) -> AgentError {
+    AgentError { kind: .InvalidParams, message: message.clone() }
+}
+
+fn agent_expect_object(value: std.json.Value, context: str) -> () fails { AgentError } {
+    if !value.is_object() {
+        fail agent_invalid("$context must be an object")
+    }
+}
+
+fn agent_array_len(value: std.json.Value, context: str) -> u64 fails { AgentError } {
+    if !value.is_array() {
+        fail agent_invalid("$context must be an array")
+    }
+    value.len()
+}
+
+fn agent_string_value(value: std.json.Value, context: str) -> str fails { AgentError } {
+    value.as_str() ?? {
+        fail agent_invalid("$context must be a string")
+    }
+}
+
+fn agent_string_field(object: std.json.Value, key: str, fallback: str) -> str fails { AgentError } {
+    if object.get_view(key) is .Some(value) {
+        return agent_string_value(value, key)?
+    }
+    fallback.clone()
+}
+
+fn agent_optional_string_field(object: std.json.Value, key: str) -> Option<str> fails { AgentError } {
+    if object.get_view(key) is .Some(value) {
+        if value.is_null() {
+            return .None
+        }
+        return .Some(agent_string_value(value, key)?)
+    }
+    .None
+}
+
+fn agent_number_value(value: std.json.Value, context: str) -> f64 fails { AgentError } {
+    let number = value.as_f64() ?? {
+        fail agent_invalid("$context must be a number")
+    }
+    if !std.f64.is_finite(number) {
+        fail agent_invalid("$context must be finite")
+    }
+    number
+}
+
+fn agent_number_field(object: std.json.Value, key: str, fallback: f64) -> f64 fails { AgentError } {
+    if object.get_view(key) is .Some(value) {
+        return agent_number_value(value, key)?
+    }
+    fallback
+}
+
+fn agent_optional_number_field(object: std.json.Value, key: str) -> Option<f64> fails { AgentError } {
+    if object.get_view(key) is .Some(value) {
+        return .Some(agent_number_value(value, key)?)
+    }
+    .None
+}
+
+fn agent_bool_field(object: std.json.Value, key: str, fallback: bool) -> bool fails { AgentError } {
+    if object.get_view(key) is .Some(value) {
+        return value.as_bool() ?? {
+            fail agent_invalid("$key must be a boolean")
+        }
+    }
+    fallback
+}
+
+fn agent_u64_value(value: std.json.Value, context: str) -> u64 fails { AgentError } {
+    value.as_u64() ?? {
+        fail agent_invalid("$context must be a non-negative integer")
+    }
+}
+
+fn agent_u64_field(object: std.json.Value, key: str, fallback: u64) -> u64 fails { AgentError } {
+    if object.get_view(key) is .Some(value) {
+        return agent_u64_value(value, key)?
+    }
+    fallback
+}
+
+fn agent_vec3(value: std.json.Value, fallback: Vec3, context: str) -> Vec3 fails { AgentError } {
+    if value.is_object() {
+        return Vec3 {
+            x: agent_number_field(value, "x", fallback.x)?
+            y: agent_number_field(value, "y", fallback.y)?
+            z: agent_number_field(value, "z", fallback.z)?
+        }
+    }
+    if value.is_array() {
+        if value.len() != 3 {
+            fail agent_invalid("$context array must contain exactly three numbers")
+        }
+        let x_value = value.at_view(0) ?? { fail agent_invalid("$context is missing x") }
+        let y_value = value.at_view(1) ?? { fail agent_invalid("$context is missing y") }
+        let z_value = value.at_view(2) ?? { fail agent_invalid("$context is missing z") }
+        return Vec3 {
+            x: agent_number_value(x_value, "$context.x")?
+            y: agent_number_value(y_value, "$context.y")?
+            z: agent_number_value(z_value, "$context.z")?
+        }
+    }
+    let text = agent_string_value(value, context)?
+    let parts = text.split(",")
+    if parts.len() != 3 {
+        fail agent_invalid("$context must be 'x,y,z', [x,y,z], or an object")
+    }
+    let x = std.num.parse_f64(parts[0].trim()) catch { _ => fail agent_invalid("$context.x must be a number") }
+    let y = std.num.parse_f64(parts[1].trim()) catch { _ => fail agent_invalid("$context.y must be a number") }
+    let z = std.num.parse_f64(parts[2].trim()) catch { _ => fail agent_invalid("$context.z must be a number") }
+    let result = Vec3 { x, y, z }
+    if !result.is_finite() {
+        fail agent_invalid("$context must be finite")
+    }
+    result
+}
+
+fn agent_vec3_field(object: std.json.Value, key: str, fallback: Vec3) -> Vec3 fails { AgentError } {
+    if object.get_view(key) is .Some(value) {
+        return agent_vec3(value, fallback, key)?
+    }
+    fallback
+}
+
+fn agent_color_id(raw: str) -> u32 fails { AgentError } {
+    let start: u64 = if raw.len() == 7 && raw.byte(0) == 35u8 { 1 } else { 0 }
+    if raw.len() - start != 6 {
+        fail agent_invalid("color must use #rrggbb or rrggbb")
+    }
+    let acc: u32 = 0u32
+    for i in 0..6 {
+        let nib = hex_nibble(raw.byte(start + i)) ?? {
+            fail agent_invalid("color must contain only hexadecimal digits")
+        }
+        acc = acc * 16u32 + nib
+    }
+    16777216u32 + acc
+}
+
+fn agent_profile_error(error: PrimitiveError) -> AgentError {
+    match error {
+        .Invalid { message } => AgentError { kind: .InvalidParams, message: message.clone() },
+    }
+}
+
+fn agent_profile_text(value: std.json.Value) -> str fails { AgentError } {
+    if value.is_array() {
+        let count = value.len()
+        if count < 2 {
+            fail agent_invalid("profile must contain at least 2 [radius,y] points")
+        }
+        let text = ""
+        for i in 0..count {
+            let point = value.at_view(i) ?? { fail agent_invalid("invalid profile point at index $i") }
+            if !point.is_array() || point.len() != 2 {
+                fail agent_invalid("profile point $i must be a [radius,y] array")
+            }
+            let radius_value = point.at_view(0) ?? { fail agent_invalid("profile point $i is missing radius") }
+            let y_value = point.at_view(1) ?? { fail agent_invalid("profile point $i is missing y") }
+            let radius = agent_number_value(radius_value, "profile radius")?
+            let y = agent_number_value(y_value, "profile y")?
+            if i > 0 {
+                text.push(";")
+            }
+            let radius_text = ""
+            let y_text = ""
+            std.text.push_f64_shortest(mut radius_text, radius)
+            std.text.push_f64_shortest(mut y_text, y)
+            text.push("$radius_text,$y_text")
+        }
+        let _ = parse_lathe_profile(text) catch { error => fail agent_profile_error(error) }
+        return text
+    }
+    let text = agent_string_value(value, "profile")?
+    let _ = parse_lathe_profile(text) catch { error => fail agent_profile_error(error) }
+    text
+}
+
+fn agent_options(object: std.json.Value) -> Options fails { AgentError } {
+    let o = Options.new()
+    let keys = o.keys
+    let values = o.values
+    let numeric_keys = ["size", "radius", "height", "distance", "major_radius", "minor_radius", "amount", "metallic", "roughness", "emission"]
+    for key in numeric_keys {
+        if object.get_view(key) is .Some(value) {
+            let number = agent_number_value(value, key)?
+            let _ = keys.push(move key.clone())
+            let _ = values.push(move format_f64(number))
+        }
+    }
+    let integer_keys = ["segments", "rings", "levels", "divisions", "material_id", "resolution"]
+    for key in integer_keys {
+        if object.get_view(key) is .Some(value) {
+            let number = agent_u64_value(value, key)?
+            if (key == "material_id" || key == "resolution") && number > 4294967295u64 {
+                fail agent_invalid("$key must fit in u32")
+            }
+            let text = ""
+            std.text.push_u64(mut text, number)
+            let _ = keys.push(move key.clone())
+            let _ = values.push(move text)
+        }
+    }
+    if object.get_view("color") is .Some(value) {
+        let color = agent_string_value(value, "color")?
+        let _ = agent_color_id(color)?
+        let _ = keys.push(move "color")
+        let _ = values.push(move color)
+    }
+    let string_keys = ["mode", "with"]
+    for key in string_keys {
+        if object.get_view(key) is .Some(value) {
+            let text = agent_string_value(value, key)?
+            let _ = keys.push(move key.clone())
+            let _ = values.push(move text)
+        }
+    }
+    if object.get_view("profile") is .Some(value) {
+        let profile = agent_profile_text(value)?
+        let _ = keys.push(move "profile")
+        let _ = values.push(move profile)
+    }
+    Options { keys, values }
+}
+
+fn agent_default_material(name: str) -> Material {
+    Material {
+        name: name.clone()
+        base_color: "#ffffff"
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha: 1.0
+    }
+}
+
+fn agent_unit_interval(value: f64, key: str) -> () fails { AgentError } {
+    if value < 0.0 || value > 1.0 {
+        fail agent_invalid("$key must be between 0 and 1")
+    }
+}
+
+fn agent_material(value: std.json.Value, base: Material) -> Material fails { AgentError } {
+    agent_expect_object(value, "material")?
+    let material = Material {
+        name: agent_string_field(value, "name", base.name)?
+        base_color: agent_string_field(value, "base_color", base.base_color)?
+        metallic: agent_number_field(value, "metallic", base.metallic)?
+        roughness: agent_number_field(value, "roughness", base.roughness)?
+        emission: agent_number_field(value, "emission", base.emission)?
+        alpha: agent_number_field(value, "alpha", base.alpha)?
+    }
+    if material.name.is_empty() {
+        fail agent_invalid("material name must not be empty")
+    }
+    let _ = agent_color_id(material.base_color)?
+    agent_unit_interval(material.metallic, "metallic")?
+    agent_unit_interval(material.roughness, "roughness")?
+    agent_unit_interval(material.alpha, "alpha")?
+    if material.emission < 0.0 {
+        fail agent_invalid("emission must be non-negative")
+    }
+    material
+}
+
+fn agent_default_light(name: str) -> Light {
+    Light {
+        name: name.clone()
+        kind: "point"
+        pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        direction: Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+        color: "#ffffff"
+        energy: 1.0
+        shadows: true
+    }
+}
+
+fn agent_light(value: std.json.Value, base: Light) -> Light fails { AgentError } {
+    agent_expect_object(value, "light")?
+    let energy = if value.get_view("intensity") is .Some(intensity) {
+        agent_number_value(intensity, "intensity")?
+    } else {
+        agent_number_field(value, "energy", base.energy)?
+    }
+    let light = Light {
+        name: agent_string_field(value, "name", base.name)?
+        kind: agent_string_field(value, "kind", base.kind)?
+        pos: agent_vec3_field(value, "pos", base.pos)?
+        direction: agent_vec3_field(value, "direction", base.direction)?
+        color: agent_string_field(value, "color", base.color)?
+        energy
+        shadows: agent_bool_field(value, "shadows", base.shadows)?
+    }
+    if light.name.is_empty() {
+        fail agent_invalid("light name must not be empty")
+    }
+    if light.kind != "directional" && light.kind != "point" && light.kind != "spot" && light.kind != "ambient" {
+        fail agent_invalid("light kind must be directional, point, spot or ambient")
+    }
+    let _ = agent_color_id(light.color)?
+    if light.energy < 0.0 {
+        fail agent_invalid("light energy must be non-negative")
+    }
+    light
+}
+
+fn agent_camera(value: std.json.Value, base: SceneCamera) -> SceneCamera fails { AgentError } {
+    agent_expect_object(value, "camera")?
+    let camera = SceneCamera {
+        pos: agent_vec3_field(value, "pos", base.pos)?
+        target: agent_vec3_field(value, "target", base.target)?
+        up: agent_vec3_field(value, "up", base.up)?
+        fov_deg: agent_number_field(value, "fov_deg", base.fov_deg)?
+    }
+    if camera.fov_deg <= 0.0 || camera.fov_deg >= 180.0 {
+        fail agent_invalid("camera fov_deg must be between 0 and 180")
+    }
+    if camera.up.length() == 0.0 {
+        fail agent_invalid("camera up must not be zero")
+    }
+    camera
+}
+
+fn agent_transform(value: std.json.Value, base: Transform) -> Transform fails { AgentError } {
+    agent_expect_object(value, "object")?
+    let rotation = if value.get_view("rot") is .Some(rot) {
+        agent_vec3(rot, base.rot_deg, "rot")?
+    } else {
+        agent_vec3_field(value, "rot_deg", base.rot_deg)?
+    }
+    Transform {
+        pos: agent_vec3_field(value, "pos", base.pos)?
+        rot_deg: rotation
+        scale: agent_vec3_field(value, "scale", base.scale)?
+    }
+}
+
+fn agent_known_kind(kind: str) -> bool {
+    kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe" || kind == "torus"
+}
+
+fn agent_has_geometry_options(value: std.json.Value) -> bool {
+    let keys = ["size", "radius", "height", "segments", "rings", "divisions", "profile"]
+    for key in keys {
+        if value.get_view(key) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+fn agent_has_pbr(value: std.json.Value) -> bool {
+    value.get_view("metallic") is .Some(_) || value.get_view("roughness") is .Some(_) || value.get_view("emission") is .Some(_)
+}
+
+fn agent_apply_pbr(mut s: Scene, node_index: u64, value: std.json.Value) -> () fails { AgentError } {
+    if !agent_has_pbr(value) {
+        return
+    }
+    let options = agent_options(value)?
+    let patch = material_patch_from_options(options) catch {
+        MaterialError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
+    }
+    apply_material_patch(mut s, node_index, patch) catch {
+        MaterialError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
+        SceneError.DuplicateName { name } => fail AgentError { kind: .DuplicateName, message: "duplicate material name '$name'" },
+        _ => fail AgentError { kind: .InvalidScene, message: "could not apply object material" },
+    }
+}
+
+fn agent_node(value: std.json.Value, base: Option<Node>, s: Scene) -> Node fails { AgentError } {
+    agent_expect_object(value, "object")?
+    let had_base = base.is_some()
+    let existing = base ?? Node {
+        name: ""
+        parent: .None
+        transform: default_transform()
+        mesh: IndexedMesh.empty()
+        material: .None
+    }
+    let has_kind = value.get_view("kind") is .Some(_) || value.get_view("primitive") is .Some(_)
+    if had_base && !has_kind && agent_has_geometry_options(value) {
+        fail agent_invalid("geometry options require kind when patching an existing object")
+    }
+    let kind = if value.get_view("kind") is .Some(kind_value) {
+        agent_string_value(kind_value, "kind")?
+    } else if value.get_view("primitive") is .Some(kind_value) {
+        agent_string_value(kind_value, "primitive")?
+    } else if had_base {
+        ""
+    } else {
+        "cube"
+    }
+    if has_kind && !agent_known_kind(kind) {
+        fail agent_invalid("unknown primitive '$kind'")
+    }
+    let default_name = if existing.name.is_empty() { kind.clone() } else { existing.name.clone() }
+    let name = agent_string_field(value, "name", default_name)?
+    if name.is_empty() {
+        fail agent_invalid("object name must not be empty")
+    }
+    let options = agent_options(value)?
+    let mesh = if had_base && !has_kind {
+        existing.mesh.clone()
+    } else {
+        make_primitive(kind, options) catch {
+            PrimitiveError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
+            _ => fail AgentError { kind: .InvalidMesh, message: "could not build primitive '$kind'" }
+        }
+    }
+    if had_base && !has_kind && (options.get("color") is .Some(_) || options.get("material_id") is .Some(_)) {
+        mesh.material_id = parse_material_color(options)
+    }
+    let parent = if value.get_view("parent") is .Some(parent_value) {
+        if parent_value.is_null() {
+            Option<str>.None
+        } else {
+            Option<str>.Some(agent_string_value(parent_value, "parent")?)
+        }
+    } else {
+        existing.parent.clone()
+    }
+    let material = if value.get_view("material") is .Some(material_value) {
+        if material_value.is_null() {
+            Option<str>.None
+        } else {
+            Option<str>.Some(agent_string_value(material_value, "material")?)
+        }
+    } else {
+        existing.material.clone()
+    }
+    if material is .Some(material_name) {
+        let material_index = s.find_material(material_name) ?? {
+            fail agent_invalid("unknown material '$material_name' for object '$name'")
+        }
+        if !had_base || has_kind || value.get_view("material") is .Some(_) {
+            if options.get("color") is .None && options.get("material_id") is .None {
+                mesh.material_id = agent_color_id(s.materials[material_index].base_color)?
+            }
+        }
+    }
+    Node {
+        name
+        parent
+        transform: agent_transform(value, existing.transform)?
+        mesh
+        material
+    }
+}
+
+fn agent_scene_error(error: SceneError) -> AgentError {
+    match error {
+        .BudgetExceeded { wanted, cap } => AgentError {
+            kind: .BudgetExceeded
+            message: "triangle budget exceeded: wanted $wanted cap $cap"
+        },
+        .DuplicateName { name } => AgentError {
+            kind: .DuplicateName
+            message: "duplicate scene name '$name'"
+        },
+        .NotFound { name } => AgentError {
+            kind: .NotFound
+            message: "scene reference '$name' was not found"
+        },
+        .DepthExceeded { name } => AgentError {
+            kind: .InvalidScene
+            message: "parent chain for '$name' is cyclic or deeper than 64"
+        },
+        .UnsupportedSchema { version } => AgentError {
+            kind: .InvalidScene
+            message: "unsupported scene schema_version $version; maximum is $SCENE_SCHEMA_VERSION"
+        },
+    }
+}
+
+fn agent_validate_scene(s: Scene) -> () fails { AgentError } {
+    s.check_budget() catch { error => fail agent_scene_error(error) }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].material is .Some(material) {
+            if s.find_material(material).is_none() {
+                fail agent_invalid("object '${s.nodes[i].name}' references unknown material '$material'")
+            }
+        }
+        let name = s.nodes[i].name.clone()
+        let _ = s.world_transform(name) catch { error => fail agent_scene_error(error) }
+    }
+}
+
+pub fn agent_create_scene(params: std.json.Value, max_tris: u64) -> Scene fails { AgentError } {
+    agent_expect_object(params, "create_scene params")?
+    let s = Scene.new(agent_u64_field(params, "max_tris", max_tris)?)
+    s.units = agent_string_field(params, "units", "m")?
+    if s.units.is_empty() {
+        fail agent_invalid("units must not be empty")
+    }
+    if params.get_view("schema_version") is .Some(version_value) {
+        let version = agent_u64_value(version_value, "schema_version")?
+        if version == 0 || version > SCENE_SCHEMA_VERSION {
+            fail agent_invalid("schema_version must be 1 or $SCENE_SCHEMA_VERSION")
+        }
+    }
+    if params.get_view("materials") is .Some(list) {
+        let count = agent_array_len(list, "materials")?
+        for i in 0..count {
+            let value = list.at_view(i) ?? { fail agent_invalid("invalid material at index $i") }
+            let material = agent_material(value, agent_default_material(""))?
+            s.add_material(material) catch { error => fail agent_scene_error(error) }
+        }
+    }
+    if params.get_view("lights") is .Some(list) {
+        let count = agent_array_len(list, "lights")?
+        for i in 0..count {
+            let value = list.at_view(i) ?? { fail agent_invalid("invalid light at index $i") }
+            let light = agent_light(value, agent_default_light(""))?
+            s.add_light(light) catch { error => fail agent_scene_error(error) }
+        }
+    }
+    if params.get_view("camera") is .Some(camera) {
+        s.camera = agent_camera(camera, s.camera)?
+    }
+    let objects: Option<view std.json.Value> = if params.get_view("objects") is .Some(list) {
+        .Some(list)
+    } else {
+        params.get_view("nodes")
+    }
+    if objects is .Some(list) {
+        let count = agent_array_len(list, "objects")?
+        for i in 0..count {
+            let value = list.at_view(i) ?? { fail agent_invalid("invalid object at index $i") }
+            let node = agent_node(value, .None, s)?
+            s.add(node) catch { error => fail agent_scene_error(error) }
+            agent_apply_pbr(mut s, s.nodes.len() - 1, value)?
+        }
+    }
+    agent_validate_scene(s)?
+    s
+}
+
+struct AgentDiffRecord {
+    name: str
+    json: str
+}
+
+fn agent_record_index(records: Vec<AgentDiffRecord>, name: str) -> Option<u64> {
+    for i in 0..records.len() {
+        if records[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn agent_json_strings(values: Vec<str>) -> str {
+    let out = "["
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("\"")
+        out.push(json_escape(values[i]))
+        out.push("\"")
+    }
+    out.push("]")
+    out
+}
+
+fn agent_record_diff(before: Vec<AgentDiffRecord>, after: Vec<AgentDiffRecord>) -> str {
+    let added = Vec.new<str>()
+    let removed = Vec.new<str>()
+    let changed = Vec.new<str>()
+    for i in 0..after.len() {
+        if agent_record_index(before, after[i].name) is .Some(index) {
+            if before[index].json != after[i].json {
+                let _ = changed.push(move after[i].name.clone())
+            }
+        } else {
+            let _ = added.push(move after[i].name.clone())
+        }
+    }
+    for i in 0..before.len() {
+        if agent_record_index(after, before[i].name) is .None {
+            let _ = removed.push(move before[i].name.clone())
+        }
+    }
+    let added_json = agent_json_strings(added)
+    let removed_json = agent_json_strings(removed)
+    let changed_json = agent_json_strings(changed)
+    "{\"added\":$added_json,\"removed\":$removed_json,\"changed\":$changed_json}"
+}
+
+fn agent_node_records(s: Scene) -> Vec<AgentDiffRecord> {
+    let records = Vec.new<AgentDiffRecord>()
+    for i in 0..s.nodes.len() {
+        let _ = records.push(move AgentDiffRecord { name: s.nodes[i].name.clone(), json: node_to_json(s.nodes[i]) })
+    }
+    records
+}
+
+fn agent_material_records(s: Scene) -> Vec<AgentDiffRecord> {
+    let records = Vec.new<AgentDiffRecord>()
+    for i in 0..s.materials.len() {
+        let _ = records.push(move AgentDiffRecord { name: s.materials[i].name.clone(), json: material_to_json(s.materials[i]) })
+    }
+    records
+}
+
+fn agent_light_records(s: Scene) -> Vec<AgentDiffRecord> {
+    let records = Vec.new<AgentDiffRecord>()
+    for i in 0..s.lights.len() {
+        let _ = records.push(move AgentDiffRecord { name: s.lights[i].name.clone(), json: light_to_json(s.lights[i]) })
+    }
+    records
+}
+
+pub fn agent_diff_json(before: Scene, after: Scene) -> str {
+    let changed = if scene_to_json(before) == scene_to_json(after) { "false" } else { "true" }
+    let camera_changed = if camera_to_json(before.camera) == camera_to_json(after.camera) { "false" } else { "true" }
+    let units_changed = if before.units == after.units { "false" } else { "true" }
+    let budget_changed = if before.max_tris == after.max_tris { "false" } else { "true" }
+    let objects = agent_record_diff(agent_node_records(before), agent_node_records(after))
+    let materials = agent_record_diff(agent_material_records(before), agent_material_records(after))
+    let lights = agent_record_diff(agent_light_records(before), agent_light_records(after))
+    "{\"changed\":$changed,\"objects\":$objects,\"materials\":$materials,\"lights\":$lights,\"camera_changed\":$camera_changed,\"units_changed\":$units_changed,\"max_tris_changed\":$budget_changed}"
+}
+
+fn agent_string_list(value: std.json.Value, context: str) -> Vec<str> fails { AgentError } {
+    let count = agent_array_len(value, context)?
+    let out = Vec.new<str>()
+    for i in 0..count {
+        let item = value.at_view(i) ?? { fail agent_invalid("invalid $context entry at index $i") }
+        let text = agent_string_value(item, "$context[$i]")?
+        if text.is_empty() {
+            fail agent_invalid("$context entries must not be empty")
+        }
+        let _ = out.push(move text)
+    }
+    out
+}
+
+fn agent_missing(message: str) -> AgentError {
+    AgentError { kind: .NotFound, message: message.clone() }
+}
+
+pub fn agent_patch_scene(move s: Scene, params: std.json.Value) -> Scene fails { AgentError } {
+    let root = params.get_view("patch") ?? params
+    agent_expect_object(root, "scene_patch params")?
+    if root.get_view("schema_version") is .Some(version_value) {
+        let version = agent_u64_value(version_value, "schema_version")?
+        if version == 0 || version > SCENE_SCHEMA_VERSION {
+            fail agent_invalid("schema_version must be 1 or $SCENE_SCHEMA_VERSION")
+        }
+    }
+    s.schema_version = SCENE_SCHEMA_VERSION
+    s.max_tris = agent_u64_field(root, "max_tris", s.max_tris)?
+    s.units = agent_string_field(root, "units", s.units)?
+    if s.units.is_empty() {
+        fail agent_invalid("units must not be empty")
+    }
+    if root.get_view("camera") is .Some(camera) {
+        s.camera = agent_camera(camera, s.camera)?
+    }
+    if root.get_view("remove_objects") is .Some(list) {
+        let names = agent_string_list(list, "remove_objects")?
+        for name in names {
+            let index = s.find(name) ?? { fail agent_missing("cannot remove missing object '$name'") }
+            let _ = s.nodes.remove(index) catch { _ => fail agent_missing("cannot remove object '$name'") }
+        }
+    }
+    if root.get_view("remove_materials") is .Some(list) {
+        let names = agent_string_list(list, "remove_materials")?
+        for name in names {
+            let index = s.find_material(name) ?? { fail agent_missing("cannot remove missing material '$name'") }
+            let _ = s.materials.remove(index) catch { _ => fail agent_missing("cannot remove material '$name'") }
+        }
+    }
+    if root.get_view("remove_lights") is .Some(list) {
+        let names = agent_string_list(list, "remove_lights")?
+        for name in names {
+            let index = s.find_light(name) ?? { fail agent_missing("cannot remove missing light '$name'") }
+            let _ = s.lights.remove(index) catch { _ => fail agent_missing("cannot remove light '$name'") }
+        }
+    }
+    if root.get_view("materials") is .Some(list) {
+        let count = agent_array_len(list, "materials")?
+        for i in 0..count {
+            let value = list.at_view(i) ?? { fail agent_invalid("invalid material at index $i") }
+            let name = agent_string_field(value, "name", "")?
+            if name.is_empty() {
+                fail agent_invalid("material patch name must not be empty")
+            }
+            let existing = s.find_material(name)
+            let base = if existing is .Some(index) {
+                s.materials[index].clone()
+            } else {
+                agent_default_material(name)
+            }
+            let material = agent_material(value, base)?
+            if existing is .Some(index) {
+                s.materials[index] = material
+            } else {
+                s.add_material(material) catch { error => fail agent_scene_error(error) }
+            }
+        }
+    }
+    if root.get_view("lights") is .Some(list) {
+        let count = agent_array_len(list, "lights")?
+        for i in 0..count {
+            let value = list.at_view(i) ?? { fail agent_invalid("invalid light at index $i") }
+            let name = agent_string_field(value, "name", "")?
+            if name.is_empty() {
+                fail agent_invalid("light patch name must not be empty")
+            }
+            let existing = s.find_light(name)
+            let base = if existing is .Some(index) {
+                s.lights[index].clone()
+            } else {
+                agent_default_light(name)
+            }
+            let light = agent_light(value, base)?
+            if existing is .Some(index) {
+                s.lights[index] = light
+            } else {
+                s.add_light(light) catch { error => fail agent_scene_error(error) }
+            }
+        }
+    }
+    let objects: Option<view std.json.Value> = if root.get_view("objects") is .Some(list) {
+        .Some(list)
+    } else {
+        root.get_view("nodes")
+    }
+    if objects is .Some(list) {
+        let count = agent_array_len(list, "objects")?
+        for i in 0..count {
+            let value = list.at_view(i) ?? { fail agent_invalid("invalid object at index $i") }
+            let name = agent_string_field(value, "name", "")?
+            if name.is_empty() {
+                fail agent_invalid("object patch name must not be empty")
+            }
+            let existing = s.find(name)
+            let base: Option<Node> = if existing is .Some(index) {
+                .Some(s.nodes[index].clone())
+            } else {
+                .None
+            }
+            let node = agent_node(value, base, s)?
+            if existing is .Some(index) {
+                s.nodes[index] = node
+            } else {
+                s.add(node) catch { error => fail agent_scene_error(error) }
+            }
+            let node_index = if existing is .Some(index) { index } else { s.nodes.len() - 1 }
+            agent_apply_pbr(mut s, node_index, value)?
+        }
+    }
+    agent_validate_scene(s)?
+    s
+}
+
+fn agent_apply_layout(move s: Scene, params: std.json.Value) -> (Scene, Vec<str>) fails { AgentError } {
+    agent_expect_object(params, "auto_layout params")?
+    let mode = if params.get_view("mode") is .Some(value) {
+        agent_string_value(value, "mode")?
+    } else if params.get_view("op") is .Some(value) {
+        agent_string_value(value, "op")?
+    } else {
+        "grid"
+    }
+    let names: Option<Vec<str>> = if params.get_view("objects") is .Some(value) {
+        .Some(agent_string_list(value, "objects")?)
+    } else if params.get_view("targets") is .Some(value) {
+        .Some(agent_string_list(value, "targets")?)
+    } else {
+        .None
+    }
+    if mode == "grid" {
+        let columns = agent_u64_field(params, "columns", 0)?
+        let gap = agent_number_field(params, "gap", 1.0)?
+        let ground = agent_number_field(params, "ground", 0.0)?
+        return layout_grid(move s, names, columns, gap, ground) catch {
+            LayoutError.Invalid { message } => fail agent_invalid(message),
+            SceneError.NotFound { name } => fail agent_missing("layout object '$name' was not found"),
+            _ => fail AgentError { kind: .InvalidScene, message: "could not compute grid layout" },
+        }
+    }
+    if mode == "align" {
+        let axis = agent_string_field(params, "axis", "x")?
+        let alignment = if params.get_view("align") is .Some(value) {
+            agent_string_value(value, "align")?
+        } else {
+            agent_string_field(params, "alignment", "min")?
+        }
+        let at = agent_optional_number_field(params, "at")?
+        return layout_align(move s, names, axis, alignment, at) catch {
+            LayoutError.Invalid { message } => fail agent_invalid(message),
+            SceneError.NotFound { name } => fail agent_missing("layout object '$name' was not found"),
+            _ => fail AgentError { kind: .InvalidScene, message: "could not compute alignment" },
+        }
+    }
+    if mode == "snap_to_ground" || mode == "snap-to-ground" || mode == "ground" {
+        let ground = agent_number_field(params, "ground", 0.0)?
+        return layout_snap_to_ground(move s, names, ground) catch {
+            LayoutError.Invalid { message } => fail agent_invalid(message),
+            SceneError.NotFound { name } => fail agent_missing("layout object '$name' was not found"),
+            _ => fail AgentError { kind: .InvalidScene, message: "could not snap objects to ground" },
+        }
+    }
+    fail agent_invalid("layout mode must be grid, align or snap_to_ground")
+}
+
+fn agent_load(dir: str, max_tris: u64) -> Scene needs { std.sys.Fs } fails { AgentError } {
+    load_scene(dir, max_tris) catch {
+        SceneError.UnsupportedSchema { version } => fail AgentError {
+            kind: .InvalidScene
+            message: "unsupported scene schema_version $version; maximum is $SCENE_SCHEMA_VERSION"
+        },
+        _ => fail AgentError { kind: .InvalidScene, message: "could not load scene" },
+    }
+}
+
+fn agent_error_envelope(error: AgentError) -> str {
+    envelope_err(EnvelopeError { kind: error.kind, message: error.message.clone() }, "null")
+}
+
+pub fn agent_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    if method == "create_scene" {
+        let created = agent_create_scene(params, max_tris) catch { error => return agent_error_envelope(error) }
+        let before = agent_load(dir, max_tris) catch { error => return agent_error_envelope(error) }
+        let before_text = scene_to_json(before)
+        let diff = agent_diff_json(before, created)
+        if !commit_scene_ok(dir, move before_text, created) {
+            return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene or history" }, "null")
+        }
+        let objects = created.nodes.len()
+        let materials = created.materials.len()
+        let lights = created.lights.len()
+        return envelope_ok("{\"created\":true,\"objects\":$objects,\"materials\":$materials,\"lights\":$lights,\"diff\":$diff}", summary_json(created))
+    }
+    if method == "scene_patch" {
+        let before = agent_load(dir, max_tris) catch { error => return agent_error_envelope(error) }
+        let before_text = scene_to_json(before)
+        let input = before.clone()
+        let updated = agent_patch_scene(move input, params) catch { error => return agent_error_envelope(error) }
+        let diff = agent_diff_json(before, updated)
+        if !commit_scene_ok(dir, move before_text, updated) {
+            return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene or history" }, "null")
+        }
+        return envelope_ok("{\"patched\":true,\"diff\":$diff}", summary_json(updated))
+    }
+    if method == "scene_diff" {
+        if params.get_view("before") is .Some(before_value) && params.get_view("after") is .Some(after_value) {
+            let before = agent_create_scene(before_value, max_tris) catch { error => return agent_error_envelope(error) }
+            let after = agent_create_scene(after_value, max_tris) catch { error => return agent_error_envelope(error) }
+            let diff = agent_diff_json(before, after)
+            return envelope_ok(diff, summary_json(after))
+        }
+        let before = agent_load(dir, max_tris) catch { error => return agent_error_envelope(error) }
+        let after = if params.get_view("scene") is .Some(value) {
+            agent_create_scene(value, max_tris) catch { error => return agent_error_envelope(error) }
+        } else if params.get_view("other") is .Some(value) {
+            agent_create_scene(value, max_tris) catch { error => return agent_error_envelope(error) }
+        } else {
+            agent_create_scene(params, max_tris) catch { error => return agent_error_envelope(error) }
+        }
+        let diff = agent_diff_json(before, after)
+        return envelope_ok(diff, summary_json(before))
+    }
+    if method == "auto_layout" {
+        let before = agent_load(dir, max_tris) catch { error => return agent_error_envelope(error) }
+        let before_text = scene_to_json(before)
+        let input = before.clone()
+        let result = agent_apply_layout(move input, params) catch { error => return agent_error_envelope(error) }
+        let updated = result.0
+        let changed = result.1
+        let changed_count = changed.len()
+        let changed_json = agent_json_strings(changed)
+        if !commit_scene_ok(dir, move before_text, updated) {
+            return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene or history" }, "null")
+        }
+        let mode = rpc_param_str(params, "mode") ?? rpc_param_str(params, "op") ?? "grid"
+        return envelope_ok("{\"layout\":\"${json_escape(mode)}\",\"changed\":$changed_count,\"objects\":$changed_json}", summary_json(updated))
+    }
+    if method == "undo" {
+        let result = history_undo(dir, max_tris) catch {
+            HistoryError.UndoUnavailable => return envelope_err(EnvelopeError { kind: .NotFound, message: "undo history is empty" }, "null"),
+            _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not restore undo history" }, "null"),
+        }
+        let restored = result.0
+        let past = result.1
+        let future = result.2
+        return envelope_ok("{\"undone\":true,\"undo\":$past,\"redo\":$future}", summary_json(restored))
+    }
+    if method == "redo" {
+        let result = history_redo(dir, max_tris) catch {
+            HistoryError.RedoUnavailable => return envelope_err(EnvelopeError { kind: .NotFound, message: "redo history is empty" }, "null"),
+            _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not restore redo history" }, "null"),
+        }
+        let restored = result.0
+        let past = result.1
+        let future = result.2
+        return envelope_ok("{\"redone\":true,\"undo\":$past,\"redo\":$future}", summary_json(restored))
+    }
+    if method == "history" {
+        let status = history_status(dir) catch {
+            _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not read history" }, "null")
+        }
+        let past = status.0
+        let future = status.1
+        let s = agent_load(dir, max_tris) catch { error => return agent_error_envelope(error) }
+        return envelope_ok("{\"undo\":$past,\"redo\":$future}", summary_json(s))
+    }
+    envelope_err(EnvelopeError { kind: .Usage, message: "unknown agent method '$method'" }, "null")
+}

@@ -1,0 +1,62 @@
+namespace blender
+
+// Deterministic ASCII STL output (Group D file formats). Facets are emitted in
+// node insertion order, then triangle index order; facet normals are computed
+// from the world-space corners, so the same scene always yields the same bytes.
+
+fn stl_push_line(move out: str, line: str) -> str {
+    if !out.is_empty() {
+        out.push("\n")
+    }
+    out.push(line)
+    out
+}
+
+fn stl_vertex_line(p: Vec3) -> str {
+    let x = format_f64(p.x)
+    let y = format_f64(p.y)
+    let z = format_f64(p.z)
+    "    vertex $x $y $z"
+}
+
+fn stl_append_mesh(move out: str, m: IndexedMesh, world: Mat4) -> str {
+    for i in 0..m.triangles.len() {
+        let t = m.triangles[i]
+        let a = world.transform_point(m.positions[t.a.to_u64()])
+        let b = world.transform_point(m.positions[t.b.to_u64()])
+        let c = world.transform_point(m.positions[t.c.to_u64()])
+        // Degenerate triangles get a zero normal instead of NaN, matching how
+        // Vec3.normalized leaves a zero vector untouched.
+        let n = b.sub(a).cross(c.sub(a)).normalized()
+        let nx = format_f64(n.x)
+        let ny = format_f64(n.y)
+        let nz = format_f64(n.z)
+        out = stl_push_line(move out, "  facet normal $nx $ny $nz")
+        out = stl_push_line(move out, "    outer loop")
+        out = stl_push_line(move out, stl_vertex_line(a))
+        out = stl_push_line(move out, stl_vertex_line(b))
+        out = stl_push_line(move out, stl_vertex_line(c))
+        out = stl_push_line(move out, "    endloop")
+        out = stl_push_line(move out, "  endfacet")
+    }
+    out
+}
+
+/// Export one mesh as a complete ASCII STL solid.
+pub fn export_mesh_stl(name: str, m: IndexedMesh) -> str {
+    let out = "solid $name"
+    let out = stl_append_mesh(move out, m, Mat4.identity())
+    stl_push_line(move out, "endsolid $name")
+}
+
+/// Export every node, in insertion order, into one ASCII STL solid with
+/// vertices transformed into world space.
+pub fn export_scene_stl(s: Scene) -> str fails { SceneError } {
+    let out = "solid blood-blender"
+    for i in 0..s.nodes.len() {
+        let name = s.nodes[i].name.clone()
+        let world = s.world_transform(name)?
+        out = stl_append_mesh(move out, s.nodes[i].mesh, world)
+    }
+    stl_push_line(move out, "endsolid blood-blender")
+}

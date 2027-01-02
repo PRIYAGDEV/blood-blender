@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op inspect snapshot rollback render export serve"
+const VERBS: str = "new add op import light inspect snapshot rollback render export serve"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -34,10 +34,14 @@ fn parse_vec3(text: str) -> Option<Vec3> {
     if parts.len() != 3 {
         return .None
     }
-    let x = std.num.parse_f64(parts[0].trim()) ?? 0.0
-    let y = std.num.parse_f64(parts[1].trim()) ?? 0.0
-    let z = std.num.parse_f64(parts[2].trim()) ?? 0.0
-    .Some(Vec3 { x, y, z })
+    let x = std.num.parse_f64(parts[0].trim()) ?? { return .None }
+    let y = std.num.parse_f64(parts[1].trim()) ?? { return .None }
+    let z = std.num.parse_f64(parts[2].trim()) ?? { return .None }
+    let value = Vec3 { x, y, z }
+    if !value.is_finite() {
+        return .None
+    }
+    .Some(value)
 }
 
 // `key=value` options kept in insertion order.
@@ -87,6 +91,51 @@ pub fn Options.vec3(o: Options, key: str, fallback: Vec3) -> Vec3 {
     } else {
         fallback
     }
+}
+
+fn parse_bool_text(text: str) -> Option<bool> {
+    if text == "1" || text == "true" || text == "on" || text == "yes" {
+        return .Some(true)
+    }
+    if text == "0" || text == "false" || text == "off" || text == "no" {
+        return .Some(false)
+    }
+    .None
+}
+
+fn cli_bool_option(o: Options, key: str, fallback: bool) -> Option<bool> {
+    if o.get(key) is .Some(text) {
+        return parse_bool_text(text)
+    }
+    .Some(fallback)
+}
+
+fn cli_number_option(o: Options, key: str, fallback: f64) -> Option<f64> {
+    if o.get(key) is .Some(text) {
+        let value = std.num.parse_f64(text.trim()) ?? { return .None }
+        if !std.f64.is_finite(value) {
+            return .None
+        }
+        return .Some(value)
+    }
+    .Some(fallback)
+}
+
+fn cli_ssaa_option(o: Options) -> Option<u32> {
+    if o.get("ssaa") is .Some(text) {
+        let value = std.num.parse_u64(text.trim()) ?? { return .None }
+        if value != 1 && value != 2 && value != 4 {
+            return .None
+        }
+        return .Some(value.to_u32())
+    }
+    .Some(default_render_options().ssaa)
+}
+
+fn cli_render_options(o: Options) -> Option<RenderOptions> {
+    let shadows = cli_bool_option(o, "shadows", default_render_options().shadows) ?? { return .None }
+    let ssaa = cli_ssaa_option(o) ?? { return .None }
+    .Some(RenderOptions { shadows, ssaa })
 }
 
 pub struct Cli {
@@ -163,8 +212,25 @@ fn load_scene(dir: str, max_tris: u64) -> Scene needs { std.sys.Fs } fails { Sce
     scene_from_json(text)?
 }
 
+fn load_scene_ok(dir: str, max_tris: u64) -> Option<Scene> needs { std.sys.Fs } {
+    let result: Option<Scene> = try { load_scene(dir, max_tris)? }
+    result
+}
+
 fn save_scene(dir: str, s: Scene) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.write_text(scene_path(dir), scene_to_json(s))?
+    std.sys.Fs.make_dir_all(dir)?
+    let path = scene_path(dir)
+    let temporary = "$path.tmp"
+    std.sys.write_text(temporary, scene_to_json(s))?
+    std.sys.Fs.rename(temporary, path)?
+}
+
+fn make_parent_dirs(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(parent) {
+        if parent != "" && parent != "." {
+            std.sys.Fs.make_dir_all(parent.to_owned())?
+        }
+    }
 }
 
 fn summary_json(s: Scene) -> str {
@@ -244,7 +310,7 @@ fn parse_material_color(o: Options) -> u32 {
     16777216u32 + acc
 }
 
-fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError } {
+fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError, PrimitiveError } {
     let m = if kind == "cube" {
         cube(o.num("size", 2.0))?
     } else if kind == "sphere" {
@@ -257,6 +323,16 @@ fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError } {
         pyramid(o.num("size", 2.0), o.num("height", 2.0))?
     } else if kind == "plane" {
         plane(o.num("size", 2.0), o.uint("divisions", 1).to_u32())?
+    } else if kind == "capsule" {
+        capsule(o.num("radius", 1.0), o.num("height", 2.0), o.uint("segments", 24).to_u32(), o.uint("rings", 6).to_u32())?
+    } else if kind == "torus" {
+        torus(o.num("major_radius", o.num("major-radius", 1.5)), o.num("minor_radius", o.num("minor-radius", 0.5)), o.uint("segments", 24).to_u32(), o.uint("rings", 12).to_u32())?
+    } else if kind == "lathe" {
+        let text = o.get("profile") ?? {
+            fail PrimitiveError.Invalid { message: "lathe requires profile=r,y;r,y;..." }
+        }
+        let profile = parse_lathe_profile(text)?
+        lathe(profile, o.uint("segments", 24).to_u32())?
     } else {
         fail .BudgetExceeded { wanted: 0, cap: 0 }
     }
@@ -269,29 +345,48 @@ fn make_primitive(kind: str, o: Options) -> IndexedMesh fails { MeshError } {
 
 fn run_add(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if cli.positional.len() < 2 {
-        return fail_with(.Usage, "add needs a primitive: add cube|sphere|cylinder|cone|pyramid|plane --name N", cli.json, "null")
+        return fail_with(.Usage, "add needs a primitive: add cube|sphere|cylinder|cone|pyramid|plane|capsule|lathe|torus --name N", cli.json, "null")
     }
     let kind = cli.positional[1].clone()
-    let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane"
+    let known = kind == "cube" || kind == "sphere" || kind == "cylinder" || kind == "cone" || kind == "pyramid" || kind == "plane" || kind == "capsule" || kind == "lathe" || kind == "torus"
     if !known {
-        return fail_with(.Usage, "unknown primitive '$kind'. expected cube, sphere, cylinder, cone, pyramid or plane", cli.json, "null")
+        return fail_with(.Usage, "unknown primitive '$kind'. expected cube, sphere, cylinder, cone, pyramid, plane, capsule, lathe or torus", cli.json, "null")
     }
     let name = cli.opts.get("name") ?? kind.clone()
+    let material_patch = material_patch_from_options(cli.opts) catch {
+        MaterialError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null")
+    }
     let mesh = make_primitive(kind, cli.opts) catch {
+        PrimitiveError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         _ => return fail_with(.InvalidMesh, "could not build primitive '$kind'", cli.json, "null")
     }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
-    let node = Node { name: name.clone(), parent: .None, transform: default_transform(), mesh }
+    let transform = Transform {
+        pos: cli.opts.vec3("pos", zero3())
+        rot_deg: cli.opts.vec3("rot", zero3())
+        scale: cli.opts.vec3("scale", one3())
+    }
+    let node = Node { name: name.clone(), parent: .None, transform, mesh }
+    let before_text = scene_to_json(s)
     let added = try { s.add(node)? }
     match added {
         .Err(.DuplicateName { .. }) => fail_with(.DuplicateName, "an object named '$name' already exists", cli.json, "null"),
         .Err(.BudgetExceeded { wanted, cap }) => fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
         .Err(_) => fail_with(.InvalidScene, "could not add object '$name'", cli.json, "null"),
         .Ok(()) => {
-            save_scene(cli.dir, s) catch {
-                _ => return fail_with(.Io, "could not save scene", cli.json, "null")
+            if options_have_pbr(cli.opts) {
+                apply_material_patch(mut s, s.nodes.len() - 1, material_patch) catch {
+                    MaterialError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+                    SceneError.DuplicateName { name } => return fail_with(.DuplicateName, "duplicate material name '$name'", cli.json, "null"),
+                    SceneError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+                    SceneError.NotFound { name } => return fail_with(.NotFound, "material reference '$name' was not found", cli.json, "null"),
+                    SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => return fail_with(.InvalidScene, "could not apply material", cli.json, "null"),
+                }
+            }
+            if !commit_scene_ok(cli.dir, move before_text, s) {
+                return fail_with(.Io, "could not save scene", cli.json, "null")
             }
             let summary = summary_json(s)
             ok_with("{\"added\":\"$name\"}", cli.json, summary)
@@ -299,10 +394,50 @@ fn run_add(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+fn run_light(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let active = active_directional_light(s)
+    let direction = if cli.opts.get("direction") is .Some(text) {
+        parse_vec3(text) ?? {
+            return fail_with(.Usage, "direction must be finite x,y,z", cli.json, "null")
+        }
+    } else {
+        active.direction
+    }
+    let intensity = if cli.opts.get("intensity") is .Some(_) {
+        cli_number_option(cli.opts, "intensity", active.energy)
+    } else {
+        cli_number_option(cli.opts, "energy", active.energy)
+    } ?? {
+        return fail_with(.Usage, "light intensity must be a finite number", cli.json, "null")
+    }
+    let color = cli.opts.get("color") ?? active.color
+    let shadows = cli_bool_option(cli.opts, "shadows", active.shadows) ?? {
+        return fail_with(.Usage, "shadows expects true/false, on/off, yes/no or 1/0", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    set_directional_light(mut s, cli.opts.get("name"), direction, intensity, color, shadows) catch {
+        LightError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+        SceneError.DuplicateName { name } => return fail_with(.DuplicateName, "duplicate light name '$name'", cli.json, "null"),
+        SceneError.BudgetExceeded { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => return fail_with(.InvalidScene, "could not set directional light", cli.json, "null"),
+    }
+    if !commit_scene_ok(cli.dir, move before_text, s) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    let state = light_state_json(active_directional_light(s))
+    ok_with("{\"light\":$state}", cli.json, summary_json(s))
+}
+
 fn run_new(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let before = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let before_text = scene_to_json(before)
     let s = Scene.new(cli.max_tris)
-    save_scene(cli.dir, s) catch {
-        _ => return fail_with(.Io, "could not create scene file", cli.json, "null")
+    if !commit_scene_ok(cli.dir, move before_text, s) {
+        return fail_with(.Io, "could not create scene file", cli.json, "null")
     }
     ok_with("{\"created\":true}", cli.json, summary_json(s))
 }
@@ -315,18 +450,57 @@ fn run_inspect(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with(report, cli.json, summary_json(s))
 }
 
+fn run_import(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = if cli.positional.len() > 1 {
+        cli.positional[1].clone()
+    } else {
+        cli.opts.get("file") ?? ""
+    }
+    if path.is_empty() {
+        return fail_with(.Usage, "import needs an OBJ path: import <file.obj> [--name N]", cli.json, "null")
+    }
+    let name = cli.opts.get("name") ?? obj_default_name(path)
+    let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    let updated = import_obj_scene(s, path, name) catch {
+        ObjError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+        SceneError.DuplicateName { name } => return fail_with(.DuplicateName, "an object named '$name' already exists", cli.json, "null"),
+        SceneError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+        SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => return fail_with(.InvalidScene, "could not import OBJ into scene", cli.json, "null"),
+        std.sys.IoError { .. } => return fail_with(.Io, "could not read OBJ '$path'", cli.json, "null"),
+        std.Malformed { .. } => return fail_with(.InvalidParams, "OBJ '$path' is not valid UTF-8", cli.json, "null"),
+    }
+    if !commit_scene_ok(cli.dir, move before_text, updated) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    let escaped_name = json_escape(name)
+    let escaped_path = json_escape(path)
+    ok_with("{\"imported\":\"$escaped_name\",\"path\":\"$escaped_path\"}", cli.json, summary_json(updated))
+}
+
 fn run_export(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let out = cli.opts.get("out") ?? "out.obj"
+    let format = export_format_for_path(out, cli.opts.get("format")) ?? {
+        return fail_with(.Usage, "format must be obj, gltf, ply or stl", cli.json, "null")
+    }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
-    let text = export_scene_obj(s) catch {
-        _ => return fail_with(.InvalidScene, "could not export scene", cli.json, "null")
+    let text = export_scene_format(s, format) catch {
+        FileFormatError.Invalid { message } => return fail_with(.InvalidScene, message, cli.json, "null"),
+        SceneError.BudgetExceeded { .. } | SceneError.DuplicateName { .. } | SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => return fail_with(.InvalidScene, "could not export scene", cli.json, "null"),
+    }
+    make_parent_dirs(out) catch {
+        error => return fail_with(.Io, "could not create parent directory for '$out': $error", cli.json, "null")
     }
     std.sys.write_text(out, text) catch {
         _ => return fail_with(.Io, "could not write '$out'", cli.json, "null")
     }
-    ok_with("{\"exported\":\"$out\"}", cli.json, summary_json(s))
+    let escaped_out = json_escape(out)
+    let format_name = export_format_name(format)
+    ok_with("{\"exported\":\"$escaped_out\",\"format\":\"$format_name\"}", cli.json, summary_json(s))
 }
 
 fn parse_view(text: str) -> Option<View> {
@@ -351,33 +525,85 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let out = cli.opts.get("out") ?? "render.png"
     let width = cli.opts.uint("width", 512).to_u32()
     let height = cli.opts.uint("height", 512).to_u32()
+    let options = cli_render_options(cli.opts) ?? {
+        return fail_with(.Usage, "invalid render options; shadows expects a boolean and ssaa expects 1, 2 or 4", cli.json, "null")
+    }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
-    let png = render_png(s, view, width, height) catch {
+    let png = render_png_with_options(s, view, width, height, options) catch {
         _ => return fail_with(.InvalidMesh, "could not render scene", cli.json, "null")
+    }
+    make_parent_dirs(out) catch {
+        error => return fail_with(.Io, "could not create parent directory for '$out': $error", cli.json, "null")
     }
     std.sys.Fs.write(out, png) catch {
         _ => return fail_with(.Io, "could not write '$out'", cli.json, "null")
     }
-    ok_with("{\"rendered\":\"$out\",\"view\":\"$view_text\"}", cli.json, summary_json(s))
+    let ssaa = options.ssaa
+    let shadows = inspect_bool(options.shadows)
+    let light = light_state_json(active_directional_light(s))
+    ok_with("{\"rendered\":\"$out\",\"view\":\"$view_text\",\"ssaa\":$ssaa,\"shadows\":$shadows,\"light\":$light}", cli.json, summary_json(s))
+}
+
+fn parse_boolean_mode(text: str) -> Option<BoolOp> {
+    if text == "union" {
+        return .Some(BoolOp.Union)
+    }
+    if text == "difference" {
+        return .Some(BoolOp.Diff)
+    }
+    if text == "intersection" {
+        return .Some(BoolOp.Intersection)
+    }
+    .None
+}
+
+fn boolean_resolution(o: Options) -> Option<u32> {
+    let text = o.get("resolution") ?? "16"
+    let value = std.num.parse_u64(text.trim()) ?? { return .None }
+    if value > 4294967295u64 {
+        return .None
+    }
+    .Some(value.to_u32())
 }
 
 // Apply one operation to the named object, replacing its mesh in place.
-fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError } {
+fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { SceneError, MeshError, MaterialError, BooleanError } {
     let index = s.find(target) ?? {
         fail .NotFound { name: target.clone() }
     }
     if op == "material" || op == "color" {
-        let next_mat = parse_material_color(o)
-        s.nodes[index].mesh.material_id = next_mat
+        let patch = material_patch_from_options(o)?
+        apply_material_patch(mut s, index, patch)?
         return s
+    }
+    if op == "transform" {
+        let current = s.nodes[index].transform
+        s.nodes[index].transform = Transform {
+            pos: o.vec3("pos", current.pos)
+            rot_deg: o.vec3("rot", current.rot_deg)
+            scale: o.vec3("scale", current.scale)
+        }
+        return s
+    }
+    if op == "boolean" {
+        let mode = o.get("mode") ?? ""
+        let operation = parse_boolean_mode(mode) ?? {
+            fail BooleanError.Invalid { message: "boolean mode must be union, difference or intersection" }
+        }
+        let other = o.get("with") ?? ""
+        if other.is_empty() {
+            fail BooleanError.Invalid { message: "boolean requires with=<other object name>" }
+        }
+        let resolution = boolean_resolution(o) ?? {
+            fail BooleanError.Invalid { message: "boolean resolution must be a non-negative u32 integer" }
+        }
+        return apply_to_scene(s, target, other, operation, resolution)?
     }
     let node = s.nodes[index]
     let local = node.mesh
-    let updated = if op == "transform" {
-        transform(local, o.vec3("pos", node.transform.pos), o.vec3("rot", Vec3 { x: 0.0, y: 0.0, z: 0.0 }), o.vec3("scale", Vec3 { x: 1.0, y: 1.0, z: 1.0 }))
-    } else if op == "extrude" {
+    let updated = if op == "extrude" {
         extrude(local, o.num("distance", 0.1))?
     } else if op == "subdivide" {
         subdivide(local, o.uint("levels", 1).to_u32())?
@@ -389,6 +615,7 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         parent: node.parent.clone()
         transform: node.transform
         mesh: updated
+        material: node.material.clone()
     }
     s.nodes[index] = replaced
     s
@@ -416,24 +643,28 @@ fn run_op(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let target = cli.positional[1].clone()
     let op = cli.positional[2].clone()
-    let known = op == "transform" || op == "extrude" || op == "subdivide" || op == "bevel" || op == "material" || op == "color"
+    let known = op == "transform" || op == "extrude" || op == "subdivide" || op == "bevel" || op == "material" || op == "color" || op == "boolean"
     if !known {
-        return fail_with(.Usage, "unknown operation '$op'. expected transform, extrude, subdivide, bevel, material or color", cli.json, "null")
+        return fail_with(.Usage, "unknown operation '$op'. expected transform, extrude, subdivide, bevel, material, color or boolean", cli.json, "null")
     }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
+    let before_text = scene_to_json(s)
     let updated = apply_op(move s, target, op, cli.opts) catch {
-        SceneError.NotFound { .. } => return fail_with(.NotFound, "no object named '$target'", cli.json, "null"),
+        SceneError.NotFound { name } => return fail_with(.NotFound, "no object named '$name'", cli.json, "null"),
         SceneError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+        MeshError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+        MaterialError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+        BooleanError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         _ => return fail_with(.InvalidMesh, "could not apply '$op' to '$target'", cli.json, "null"),
     }
     let budget = try { updated.check_budget()? }
     match budget {
         .Err(.BudgetExceeded { wanted, cap }) => fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
         _ => {
-            save_scene(cli.dir, updated) catch {
-                _ => return fail_with(.Io, "could not save scene", cli.json, "null")
+            if !commit_scene_ok(cli.dir, move before_text, updated) {
+                return fail_with(.Io, "could not save scene", cli.json, "null")
             }
             ok_with("{\"object\":\"$target\",\"op\":\"$op\"}", cli.json, summary_json(updated))
         },
@@ -466,11 +697,15 @@ fn run_rollback(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         return fail_with(.Usage, "rollback needs a snapshot name", cli.json, "null")
     }
     let name = cli.positional[1].clone()
+    let before = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let before_text = scene_to_json(before)
     let restored = snapshot_read(cli.dir, name) catch {
         _ => return fail_with(.NotFound, "no snapshot named '$name'", cli.json, "null")
     }
-    save_scene(cli.dir, restored) catch {
-        _ => return fail_with(.Io, "could not restore snapshot '$name'", cli.json, "null")
+    if !commit_scene_ok(cli.dir, move before_text, restored) {
+        return fail_with(.Io, "could not restore snapshot '$name'", cli.json, "null")
     }
     ok_with("{\"restored\":\"$name\"}", cli.json, summary_json(restored))
 }
@@ -484,12 +719,16 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_new(cli)
     } else if verb == "add" {
         run_add(cli)
+    } else if verb == "light" {
+        run_light(cli)
     } else if verb == "inspect" {
         run_inspect(cli)
     } else if verb == "export" {
         run_export(cli)
     } else if verb == "op" {
         run_op(cli)
+    } else if verb == "import" {
+        run_import(cli)
     } else if verb == "snapshot" {
         run_snapshot(cli)
     } else if verb == "rollback" {

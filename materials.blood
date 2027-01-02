@@ -1,0 +1,238 @@
+namespace blender
+
+@derive(Show) pub enum MaterialError {
+    Invalid { message: str },
+}
+
+pub struct MaterialPatch {
+    pub color: Option<str>
+    pub material_id: Option<u32>
+    pub metallic: Option<f64>
+    pub roughness: Option<f64>
+    pub emission: Option<f64>
+}
+
+@derive(Copy) pub struct ResolvedMaterial {
+    pub base: Vec3
+    pub metallic: f64
+    pub roughness: f64
+    pub emission: f64
+}
+
+fn material_invalid(message: str) -> MaterialError {
+    MaterialError.Invalid { message: message.clone() }
+}
+
+pub fn color_to_id(raw: str) -> u32 fails { MaterialError } {
+    let start: u64 = if raw.len() == 7 && raw.byte(0) == 35u8 { 1 } else { 0 }
+    if raw.len() - start != 6 {
+        fail material_invalid("color must use #rrggbb or rrggbb")
+    }
+    let acc: u32 = 0u32
+    for i in 0..6 {
+        let nib = hex_nibble(raw.byte(start + i)) ?? {
+            fail material_invalid("color must contain only hexadecimal digits")
+        }
+        acc = acc * 16u32 + nib
+    }
+    16777216u32 + acc
+}
+
+pub fn color_to_vec3(raw: str) -> Vec3 fails { MaterialError } {
+    let id = color_to_id(raw)?
+    let rgb = id - 16777216u32
+    Vec3 {
+        x: ((rgb / 65536u32) % 256u32).to_f64() / 255.0,
+        y: ((rgb / 256u32) % 256u32).to_f64() / 255.0,
+        z: (rgb % 256u32).to_f64() / 255.0,
+    }
+}
+
+pub fn id_to_vec3(id: u32) -> Vec3 {
+    if id >= 16777216u32 {
+        let rgb = id - 16777216u32
+        return Vec3 {
+            x: ((rgb / 65536u32) % 256u32).to_f64() / 255.0,
+            y: ((rgb / 256u32) % 256u32).to_f64() / 255.0,
+            z: (rgb % 256u32).to_f64() / 255.0,
+        }
+    }
+    Vec3 {
+        x: (150.0 + id.to_f64() % 61.0) / 255.0,
+        y: (174.0 + id.to_f64() % 47.0) / 255.0,
+        z: (205.0 + id.to_f64() % 37.0) / 255.0,
+    }
+}
+
+pub fn id_to_color(id: u32) -> str {
+    let rgb = if id >= 16777216u32 {
+        id - 16777216u32
+    } else {
+        let r = (150u32 + id % 61u32) & 255u32
+        let g = (174u32 + id % 47u32) & 255u32
+        let b = (205u32 + id % 37u32) & 255u32
+        r * 65536u32 + g * 256u32 + b
+    }
+    let digits = "0123456789abcdef"
+    let out = "#"
+    let shifts = [20u32, 16u32, 12u32, 8u32, 4u32, 0u32]
+    for shift in shifts {
+        let nibble = ((rgb >> shift) & 15u32).to_u64()
+        out.push(digits[nibble..nibble + 1].clone())
+    }
+    out
+}
+
+fn optional_number(o: Options, key: str) -> Option<f64> fails { MaterialError } {
+    if o.get(key) is .Some(text) {
+        let value = std.num.parse_f64(text.trim()) catch {
+            _ => fail material_invalid("$key must be a number")
+        }
+        if !std.f64.is_finite(value) {
+            fail material_invalid("$key must be finite")
+        }
+        return .Some(value)
+    }
+    .None
+}
+
+fn validate_unit(value: Option<f64>, key: str) -> () fails { MaterialError } {
+    if value is .Some(number) {
+        if number < 0.0 || number > 1.0 {
+            fail material_invalid("$key must be between 0 and 1")
+        }
+    }
+}
+
+pub fn material_patch_from_options(o: Options) -> MaterialPatch fails { MaterialError } {
+    let color = if o.get("color") is .Some(raw) {
+        let _ = color_to_id(raw)?
+        Option<str>.Some(raw)
+    } else {
+        Option<str>.None
+    }
+    let material_id = if o.get("material_id") is .Some(text) {
+        let value = std.num.parse_u64(text.trim()) catch {
+            _ => fail material_invalid("material_id must be a non-negative integer")
+        }
+        if value > 4294967295u64 {
+            fail material_invalid("material_id must fit in u32")
+        }
+        Option<u32>.Some(value.to_u32())
+    } else {
+        Option<u32>.None
+    }
+    let patch = MaterialPatch {
+        color
+        material_id
+        metallic: optional_number(o, "metallic")?
+        roughness: optional_number(o, "roughness")?
+        emission: optional_number(o, "emission")?
+    }
+    validate_unit(patch.metallic, "metallic")?
+    validate_unit(patch.roughness, "roughness")?
+    if patch.emission is .Some(value) && value < 0.0 {
+        fail material_invalid("emission must be non-negative")
+    }
+    patch
+}
+
+pub fn options_have_pbr(o: Options) -> bool {
+    o.get("metallic") is .Some(_) || o.get("roughness") is .Some(_) || o.get("emission") is .Some(_)
+}
+
+fn apply_to_material(move base: Material, patch: MaterialPatch) -> Material {
+    if patch.color is .Some(color) {
+        base.base_color = color.clone()
+    } else if patch.material_id is .Some(id) {
+        base.base_color = id_to_color(id)
+    }
+    if patch.metallic is .Some(value) {
+        base.metallic = value
+    }
+    if patch.roughness is .Some(value) {
+        base.roughness = value
+    }
+    if patch.emission is .Some(value) {
+        base.emission = value
+    }
+    base
+}
+
+fn unique_material_name(s: Scene, node_name: str) -> str {
+    let base = "${node_name}__material"
+    if s.find_material(base).is_none() {
+        return base
+    }
+    let suffix: u64 = 2
+    loop {
+        let candidate = "${base}~$suffix"
+        if s.find_material(candidate).is_none() {
+            return candidate
+        }
+        suffix += 1
+    }
+}
+
+pub fn apply_material_patch(mut s: Scene, node_index: u64, patch: MaterialPatch) -> () fails { MaterialError, SceneError } {
+    if node_index >= s.nodes.len() {
+        fail material_invalid("material target node index is out of range")
+    }
+    if s.nodes[node_index].material is .Some(name) {
+        let index = s.find_material(name) ?? {
+            fail material_invalid("object references unknown material '$name'")
+        }
+        let updated = apply_to_material(s.materials[index].clone(), patch)
+        let material_id = color_to_id(updated.base_color)?
+        s.materials[index] = updated
+        s.nodes[node_index].mesh.material_id = material_id
+        return
+    }
+    if patch.metallic is .None && patch.roughness is .None && patch.emission is .None {
+        if patch.color is .Some(color) {
+            s.nodes[node_index].mesh.material_id = color_to_id(color)?
+        } else if patch.material_id is .Some(id) {
+            s.nodes[node_index].mesh.material_id = id
+        } else {
+            s.nodes[node_index].mesh.material_id = 0u32
+        }
+        return
+    }
+    let name = unique_material_name(s, s.nodes[node_index].name)
+    let base = Material {
+        name: name.clone()
+        base_color: patch.color.clone() ?? id_to_color(s.nodes[node_index].mesh.material_id)
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+        alpha: 1.0
+    }
+    let updated = apply_to_material(base, patch)
+    let material_id = color_to_id(updated.base_color)?
+    s.add_material(updated)?
+    s.nodes[node_index].material = .Some(name)
+    s.nodes[node_index].mesh.material_id = material_id
+}
+
+pub fn resolved_material(s: Scene, node_index: u64) -> ResolvedMaterial {
+    if s.nodes[node_index].material is .Some(name) {
+        if s.find_material(name) is .Some(index) {
+            let material = s.materials[index]
+            let base = color_to_vec3(material.base_color) catch {
+                MaterialError.Invalid { .. } => id_to_vec3(s.nodes[node_index].mesh.material_id)
+            }
+            return ResolvedMaterial {
+                base
+                metallic: material.metallic
+                roughness: material.roughness
+                emission: material.emission
+            }
+        }
+    }
+    ResolvedMaterial {
+        base: id_to_vec3(s.nodes[node_index].mesh.material_id)
+        metallic: 0.0
+        roughness: 0.5
+        emission: 0.0
+    }
+}

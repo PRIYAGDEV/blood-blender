@@ -7,6 +7,13 @@ fn rpc_request(id: str, method: str, params: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
 }
 
+fn rpc_test_roundtrip_mesh(mesh: IndexedMesh) -> IndexedMesh fails { SceneError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(Node { name: "mesh", parent: .None, transform: default_transform(), mesh: mesh.clone() })?
+    let restored = scene_from_json(scene_to_json(s))?
+    restored.nodes[0].mesh.clone()
+}
+
 test "rpc inspect returns an envelope with ok true" {
     provide { std.sys.MemFs } {
         let line = rpc_request("1", "inspect", "{}")
@@ -125,5 +132,454 @@ test "rpc render rejects unknown views" {
         assert response.contains("\"id\":4")
         assert response.contains("\"ok\":false")
         assert response.contains("\"code\":\"usage\"")
+    }
+}
+
+test "rpc v02 add cone applies color position and scale without baking mesh" {
+    provide { std.sys.MemFs } {
+        let params = r##"{"kind":"cone","name":"c","radius":1,"height":2,"segments":8,"color":"#ff0000","pos":"3,4,5","scale":"2,2,2"}"##
+        let response = handle_line(rpc_request("20", "add", params), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"ok\":true")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert s.nodes[0].mesh.material_id == 33488896u32
+        assert s.nodes[0].mesh.triangles.len() == 16
+        assert approx(s.nodes[0].transform.pos.x, 3.0, 0.000000001)
+        assert approx(s.nodes[0].transform.pos.y, 4.0, 0.000000001)
+        assert approx(s.nodes[0].transform.scale.x, 2.0, 0.000000001)
+        assert approx(s.nodes[0].mesh.positions[0].y, -1.0, 0.000000001)
+        let box = s.world_aabb("c")?
+        assert approx(box.min.x, 1.0, 0.000000001)
+        assert approx(box.max.x, 5.0, 0.000000001)
+        assert approx(box.min.y, 2.0, 0.000000001)
+        assert approx(box.max.y, 6.0, 0.000000001)
+    }
+}
+
+test "rpc v02 transform updates full TRS and preserves it on later patches" {
+    provide { std.sys.MemFs } {
+        let _ = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\",\"size\":2}"), ".", DEFAULT_MAX_TRIS)
+        let moved = handle_line(rpc_request("2", "op", "{\"target\":\"c\",\"op\":\"transform\",\"pos\":\"1,0,0\",\"rot\":\"0,90,0\",\"scale\":\"2,3,4\"}"), ".", DEFAULT_MAX_TRIS)
+        assert moved.contains("\"ok\":true")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert approx(s.nodes[0].transform.rot_deg.y, 90.0, 0.000000001)
+        assert approx(s.nodes[0].transform.scale.y, 3.0, 0.000000001)
+        assert approx(s.nodes[0].mesh.positions[0].x, -1.0, 0.000000001)
+        let box = s.world_aabb("c")?
+        assert approx(box.min.x, -3.0, 0.000000001)
+        assert approx(box.max.x, 5.0, 0.000000001)
+        assert approx(box.min.y, -3.0, 0.000000001)
+        assert approx(box.max.y, 3.0, 0.000000001)
+        let patched = handle_line(rpc_request("3", "op", "{\"target\":\"c\",\"op\":\"transform\",\"pos\":\"2,0,0\"}"), ".", DEFAULT_MAX_TRIS)
+        assert patched.contains("\"ok\":true")
+        let updated = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert approx(updated.nodes[0].transform.rot_deg.y, 90.0, 0.000000001)
+        assert approx(updated.nodes[0].transform.scale.z, 4.0, 0.000000001)
+        let moved_box = updated.world_aabb("c")?
+        assert approx(moved_box.min.x, -2.0, 0.000000001)
+        assert approx(moved_box.max.x, 6.0, 0.000000001)
+    }
+}
+
+test "rpc v02 pyramid sphere rings and plane divisions match direct primitives" {
+    provide { std.sys.MemFs } {
+        let _ = handle_line(rpc_request("1", "add", "{\"kind\":\"pyramid\",\"name\":\"p\",\"size\":2,\"height\":3}"), ".", DEFAULT_MAX_TRIS)
+        let _ = handle_line(rpc_request("2", "add", "{\"kind\":\"sphere\",\"name\":\"s\",\"segments\":6,\"rings\":4}"), ".", DEFAULT_MAX_TRIS)
+        let _ = handle_line(rpc_request("3", "add", "{\"kind\":\"plane\",\"name\":\"g\",\"divisions\":3}"), ".", DEFAULT_MAX_TRIS)
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert mesh_hash_with_normals(s.nodes[0].mesh) == mesh_hash_with_normals(rpc_test_roundtrip_mesh(pyramid(2.0, 3.0)?)?)
+        assert mesh_hash_with_normals(s.nodes[1].mesh) == mesh_hash_with_normals(rpc_test_roundtrip_mesh(sphere(1.0, 6u32, 4u32)?)?)
+        assert mesh_hash_with_normals(s.nodes[2].mesh) == mesh_hash_with_normals(rpc_test_roundtrip_mesh(plane(2.0, 3u32)?)?)
+    }
+}
+
+test "rpc existing add participates in undo and redo" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let undone = handle_line(rpc_request("2", "undo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert undone.contains("\"ok\":true")
+        assert load_scene(".", DEFAULT_MAX_TRIS)?.nodes.is_empty()
+        let redone = handle_line(rpc_request("3", "redo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert redone.contains("\"ok\":true")
+        assert load_scene(".", DEFAULT_MAX_TRIS)?.nodes.len() == 1
+    }
+}
+
+test "rpc group-b add and op material persist PBR and truecolor" {
+    provide { std.sys.MemFs } {
+        let add_params = r##"{"kind":"cube","name":"box","color":"#ff0000","metallic":0.7,"roughness":0.25,"emission":0.5}"##
+        let added = handle_line(rpc_request("1", "add", add_params), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert s.nodes[0].material == .Some("box__material")
+        assert s.materials.len() == 1
+        assert approx(s.materials[0].metallic, 0.7, 0.000000001)
+        assert approx(s.materials[0].roughness, 0.25, 0.000000001)
+        assert approx(s.materials[0].emission, 0.5, 0.000000001)
+        let op_params = r##"{"target":"box","op":"material","color":"#00ff00","roughness":0.6,"emission":1.2}"##
+        let updated = handle_line(rpc_request("2", "op", op_params), ".", DEFAULT_MAX_TRIS)
+        assert updated.contains("\"ok\":true")
+        let changed = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert changed.materials[0].base_color == "#00ff00"
+        assert approx(changed.materials[0].metallic, 0.7, 0.000000001)
+        assert approx(changed.materials[0].roughness, 0.6, 0.000000001)
+        assert approx(changed.materials[0].emission, 1.2, 0.000000001)
+        assert scene_to_json(scene_from_json(scene_to_json(changed))?) == scene_to_json(changed)
+        let before = std.sys.Fs.read_text("scene.json")?
+        let invalid = handle_line(rpc_request("3", "op", "{\"target\":\"box\",\"op\":\"material\",\"metallic\":2}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert invalid.contains("invalid_params")
+        assert std.sys.Fs.read_text("scene.json")? == before
+    }
+}
+
+test "rpc group-b light and render options are strict and deterministic" {
+    provide { std.sys.MemFs } {
+        let _ = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), ".", DEFAULT_MAX_TRIS)
+        let light_params = r##"{"name":"sun","direction":[0,-2,0],"intensity":2.5,"color":"#ffffff","shadows":true}"##
+        let light = handle_line(rpc_request("2", "light", light_params), ".", DEFAULT_MAX_TRIS)
+        assert light.contains("\"ok\":true")
+        assert light.contains("\"intensity\":2.5")
+        assert light.contains("\"direction\":[0,-1,0]")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert s.lights.len() == 1
+        assert s.lights[0].shadows
+        assert approx(s.lights[0].energy, 2.5, 0.000000001)
+        let render_params = "{\"view\":\"iso\",\"out\":\"group-b.png\",\"width\":16,\"height\":16,\"ssaa\":4,\"shadows\":false}"
+        let first = handle_line(rpc_request("3", "render", render_params), ".", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        assert first.contains("\"ssaa\":4")
+        assert first.contains("\"shadows\":false")
+        let first_png = std.sys.Fs.read("group-b.png")?
+        let second = handle_line(rpc_request("3", "render", render_params), ".", DEFAULT_MAX_TRIS)
+        assert first == second
+        assert first_png == std.sys.Fs.read("group-b.png")?
+        let bad_light = handle_line(rpc_request("4", "light", "{\"intensity\":-1}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_light.contains("\"ok\":false")
+        assert bad_light.contains("invalid_params")
+        let bad_ssaa = handle_line(rpc_request("5", "render", "{\"ssaa\":3}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_ssaa.contains("\"ok\":false")
+        assert bad_ssaa.contains("invalid_params")
+        let bad_shadows = handle_line(rpc_request("6", "render", "{\"shadows\":\"yes\"}"), ".", DEFAULT_MAX_TRIS)
+        assert bad_shadows.contains("\"ok\":false")
+        assert bad_shadows.contains("invalid_params")
+    }
+}
+
+test "rpc group-b create_scene accepts object PBR and intensity alias" {
+    provide { std.sys.MemFs } {
+        let params = r##"{
+            "materials":[{"name":"paint","base_color":"#123456","roughness":0.3}],
+            "lights":[{"name":"key","kind":"directional","direction":[0,-1,0],"intensity":3,"shadows":false}],
+            "objects":[{"name":"box","kind":"cube","material":"paint","metallic":0.9,"emission":0.4}]
+        }"##
+        let response = handle_line(rpc_request("1", "create_scene", params), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"ok\":true")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert approx(s.lights[0].energy, 3.0, 0.000000001)
+        assert !s.lights[0].shadows
+        assert approx(s.materials[0].metallic, 0.9, 0.000000001)
+        assert approx(s.materials[0].roughness, 0.3, 0.000000001)
+        assert approx(s.materials[0].emission, 0.4, 0.000000001)
+    }
+}
+
+test "rpc group-c capsule and lathe adds persist exact geometry" {
+    provide { std.sys.MemFs } {
+        let capsule_response = handle_line(rpc_request("1", "add", "{\"kind\":\"capsule\",\"name\":\"cap\",\"radius\":0.75,\"height\":2,\"segments\":8,\"rings\":3}"), ".", DEFAULT_MAX_TRIS)
+        assert capsule_response.contains("\"ok\":true")
+        let lathe_response = handle_line(rpc_request("2", "add", "{\"kind\":\"lathe\",\"name\":\"revolved\",\"profile\":[[0,-1],[1,-1],[1,1],[0,1]],\"segments\":8}"), ".", DEFAULT_MAX_TRIS)
+        assert lathe_response.contains("\"ok\":true")
+        let s = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert s.nodes.len() == 2
+        assert s.nodes[0].mesh.positions.len() == 50
+        assert s.nodes[0].mesh.triangles.len() == 96
+        assert watertight(s.nodes[0].mesh)
+        assert manifold(s.nodes[0].mesh)
+        assert s.nodes[1].mesh.positions.len() == 18
+        assert s.nodes[1].mesh.triangles.len() == 32
+        assert watertight(s.nodes[1].mesh)
+        assert manifold(s.nodes[1].mesh)
+        let restored = scene_from_json(scene_to_json(s))?
+        assert mesh_hash_with_normals(restored.nodes[0].mesh) == mesh_hash_with_normals(s.nodes[0].mesh)
+        assert mesh_hash_with_normals(restored.nodes[1].mesh) == mesh_hash_with_normals(s.nodes[1].mesh)
+    }
+}
+
+test "rpc group-c create_scene primitives are byte deterministic" {
+    provide { std.sys.MemFs } {
+        let params = r##"{"objects":[{"name":"cap","kind":"capsule","radius":0.5,"height":1,"segments":8,"rings":2},{"name":"revolved","kind":"lathe","profile":[[0,-1],[1,-1],[1,1],[0,1]],"segments":8}]}"##
+        let first = handle_line(rpc_request("1", "create_scene", params), "a", DEFAULT_MAX_TRIS)
+        let second = handle_line(rpc_request("1", "create_scene", params), "b", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        assert first == second
+        assert std.sys.Fs.read_text("a/scene.json")? == std.sys.Fs.read_text("b/scene.json")?
+        assert std.sys.Fs.read_text("a/.history.json")? == std.sys.Fs.read_text("b/.history.json")?
+    }
+}
+
+test "rpc group-c invalid lathe leaves scene and history untouched" {
+    provide { std.sys.MemFs } {
+        let initial = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"base\"}"), ".", DEFAULT_MAX_TRIS)
+        assert initial.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let negative = handle_line(rpc_request("2", "add", "{\"kind\":\"lathe\",\"name\":\"bad\",\"profile\":[[0,0],[-1,1]]}"), ".", DEFAULT_MAX_TRIS)
+        assert negative.contains("\"ok\":false")
+        assert negative.contains("invalid_params")
+        assert negative.contains("radius")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+        let tiny_negative = handle_line(rpc_request("5", "add", "{\"kind\":\"lathe\",\"name\":\"bad\",\"profile\":[[0,0],[-0.0000001,1]]}"), ".", DEFAULT_MAX_TRIS)
+        assert tiny_negative.contains("\"ok\":false")
+        assert tiny_negative.contains("invalid_params")
+        assert tiny_negative.contains("radius")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+        let missing = handle_line(rpc_request("3", "add", "{\"kind\":\"lathe\",\"name\":\"bad\"}"), ".", DEFAULT_MAX_TRIS)
+        assert missing.contains("\"ok\":false")
+        assert missing.contains("invalid_params")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+        let malformed = handle_line(rpc_request("4", "create_scene", "{\"objects\":[{\"kind\":\"lathe\",\"profile\":[[0,0],[1]]}]}"), ".", DEFAULT_MAX_TRIS)
+        assert malformed.contains("\"ok\":false")
+        assert malformed.contains("invalid_params")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+    }
+}
+
+test "rpc group-c boolean is one undoable mutation and preserves target state" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(rpc_request("1", "create_scene", r##"{"materials":[{"name":"paint","base_color":"#cc3333"}],"objects":[{"name":"target","kind":"cube","pos":[10,0,0],"material":"paint"},{"name":"other","kind":"cube","pos":[10.5,0,0]}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let original = load_scene(".", DEFAULT_MAX_TRIS)?
+        let other_hash = mesh_hash(original.nodes[1].mesh)
+        let status_before = history_status(".")?
+        let response = handle_line(rpc_request("2", "op", "{\"target\":\"target\",\"op\":\"boolean\",\"mode\":\"union\",\"with\":\"other\",\"resolution\":10}"), ".", DEFAULT_MAX_TRIS)
+        assert response.contains("\"ok\":true")
+        let scene_after = std.sys.Fs.read_text("scene.json")?
+        assert scene_after != scene_before
+        let status_after = history_status(".")?
+        assert status_after.0 == status_before.0 + 1
+        assert status_after.1 == 0
+        let changed = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert changed.nodes.len() == 2
+        assert changed.nodes[0].name == "target"
+        assert approx(changed.nodes[0].transform.pos.x, 10.0, 0.0)
+        assert changed.nodes[0].material == .Some("paint")
+        assert changed.nodes[0].mesh.material_id == agent_color_id("#cc3333")?
+        assert changed.nodes[0].mesh.aabb().max.x > 1.4
+        assert watertight(changed.nodes[0].mesh)
+        assert manifold(changed.nodes[0].mesh)
+        assert describe(changed.nodes[0].mesh).boundary_edges == 0
+        assert mesh_hash(changed.nodes[1].mesh) == other_hash
+        let inspect = handle_line(rpc_request("3", "inspect", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert inspect.contains("\"name\":\"target\"")
+        assert inspect.contains("\"watertight\":true")
+        assert inspect.contains("\"manifold\":true")
+        let undone = handle_line(rpc_request("4", "undo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert undone.contains("\"ok\":true")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        let redone = handle_line(rpc_request("5", "redo", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert redone.contains("\"ok\":true")
+        assert std.sys.Fs.read_text("scene.json")? == scene_after
+    }
+}
+
+test "rpc group-c boolean errors leave scene and history byte-identical" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(rpc_request("1", "create_scene", "{\"objects\":[{\"name\":\"target\",\"kind\":\"cube\",\"pos\":[10,0,0]},{\"name\":\"other\",\"kind\":\"cube\",\"pos\":[10.5,0,0]}]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let cases = [
+            ("{\"target\":\"target\",\"op\":\"boolean\",\"mode\":\"rotate\",\"with\":\"other\"}", "invalid_params"),
+            ("{\"target\":\"target\",\"op\":\"boolean\",\"mode\":\"union\"}", "invalid_params"),
+            ("{\"target\":\"target\",\"op\":\"boolean\",\"mode\":\"union\",\"with\":\"target\"}", "invalid_params"),
+            ("{\"target\":\"target\",\"op\":\"boolean\",\"mode\":\"union\",\"with\":\"ghost\"}", "not_found"),
+            ("{\"target\":\"target\",\"op\":\"boolean\",\"mode\":\"union\",\"with\":\"other\",\"resolution\":\"loud\"}", "invalid_params"),
+            ("{\"target\":\"target\",\"op\":\"boolean\",\"mode\":\"union\",\"with\":\"other\",\"resolution\":128}", "budget_exceeded")
+        ]
+        for i in 0..cases.len() {
+            let response = handle_line(rpc_request("2", "op", cases[i].0), ".", DEFAULT_MAX_TRIS)
+            assert response.contains("\"ok\":false")
+            assert response.contains(cases[i].1)
+            assert std.sys.Fs.read_text("scene.json")? == scene_before
+            assert std.sys.Fs.read_text(".history.json")? == history_before
+        }
+        let limited_created = handle_line(rpc_request("3", "create_scene", "{\"max_tris\":24,\"objects\":[{\"name\":\"a\",\"kind\":\"cube\"},{\"name\":\"b\",\"kind\":\"cube\",\"pos\":[0.5,0,0]}]}"), "limited", DEFAULT_MAX_TRIS)
+        assert limited_created.contains("\"ok\":true")
+        let limited_scene = std.sys.Fs.read_text("limited/scene.json")?
+        let limited_history = std.sys.Fs.read_text("limited/.history.json")?
+        let over_budget = handle_line(rpc_request("4", "op", "{\"target\":\"a\",\"op\":\"boolean\",\"mode\":\"union\",\"with\":\"b\",\"resolution\":8}"), "limited", DEFAULT_MAX_TRIS)
+        assert over_budget.contains("\"ok\":false")
+        assert over_budget.contains("budget_exceeded")
+        assert std.sys.Fs.read_text("limited/scene.json")? == limited_scene
+        assert std.sys.Fs.read_text("limited/.history.json")? == limited_history
+    }
+}
+
+test "rpc group-d export writes deterministic glTF and PLY with format precedence" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(rpc_request("1", "create_scene", r##"{"materials":[{"name":"paint","base_color":"#ff0000"}],"objects":[{"name":"cube","kind":"cube","material":"paint"}]}"##), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        let gltf_request = rpc_request("2", "export", "{\"out\":\"scene.gltf\"}")
+        let gltf_first = handle_line(gltf_request, ".", DEFAULT_MAX_TRIS)
+        assert gltf_first.contains("\"ok\":true")
+        assert gltf_first.contains("\"format\":\"gltf\"")
+        let gltf_bytes = std.sys.Fs.read_text("scene.gltf")?
+        let _ = std.json.decode<std.json.Value>(gltf_bytes)?
+        let gltf_second = handle_line(gltf_request, ".", DEFAULT_MAX_TRIS)
+        assert gltf_first == gltf_second
+        assert std.sys.Fs.read_text("scene.gltf")? == gltf_bytes
+        let ply = handle_line(rpc_request("3", "export", "{\"out\":\"ignored.obj\",\"format\":\"ply\"}"), ".", DEFAULT_MAX_TRIS)
+        assert ply.contains("\"format\":\"ply\"")
+        assert std.sys.Fs.read_text("ignored.obj")?.starts_with("ply\nformat ascii 1.0\n")
+        let extension_ply = handle_line(rpc_request("4", "export", "{\"out\":\"scene.ply\"}"), ".", DEFAULT_MAX_TRIS)
+        assert extension_ply.contains("\"format\":\"ply\"")
+        let obj = handle_line(rpc_request("5", "export", "{\"out\":\"scene.obj\"}"), ".", DEFAULT_MAX_TRIS)
+        assert obj.contains("\"format\":\"obj\"")
+        assert std.sys.Fs.read_text("scene.obj")?.starts_with("# blood-blender export")
+        let invalid = handle_line(rpc_request("6", "export", "{\"out\":\"bad.xyz\",\"format\":\"xyz\"}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert invalid.contains("invalid_params")
+        assert !std.sys.Fs.exists("bad.xyz")?
+        let wrong_type = handle_line(rpc_request("7", "export", "{\"out\":\"bad.gltf\",\"format\":7}"), ".", DEFAULT_MAX_TRIS)
+        assert wrong_type.contains("\"ok\":false")
+        assert wrong_type.contains("invalid_params")
+        assert std.sys.Fs.read_text("scene.json")? == scene_before
+        assert std.sys.Fs.read_text(".history.json")? == history_before
+    }
+}
+
+test "rpc group-d OBJ import is deterministic and one undoable mutation" {
+    provide { std.sys.MemFs } {
+        let text = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\nf -4/-4/-1 -3/-3/-1 -2/-2/-1 -1/-1/-1\n"
+        std.sys.Fs.make_dir_all("a")?
+        std.sys.Fs.make_dir_all("b")?
+        std.sys.write_text("quad.obj", text)?
+        let request = rpc_request("1", "import", "{\"path\":\"quad.obj\",\"name\":\"imported\"}")
+        let first = handle_line(request, "a", DEFAULT_MAX_TRIS)
+        let second = handle_line(request, "b", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        assert first == second
+        assert std.sys.Fs.read_text("a/scene.json")? == std.sys.Fs.read_text("b/scene.json")?
+        assert std.sys.Fs.read_text("a/.history.json")? == std.sys.Fs.read_text("b/.history.json")?
+        let scene_after = std.sys.Fs.read_text("a/scene.json")?
+        let imported = load_scene("a", DEFAULT_MAX_TRIS)?
+        assert imported.nodes.len() == 1
+        assert imported.nodes[0].name == "imported"
+        assert imported.nodes[0].mesh.positions.len() == 4
+        assert imported.nodes[0].mesh.triangles.len() == 2
+        assert approx(imported.nodes[0].mesh.normals[0].z, 1.0, 0.0)
+        let status = history_status("a")?
+        assert status.0 == 1 && status.1 == 0
+        let undone = handle_line(rpc_request("2", "undo", "{}"), "a", DEFAULT_MAX_TRIS)
+        assert undone.contains("\"ok\":true")
+        assert load_scene("a", DEFAULT_MAX_TRIS)?.nodes.len() == 0
+        let redone = handle_line(rpc_request("3", "redo", "{}"), "a", DEFAULT_MAX_TRIS)
+        assert redone.contains("\"ok\":true")
+        assert std.sys.Fs.read_text("a/scene.json")? == scene_after
+    }
+}
+
+test "rpc group-d OBJ import errors leave scene and history untouched" {
+    provide { std.sys.MemFs } {
+        let initial = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"base\"}"), ".", DEFAULT_MAX_TRIS)
+        assert initial.contains("\"ok\":true")
+        let scene_before = std.sys.Fs.read_text("scene.json")?
+        let history_before = std.sys.Fs.read_text(".history.json")?
+        std.sys.write_text("bad.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 2 3\n")?
+        std.sys.write_text("quad.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")?
+        let cases = [
+            ("{\"path\":\"missing.obj\"}", "io"),
+            ("{\"path\":\"bad.obj\"}", "invalid_params"),
+            ("{\"path\":\"quad.obj\",\"name\":\"base\"}", "duplicate_name")
+        ]
+        for i in 0..cases.len() {
+            let response = handle_line(rpc_request("2", "import", cases[i].0), ".", DEFAULT_MAX_TRIS)
+            assert response.contains("\"ok\":false")
+            assert response.contains(cases[i].1)
+            assert std.sys.Fs.read_text("scene.json")? == scene_before
+            assert std.sys.Fs.read_text(".history.json")? == history_before
+        }
+        let limited = handle_line(rpc_request("3", "create_scene", "{\"max_tris\":1,\"objects\":[]}"), "limited", DEFAULT_MAX_TRIS)
+        assert limited.contains("\"ok\":true")
+        std.sys.write_text("limited/quad.obj", "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n")?
+        let limited_scene = std.sys.Fs.read_text("limited/scene.json")?
+        let limited_history = std.sys.Fs.read_text("limited/.history.json")?
+        let over_budget = handle_line(rpc_request("4", "import", "{\"path\":\"limited/quad.obj\"}"), "limited", DEFAULT_MAX_TRIS)
+        assert over_budget.contains("\"ok\":false")
+        assert over_budget.contains("budget_exceeded")
+        assert std.sys.Fs.read_text("limited/scene.json")? == limited_scene
+        assert std.sys.Fs.read_text("limited/.history.json")? == limited_history
+    }
+}
+
+test "rpc add cone and pyramid with truecolor" {
+    provide { std.sys.MemFs } {
+        let cone_res = handle_line(rpc_request("1", "add", "{\"kind\":\"cone\",\"name\":\"cn\",\"color\":\"#ff0000\"}"), ".", DEFAULT_MAX_TRIS)
+        assert cone_res.contains("\"ok\":true")
+        let pyr_res = handle_line(rpc_request("2", "add", "{\"kind\":\"pyramid\",\"name\":\"py\"}"), ".", DEFAULT_MAX_TRIS)
+        assert pyr_res.contains("\"ok\":true")
+        let report = handle_line(rpc_request("3", "inspect", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert report.contains("cn")
+        assert report.contains("py")
+        assert report.contains("\"node_count\":2")
+    }
+}
+
+test "rpc op transform honours rot and scale" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\",\"size\":2}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let scaled = handle_line(rpc_request("2", "op", "{\"target\":\"c\",\"op\":\"transform\",\"pos\":\"0,0,0\",\"rot\":\"0,0,0\",\"scale\":\"2,1,1\"}"), ".", DEFAULT_MAX_TRIS)
+        assert scaled.contains("\"ok\":true")
+        let report = handle_line(rpc_request("3", "inspect", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert report.contains("\"min\":[-2,-1,-1]")
+        assert report.contains("\"max\":[2,1,1]")
+    }
+}
+
+test "rpc scene dir and output paths auto-create nested folders" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), "deep/nested/scene", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        assert std.sys.Fs.exists("deep/nested/scene/scene.json")?
+        let rendered = handle_line(rpc_request("2", "render", "{\"view\":\"iso\",\"out\":\"deep/renders/iso.png\",\"width\":32,\"height\":32}"), "deep/nested/scene", DEFAULT_MAX_TRIS)
+        assert rendered.contains("\"ok\":true")
+        assert std.sys.Fs.exists("deep/renders/iso.png")?
+        let exported = handle_line(rpc_request("3", "export", "{\"out\":\"deep/exports/scene.obj\"}"), "deep/nested/scene", DEFAULT_MAX_TRIS)
+        assert exported.contains("\"ok\":true")
+        assert std.sys.Fs.exists("deep/exports/scene.obj")?
+    }
+}
+
+test "rpc add torus with major and minor radius" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"torus\",\"name\":\"ring\",\"major_radius\":2,\"minor_radius\":0.5,\"segments\":16,\"rings\":8,\"color\":\"#00ffff\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        assert added.contains("\"total_tris\":256")
+        let report = handle_line(rpc_request("2", "inspect", "{}"), ".", DEFAULT_MAX_TRIS)
+        assert report.contains("ring")
+        assert report.contains("\"watertight\":true")
+    }
+}
+
+test "rpc export writes STL by extension and rejects unknown formats" {
+    provide { std.sys.MemFs } {
+        let added = handle_line(rpc_request("1", "add", "{\"kind\":\"cube\",\"name\":\"c\"}"), ".", DEFAULT_MAX_TRIS)
+        assert added.contains("\"ok\":true")
+        let exported = handle_line(rpc_request("2", "export", "{\"out\":\"mesh.stl\"}"), ".", DEFAULT_MAX_TRIS)
+        assert exported.contains("\"ok\":true")
+        assert exported.contains("\"format\":\"stl\"")
+        assert std.sys.Fs.exists("mesh.stl")?
+        let bad = handle_line(rpc_request("3", "export", "{\"out\":\"mesh.xyz\",\"format\":\"xyz\"}"), ".", DEFAULT_MAX_TRIS)
+        assert bad.contains("\"ok\":false")
+        assert bad.contains("invalid_params")
     }
 }
