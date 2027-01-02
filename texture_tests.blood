@@ -109,7 +109,7 @@ test "texture base color multiplies material color and missing assets are an exa
 test "texture schema v7 round trip excludes runtime pixels and legacy scenes default to none" {
     let s = texture_test_scene()?
     let encoded = scene_to_json(s.clone())
-    assert encoded.contains("\"schema_version\":8")
+    assert encoded.contains("\"schema_version\":9")
     assert encoded.contains("\"image\":\"albedo.png\"")
     assert encoded.contains("\"normal_image\":\"normal.png\"")
     assert encoded.contains("\"bump_image\":\"bump.png\"")

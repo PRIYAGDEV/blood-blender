@@ -23,6 +23,9 @@ pub struct Node {
     pub metallic_override: Option<f64> = .None
     pub roughness_override: Option<f64> = .None
     pub alpha_override: Option<f64> = .None
+    pub bones: Vec<Bone> = []
+    pub skin: Vec<SkinWeight> = []
+    pub pose_keyframes: Vec<PoseKeyframe> = []
 }
 
 pub struct TextureAsset {
@@ -162,7 +165,7 @@ pub struct Scene {
     pub particles: Vec<ParticleEmitter> = []
 }
 
-pub const SCENE_SCHEMA_VERSION: u64 = 8
+pub const SCENE_SCHEMA_VERSION: u64 = 9
 const MAX_PARENT_DEPTH: u64 = 64
 
 /// Which projection a render should use. Kept as a value rather than a pair of

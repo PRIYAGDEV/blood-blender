@@ -1,0 +1,377 @@
+namespace blender
+
+pub struct Bone {
+    pub name: str
+    pub parent: Option<str>
+    pub head: Vec3
+    pub tail: Vec3
+}
+
+pub struct SkinWeight {
+    pub vertex: u32
+    pub bone: str
+    pub weight: f64
+}
+
+pub struct BonePose {
+    pub name: str
+    pub rot_deg: Vec3
+    pub pos: Vec3
+}
+
+pub struct PoseKeyframe {
+    pub frame: u64
+    pub poses: Vec<BonePose>
+}
+
+fn rig_invalid(message: str) -> ModelError {
+    model_invalid(message)
+}
+
+fn rig_bone_index(node: Node, name: str) -> Option<u64> {
+    for i in 0..node.bones.len() {
+        if node.bones[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn rig_pose_value(poses: Vec<BonePose>, name: str) -> Option<BonePose> {
+    for i in 0..poses.len() {
+        if poses[i].name == name {
+            return .Some(poses[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn rig_validate_node(node: Node) -> () fails { ModelError } {
+    if node.bones.len() > 64u64 || node.skin.len() > node.mesh.positions.len().saturating_mul(4u64) || node.pose_keyframes.len() > 1024u64 {
+        fail rig_invalid("rig exceeds 64 bones, four influences per vertex, or 1024 pose keys")
+    }
+    for i in 0..node.bones.len() {
+        let bone = node.bones[i]
+        if bone.name.is_empty() || !bone.head.is_finite() || !bone.tail.is_finite() || bone.head.sub(bone.tail).length() <= 1e-12 {
+            fail rig_invalid("bones need a name, finite head/tail, and non-zero length")
+        }
+        if rig_bone_index(node, bone.name.clone()) != .Some(i) {
+            fail rig_invalid("duplicate bone '${bone.name}'")
+        }
+        if bone.parent is .Some(parent) {
+            if parent == bone.name || rig_bone_index(node, parent).is_none() {
+                fail rig_invalid("bone '${bone.name}' has an unknown or self parent")
+            }
+        }
+        let seen = 0u64
+        let current = bone.parent.clone()
+        while current is .Some(name) {
+            if seen >= 64u64 {
+                fail rig_invalid("bone parent cycle detected")
+            }
+            let index = rig_bone_index(node, name) ?? { fail rig_invalid("bone parent is missing") }
+            current = node.bones[index].parent.clone()
+            seen += 1u64
+        }
+    }
+    for i in 0..node.skin.len() {
+        let influence = node.skin[i]
+        if influence.vertex.to_u64() >= node.mesh.positions.len() || rig_bone_index(node, influence.bone.clone()).is_none() {
+            fail rig_invalid("skin weight references a missing vertex or bone")
+        }
+        if !std.f64.is_finite(influence.weight) || influence.weight < 0.0 || influence.weight > 1.0 {
+            fail rig_invalid("skin weight must be between 0 and 1")
+        }
+        let influences = 0u64
+        let total: f64 = 0.0
+        for j in 0..node.skin.len() {
+            if node.skin[j].vertex == influence.vertex {
+                influences += 1u64
+                total += node.skin[j].weight
+            }
+        }
+        if influences > 4u64 || total <= 0.0 || !std.f64.is_finite(total) {
+            fail rig_invalid("each vertex needs one to four influences with a positive finite weight sum")
+        }
+    }
+    for i in 0..node.pose_keyframes.len() {
+        let key = node.pose_keyframes[i]
+        if key.poses.len() > 64u64 {
+            fail rig_invalid("a pose key cannot carry more than 64 bone poses")
+        }
+        for j in 0..key.poses.len() {
+            let pose = key.poses[j]
+            if rig_bone_index(node, pose.name.clone()).is_none() || !pose.rot_deg.is_finite() || !pose.pos.is_finite() {
+                fail rig_invalid("pose key references a missing bone or non-finite transform")
+            }
+        }
+    }
+}
+
+pub fn rig_sample_poses(keys: Vec<PoseKeyframe>, frame: u64, easing: str, mode: str) -> Option<Vec<BonePose>> {
+    if keys.is_empty() || parse_easing(easing).is_none() {
+        return .None
+    }
+    let first = keys[0].frame
+    let last = keys[0].frame
+    for i in 1..keys.len() {
+        first = std.num.min(first, keys[i].frame)
+        last = std.num.max(last, keys[i].frame)
+    }
+    let mapped = looped_frame(frame, first, last, mode) ?? { return .None }
+    for i in 0..keys.len() {
+        if keys[i].frame == mapped {
+            return .Some(keys[i].poses.clone())
+        }
+    }
+    if mapped < first {
+        for i in 0..keys.len() {
+            if keys[i].frame == first {
+                return .Some(keys[i].poses.clone())
+            }
+        }
+    }
+    if mapped > last {
+        for i in 0..keys.len() {
+            if keys[i].frame == last {
+                return .Some(keys[i].poses.clone())
+            }
+        }
+    }
+    let before: Option<PoseKeyframe> = .None
+    let after: Option<PoseKeyframe> = .None
+    for i in 0..keys.len() {
+        if keys[i].frame < mapped && (before.is_none() || keys[i].frame > (before ?? keys[i]).frame) {
+            before = .Some(keys[i].clone())
+        }
+        if keys[i].frame > mapped && (after.is_none() || keys[i].frame < (after ?? keys[i]).frame) {
+            after = .Some(keys[i].clone())
+        }
+    }
+    let a = before ?? { return .None }
+    let b = after ?? { return .None }
+    let progress = (mapped - a.frame).to_f64() / (b.frame - a.frame).to_f64()
+    let t = ease_value(easing, progress) ?? { return .None }
+    let out = Vec.new<BonePose>()
+    for i in 0..a.poses.len() {
+        let pa = a.poses[i]
+        let pb = rig_pose_value(b.poses.clone(), pa.name.clone()) ?? pa.clone()
+        let _ = out.push(BonePose { name: pa.name.clone(), rot_deg: lerp_vec3(pa.rot_deg, pb.rot_deg, t), pos: lerp_vec3(pa.pos, pb.pos, t) })
+    }
+    for i in 0..b.poses.len() {
+        let pb = b.poses[i]
+        if rig_pose_value(a.poses.clone(), pb.name.clone()).is_none() {
+            let _ = out.push(pb.clone())
+        }
+    }
+    .Some(out)
+}
+
+fn rig_local_matrix(bone: Bone, pose: BonePose) -> Mat4 {
+    let rotation = Mat4.from_trs(Transform {
+        pos: bone.head.add(pose.pos)
+        rot_deg: pose.rot_deg
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    })
+    let inverse_head = Mat4.from_trs(Transform {
+        pos: bone.head.scale(-1.0)
+        rot_deg: zero_vec()
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    })
+    rotation.mul(inverse_head)
+}
+
+fn rig_matrix_at(node: Node, index: u64, poses: Vec<BonePose>, depth: u64) -> Mat4 fails { ModelError } {
+    if index >= node.bones.len() || depth > 64u64 {
+        fail rig_invalid("bone hierarchy is too deep or invalid")
+    }
+    let bone = node.bones[index]
+    let pose = rig_pose_value(poses, bone.name.clone()) ?? BonePose { name: bone.name.clone(), rot_deg: zero_vec(), pos: zero_vec() }
+    let local = rig_local_matrix(bone, pose)
+    if bone.parent is .Some(parent) {
+        let parent_index = rig_bone_index(node, parent) ?? { fail rig_invalid("bone parent is missing") }
+        return rig_matrix_at(node, parent_index, poses, depth + 1u64)?.mul(local)
+    }
+    local
+}
+
+pub fn rig_apply_pose(move s: Scene, frame: u64) -> Scene fails { MotionError } {
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].pose_keyframes.is_empty() {
+            continue
+        }
+        rig_validate_node(s.nodes[i].clone()) catch {
+            error => fail motion_invalid(model_error_message(error)),
+        }
+        let poses = rig_sample_poses(s.nodes[i].pose_keyframes.clone(), frame, s.nodes[i].easing.clone(), s.nodes[i].loop_mode.clone()) ?? {
+            fail motion_invalid("could not sample rig pose; check easing and loop mode")
+        }
+        let matrices = Vec.new<Mat4>()
+        for bone in 0..s.nodes[i].bones.len() {
+            let matrix = rig_matrix_at(s.nodes[i].clone(), bone, poses.clone(), 0u64) catch {
+                error => fail motion_invalid(model_error_message(error)),
+            }
+            let _ = matrices.push(move matrix)
+        }
+        let rest = s.nodes[i].mesh.clone()
+        for vertex in 0..rest.positions.len() {
+            let accumulated = zero_vec()
+            let total: f64 = 0.0
+            for influence in 0..s.nodes[i].skin.len() {
+                let weight = s.nodes[i].skin[influence]
+                if weight.vertex.to_u64() == vertex {
+                    let bone = rig_bone_index(s.nodes[i].clone(), weight.bone.clone()) ?? {
+                        fail motion_invalid("skin weight references a missing bone")
+                    }
+                    let transformed = matrices[bone].transform_point(rest.positions[vertex])
+                    accumulated = accumulated.add(transformed.scale(weight.weight))
+                    total += weight.weight
+                }
+            }
+            if total > 0.0 {
+                s.nodes[i].mesh.positions[vertex] = accumulated.scale(1.0 / total)
+            }
+        }
+        s.nodes[i].mesh.recompute_normals()
+    }
+    s
+}
+
+pub fn rig_ik_two_bone(root: Vec3, joint: Vec3, end: Vec3, target: Vec3, bend_hint: Vec3) -> (Vec3, Vec3) fails { ModelError } {
+    if !root.is_finite() || !joint.is_finite() || !end.is_finite() || !target.is_finite() || !bend_hint.is_finite() {
+        fail rig_invalid("IK inputs must be finite")
+    }
+    let first_length = joint.sub(root).length()
+    let second_length = end.sub(joint).length()
+    if first_length <= 1e-12 || second_length <= 1e-12 {
+        fail rig_invalid("IK bones must have non-zero lengths")
+    }
+    let delta = target.sub(root)
+    let distance = std.f64.clamp(delta.length(), std.f64.abs(first_length - second_length) + 1e-9, first_length + second_length - 1e-9)
+    if distance <= 1e-12 {
+        fail rig_invalid("IK target must differ from root")
+    }
+    let direction = delta.normalized()
+    let along = (first_length * first_length - second_length * second_length + distance * distance) / (2.0 * distance)
+    let height = std.f64.sqrt(std.f64.max(first_length * first_length - along * along, 0.0))
+    let projected = bend_hint.sub(direction.scale(bend_hint.dot(direction)))
+    let bend = if projected.length() > 1e-12 {
+        projected.normalized()
+    } else {
+        let helper = if std.f64.abs(direction.y) < 0.9 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+        direction.cross(helper).normalized()
+    }
+    let new_joint = root.add(direction.scale(along)).add(bend.scale(height))
+    let new_end = root.add(direction.scale(distance))
+    (new_joint, new_end)
+}
+
+pub fn rig_upsert_bone(mut node: Node, bone: Bone) -> Node fails { ModelError } {
+    if rig_bone_index(node, bone.name.clone()) is .Some(index) {
+        node.bones[index] = bone.clone()
+    } else {
+        let _ = node.bones.push(move bone.clone())
+    }
+    rig_validate_node(node.clone())?
+    node.clone()
+}
+
+pub fn rig_upsert_skin(mut node: Node, influence: SkinWeight) -> Node fails { ModelError } {
+    let replaced = false
+    for i in 0..node.skin.len() {
+        if node.skin[i].vertex == influence.vertex && node.skin[i].bone == influence.bone {
+            node.skin[i] = influence.clone()
+            replaced = true
+        }
+    }
+    if !replaced {
+        let _ = node.skin.push(move influence.clone())
+    }
+    rig_validate_node(node.clone())?
+    node.clone()
+}
+
+pub fn rig_upsert_pose(mut node: Node, frame: u64, pose: BonePose) -> Node fails { ModelError } {
+    let found = false
+    for i in 0..node.pose_keyframes.len() {
+        if node.pose_keyframes[i].frame == frame {
+            let key = node.pose_keyframes[i]
+            let replaced = false
+            for j in 0..key.poses.len() {
+                if key.poses[j].name == pose.name {
+                    key.poses[j] = pose.clone()
+                    replaced = true
+                }
+            }
+            if !replaced {
+                let _ = key.poses.push(move pose.clone())
+            }
+            found = true
+        }
+    }
+    if !found {
+        let poses = Vec.new<BonePose>()
+        let _ = poses.push(move pose.clone())
+        let _ = node.pose_keyframes.push(move PoseKeyframe { frame, poses })
+    }
+    rig_validate_node(node.clone())?
+    node.clone()
+}
+
+pub fn rig_bones_to_json(bones: Vec<Bone>) -> str {
+    let out = "["
+    for i in 0..bones.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"name\":")
+        push_json_string(mut out, bones[i].name)
+        out.push(",\"parent\":")
+        if bones[i].parent is .Some(parent) {
+            push_json_string(mut out, parent)
+        } else {
+            out.push("null")
+        }
+        out.push(",\"head\":")
+        push_json_vec3(mut out, bones[i].head)
+        out.push(",\"tail\":")
+        push_json_vec3(mut out, bones[i].tail)
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn rig_skin_to_json(skin: Vec<SkinWeight>) -> str {
+    let out = "["
+    for i in 0..skin.len() {
+        if i > 0u64 { out.push(",") }
+        let vertex = skin[i].vertex
+        let weight = format_f64(skin[i].weight)
+        out.push("{\"vertex\":$vertex,\"bone\":")
+        push_json_string(mut out, skin[i].bone)
+        out.push(",\"weight\":$weight}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn rig_poses_to_json(keys: Vec<PoseKeyframe>) -> str {
+    let out = "["
+    for i in 0..keys.len() {
+        if i > 0u64 { out.push(",") }
+        let frame = keys[i].frame
+        out.push("{\"frame\":$frame,\"poses\":[")
+        for j in 0..keys[i].poses.len() {
+            if j > 0u64 { out.push(",") }
+            out.push("{\"name\":")
+            push_json_string(mut out, keys[i].poses[j].name)
+            out.push(",\"rot_deg\":")
+            push_json_vec3(mut out, keys[i].poses[j].rot_deg)
+            out.push(",\"pos\":")
+            push_json_vec3(mut out, keys[i].poses[j].pos)
+            out.push("}")
+        }
+        out.push("]}")
+    }
+    out.push("]")
+    out
+}

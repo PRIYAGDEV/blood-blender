@@ -613,6 +613,41 @@ server.registerTool(
 );
 
 server.registerTool(
+  "scene_rig",
+  {
+    title: "Skeletal Rig and IK",
+    description: "Set bones, skin weights, pose keyframes, or solve deterministic two-bone IK.",
+    inputSchema: {
+      action: z.enum(["set", "skin", "pose", "ik"]),
+      node: z.string().optional(),
+      target: vec3Schema.optional().describe("Node name for mutations or IK target position"),
+      bone: z.string().optional(),
+      parent: z.string().nullable().optional(),
+      frame: z.number().int().nonnegative().optional(),
+      vertex: z.number().int().nonnegative().optional(),
+      weight: z.number().min(0).max(1).optional(),
+      head: vec3Schema.optional(),
+      tail: vec3Schema.optional(),
+      rot: vec3Schema.optional(),
+      pos: vec3Schema.optional(),
+      root: vec3Schema.optional(),
+      joint: vec3Schema.optional(),
+      end: vec3Schema.optional(),
+      bend: vec3Schema.optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ action, dir, ...rest }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const res = await client.call(targetDir, "rig", { action, ...rest });
+    recordActivity("rig", res?.ok ? `Rig ${action}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Rig ${action}` : "Rig failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
   "scene_particle",
   {
     title: "Deterministic Particle Emitter",

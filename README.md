@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 400 tests
+   blood test      # 406 tests
    blood build     # produces blender.exe
    ```
 
@@ -93,7 +93,7 @@ Missing `--dir` directories and missing parent directories for `--out` are creat
 
 Each `result` is the same envelope the CLI prints. Errors use the standard codes: `-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32602` invalid params. Notifications (no `id`) are executed but not answered.
 
-## Agent batch API (scene schema v8)
+## Agent batch API (scene schema v9)
 
 Group A batch methods, Group B look controls, Group C geometry operations, Group D file formats and Group E motion controls are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
 
@@ -112,9 +112,9 @@ Group A batch methods, Group B look controls, Group C geometry operations, Group
 | `undo` / `redo` | Restore exact prior scene bytes. New mutations clear the redo branch. |
 | `history` | Return current undo/redo counts. |
 
-Undo/redo covers batch calls and existing `new`, `add`, `op`, `import`, `keyframe set`/`delete`, `particle set`/`delete`, `light`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 8`; legacy v1 through v7 documents load with defaults for newer fields, including an empty particle-emitter list, disabled bloom, no image-texture mapping, and disabled refraction. Future schema versions are rejected with a JSON error.
+Undo/redo covers batch calls and existing `new`, `add`, `op`, `import`, `keyframe set`/`delete`, `particle set`/`delete`, `rig set`/`skin`/`pose`, `light`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 9`; legacy v1 through v8 documents load with defaults for newer fields, including an empty particle-emitter list, disabled bloom, no image-texture mapping, disabled refraction, and empty rig/pose tracks. Future schema versions are rejected with a JSON error.
 
-Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials persist `metallic`, `roughness`, `emission`, `alpha`, `transmission`, `ior`, and `thickness`; lights persist kind/position/direction/color/energy, and the scene persists its camera. Scene schema remains backward compatible at version 8: legacy scene and light records still load, and a missing light `shadows` field defaults to `true`.
+Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials persist `metallic`, `roughness`, `emission`, `alpha`, `transmission`, `ior`, and `thickness`; lights persist kind/position/direction/color/energy, and the scene persists its camera. Scene schema remains backward compatible at version 9: legacy scene and light records still load, and a missing light `shadows` field defaults to `true`.
 
 ## Lighting, materials and anti-aliasing
 
@@ -197,7 +197,7 @@ Animation kernel (`animation.blood`): `sample_keyframes(keys, frame, easing)` sa
 
 ## Animation and frame rendering
 
-Animation tracks are optional per-node scene fields: `keyframes` contains `{frame, transform}` records, while `easing` and `loop_mode` configure the track. Missing fields default to `[]`, `linear`, and `once`, so legacy scene JSON loads unchanged and animation-free nodes keep their existing encoding. Scene schema remains backward compatible at version 8.
+Animation tracks are optional per-node scene fields: `keyframes` contains `{frame, transform}` records, while `easing` and `loop_mode` configure the track. Missing fields default to `[]`, `linear`, and `once`, so legacy scene JSON loads unchanged and animation-free nodes keep their existing encoding. Scene schema remains backward compatible at version 9.
 
 A keyframe may also carry optional `metallic`, `roughness` and `alpha` values (each 0..1) alongside `transform` and the `emission` multiplier. A channel a key does not carry leaves the material's authored value in force, so scenes without material keys render byte-identically to before. Sampling interpolates each channel across the keys that carry it, with the track easing and the same `once`/`loop`/`pingpong` frame mapping as transform sampling (`sample_material_channels`); a channel no key carries samples as absent. Posed overrides are per-node and never edit the shared material. Metallic and roughness feed the existing shading path; alpha is carried through to the resolved material for the renderer (pixel-level transparency blending is separate future work).
 
@@ -255,7 +255,7 @@ Rendering expands live particles into temporary 8-segment, 4-ring sphere instanc
 
 ![Deterministic surface particle emitter rendering glowing instanced spheres](proof/milestone-1-particles.png)
 
-This 512×512 SSAA 2 frame uses a 64-particle surface emitter with two materials, seed 42, velocity and gravity at frame 12. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `23dcff05dc2d634139699dce7a988659524ac72e739d7b673d09a439a2c2ff1b`; scene SHA-256: `2a8d6d23dbfbe3cf882355f2fa488f7ea172ab5b3311219b21c3cde21853daf5`. The reproducible input is [proof/milestone-1-particles.scene.json](proof/milestone-1-particles.scene.json). Blood checks pass with 400/400 tests.
+This 512×512 SSAA 2 frame uses a 64-particle surface emitter with two materials, seed 42, velocity and gravity at frame 12. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `23dcff05dc2d634139699dce7a988659524ac72e739d7b673d09a439a2c2ff1b`; scene SHA-256: `2a8d6d23dbfbe3cf882355f2fa488f7ea172ab5b3311219b21c3cde21853daf5`. The reproducible input is [proof/milestone-1-particles.scene.json](proof/milestone-1-particles.scene.json). Blood checks pass with 406/406 tests.
 
 ## Deterministic bloom and glare (schema v6)
 
@@ -277,7 +277,7 @@ The bright pass uses fixed integer luma and channel arithmetic. Horizontal and v
 
 ![Deterministic post-tone-mapping bloom around an emissive sphere](proof/milestone-2-bloom.png)
 
-This 512×512 SSAA 2 ACES render uses threshold 0.55, radius 8 and intensity 2. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `5933582976a297716ecf41de1396ed68d2c497a3f5daa2856c3ecd83d7024ce8`; scene SHA-256: `8de999ba46571e624b82ca3626865d82f1af94c71cd3d513b07bcd581cbb819f`. The reproducible input is [proof/milestone-2-bloom.scene.json](proof/milestone-2-bloom.scene.json). Blood checks pass with 400/400 tests.
+This 512×512 SSAA 2 ACES render uses threshold 0.55, radius 8 and intensity 2. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `5933582976a297716ecf41de1396ed68d2c497a3f5daa2856c3ecd83d7024ce8`; scene SHA-256: `8de999ba46571e624b82ca3626865d82f1af94c71cd3d513b07bcd581cbb819f`. The reproducible input is [proof/milestone-2-bloom.scene.json](proof/milestone-2-bloom.scene.json). Blood checks pass with 406/406 tests.
 
 ## PNG textures and generated UVs (schema v7)
 
@@ -313,7 +313,7 @@ MCP exposes the flat controls on `scene_add` and `scene_op`, and nested mappings
 
 ![Deterministic PNG albedo normal and bump mapping on a cube](proof/milestone-3-textures.png)
 
-This 512×512 SSAA 2 perspective ACES render uses an 8×8 albedo, normal, and bump PNG set with repeat 2×2, normal strength 0.8, and bump strength 0.6. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `9d03a4f0c01c3e0f6a40430923698073e732fe91126f7af38c708f6ece2546c1`; scene SHA-256: `c99e7cceaa1b63d918312224938c997280521a04d0b3c94c2f859125c25e72df`. The reproducible input is [proof/milestone-3-textures.scene.json](proof/milestone-3-textures.scene.json), with its three referenced images beside it in `proof/`. Blood checks pass with 400/400 tests; MCP unit tests pass 11/11, and the texture, particle, and bloom MCP integrations pass.
+This 512×512 SSAA 2 perspective ACES render uses an 8×8 albedo, normal, and bump PNG set with repeat 2×2, normal strength 0.8, and bump strength 0.6. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `9d03a4f0c01c3e0f6a40430923698073e732fe91126f7af38c708f6ece2546c1`; scene SHA-256: `c99e7cceaa1b63d918312224938c997280521a04d0b3c94c2f859125c25e72df`. The reproducible input is [proof/milestone-3-textures.scene.json](proof/milestone-3-textures.scene.json), with its three referenced images beside it in `proof/`. Blood checks pass with 406/406 tests; MCP unit tests pass 11/11, and the texture, particle, and bloom MCP integrations pass.
 
 ## Deterministic screen-space refraction (schema v8)
 
@@ -333,11 +333,11 @@ This is a single-layer screen-space approximation, not recursive ray-traced glas
 
 ![Deterministic screen-space glass refraction over a textured backdrop](proof/milestone-4-refraction.png)
 
-This 512×512 SSAA 2 perspective ACES render places a transmission 0.92, IOR 1.45, thickness 0.9 glass sphere before a PNG-textured backdrop in node order. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `fe2b2c0a4cda8668c16af0b6fed2e8e66a44fa7ad59694d35f41d91118717e65`; scene SHA-256: `4fa0211b236148b5343db83fe3c44dbf4e0957570bcca3731f9efcc934ade087`. The reproducible input is [proof/milestone-4-refraction.scene.json](proof/milestone-4-refraction.scene.json), with its referenced texture images beside it in `proof/`. Blood checks pass with 400/400 tests; MCP unit tests pass 11/11, and the refraction, texture, particle, and bloom MCP integrations pass.
+This 512×512 SSAA 2 perspective ACES render places a transmission 0.92, IOR 1.45, thickness 0.9 glass sphere before a PNG-textured backdrop in node order. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `fe2b2c0a4cda8668c16af0b6fed2e8e66a44fa7ad59694d35f41d91118717e65`; scene SHA-256: `4fa0211b236148b5343db83fe3c44dbf4e0957570bcca3731f9efcc934ade087`. The reproducible input is [proof/milestone-4-refraction.scene.json](proof/milestone-4-refraction.scene.json), with its referenced texture images beside it in `proof/`. Blood checks pass with 406/406 tests; MCP unit tests pass 11/11, and the refraction, texture, particle, and bloom MCP integrations pass.
 
 ## Advanced modelling, curves, text and metaballs
 
-The new operations are available through CLI/RPC `op` and MCP `scene_op`; the new primitive kinds are available through `add`, batch object records, and MCP `scene_add`. They bake ordinary indexed meshes into the existing schema v8 scene format, so no new scene fields are required.
+The new operations are available through CLI/RPC `op` and MCP `scene_op`; the new primitive kinds are available through `add`, batch object records, and MCP `scene_add`. They bake ordinary indexed meshes into the existing versioned scene format, so those modelling features required no new scene fields.
 
 ```powershell
 .\blender.exe op smooth subsurface levels=2 --dir . --json
@@ -367,7 +367,31 @@ Every generator validates its output and preserves deterministic position, UV, a
 
 ![Advanced modelling primitives and operations](proof/milestone-5-modelling.png)
 
-This 768×512 SSAA 2 perspective ACES scene contains text, a beveled curve, blended metaballs, a solidified shell, smoothing subdivision, decimation, knife, and loop cut geometry. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `250568e0847d31d9fbfb991b2c73faf7d64d6ab6edd97d2add9bc0de022a5cd3`; scene SHA-256: `4542b8a983e6dd8936f268a85318772e50505f69d2451a9a8c94e3e5c7ecd3c4`. The reproducible input is [proof/milestone-5-modelling.scene.json](proof/milestone-5-modelling.scene.json). Blood checks pass with 400/400 tests; MCP unit tests pass 11/11, and the modelling, refraction, texture, particle, and bloom MCP integrations pass.
+This 768×512 SSAA 2 perspective ACES scene contains text, a beveled curve, blended metaballs, a solidified shell, smoothing subdivision, decimation, knife, and loop cut geometry. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `250568e0847d31d9fbfb991b2c73faf7d64d6ab6edd97d2add9bc0de022a5cd3`; scene SHA-256: `4542b8a983e6dd8936f268a85318772e50505f69d2451a9a8c94e3e5c7ecd3c4`. The reproducible input is [proof/milestone-5-modelling.scene.json](proof/milestone-5-modelling.scene.json). Blood checks pass with 406/406 tests; MCP unit tests pass 11/11, and the modelling, refraction, texture, particle, and bloom MCP integrations pass.
+
+## Skeletal rigging, pose tracks and two-bone IK (schema v9)
+
+Nodes may carry `bones`, long-form `skin` weights, and `pose_keyframes`. Bone records contain `name`, optional `parent`, `head`, and `tail`; skin records contain `vertex`, `bone`, and `weight`; pose keys contain `frame` and bone `rot_deg`/`pos` transforms. Legacy nodes default all three collections to empty. A node can have at most 64 bones and four influences per vertex. Weights are in `0..1`, references are validated, and each influenced vertex's weights are normalized by their fixed-order sum.
+
+```powershell
+.\blender.exe rig set arm --bone root --head 0,-1,0 --tail 0,0,0 --dir . --json
+.\blender.exe rig set arm --bone child --parent root --head 0,0,0 --tail 0,1,0 --dir . --json
+.\blender.exe rig skin arm --vertex 2 --bone child --weight 1 --dir . --json
+.\blender.exe rig pose arm 0 --bone child --rot 0,0,0 --dir . --json
+.\blender.exe rig pose arm 24 --bone child --rot 0,0,45 --dir . --json
+.\blender.exe render-frame 12 --out posed.png --dir . --json
+.\blender.exe rig ik --root 0,0,0 --joint 1,0,0 --end 2,0,0 --target 2,1,0 --bend 0,1,0 --dir . --json
+```
+
+RPC exposes the same operations as `rig` with `action: set|skin|pose|ik`; MCP exposes `scene_rig`. Mutations are atomic and undoable. Pose tracks use the node's existing easing and loop mode. `render-frame` samples forward kinematics and skins a temporary posed copy, then recomputes normals; the stored rest mesh and history remain unchanged. Nodes without pose tracks bypass rig evaluation exactly. Still `render` continues to show the stored rest mesh.
+
+The IK action is a deterministic analytic two-bone solver, not a general iterative constraint system. It preserves both bone lengths, clamps unreachable targets to the reachable span, and uses the supplied bend hint with a fixed fallback axis. FK uses Euler rotations around bone heads with recursive parent composition and a 64-level depth cap. Invalid references, cycles, weights, transforms, and track settings return clean JSON errors without saving partial changes.
+
+### Milestone 6 proof
+
+![Rest and posed skeletal meshes](proof/milestone-6-rig.png)
+
+This 768×512 SSAA 2 frame 12 render compares an upright REST mesh with a POSE mesh whose upper vertices are weighted to a parented child bone. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `8ca4ea3c00b51e72ca3378e05e0b9ae587819fea5e00a28d96c1bfbbb5df05b2`; scene SHA-256: `4e179e0be5d2eb94b233c84a592e2e4bb2d3a2cf18c9adf52100c32cb44ba7e3`. The reproducible input is [proof/milestone-6-rig.scene.json](proof/milestone-6-rig.scene.json). Blood checks pass with 406/406 tests; MCP unit tests pass 11/11, and the rig, modelling, refraction, texture, particle, and bloom MCP integrations pass.
 
 ## Verbs
 
@@ -379,6 +403,7 @@ This 768×512 SSAA 2 perspective ACES scene contains text, a beveled curve, blen
 | `import <file.obj>` | Import OBJ positions, UVs, normals and polygon faces as one undoable object addition |
 | `light` | Set directional light name, direction, intensity, truecolor and shadows |
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
+| `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
@@ -443,7 +468,7 @@ This 512×512 SSAA 2 render uses one `create_scene` call followed by two `render
 
 ![Capsule, closed lathe and deterministic voxel boolean union](artifacts/group-c-geometry.png)
 
-This 512×512 SSAA 2 render uses `create_scene`, one boolean `op`, a `scene_patch` that removes the original operand, and `render`. The final scene has four objects and 2,234 triangles: capsule 576, lathe 256, boolean union 1,400, and ground 2. Capsule, lathe and boolean results all inspect as watertight and manifold with zero boundary edges. PNG SHA-256 is `d06510e0b365e6cca3417df0855a3bb0db6cf2b367e50e833b1765d7093644ea`. Two fresh runs produced byte-identical responses, scene JSON, history, and PNG.
+This 512×512 SSAA 2 render uses `create_scene`, one boolean `op`, a `scene_patch` that removes the original operand, and `render`. The final scene has four objects and 2,234 triangles: capsule 576, lathe 256, boolean union 1,406, and ground 2. Capsule, lathe and boolean results all inspect as watertight and manifold with zero boundary edges. PNG SHA-256 is `d06510e0b365e6cca3417df0855a3bb0db6cf2b367e50e833b1765d7093644ea`. Two fresh runs produced byte-identical responses, scene JSON, history, and PNG.
 
 ## Group E render
 

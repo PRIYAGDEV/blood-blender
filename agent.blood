@@ -585,6 +585,9 @@ fn agent_validate_scene(s: Scene) -> () fails { AgentError } {
         }
     }
     for i in 0..s.nodes.len() {
+        rig_validate_node(s.nodes[i].clone()) catch {
+            error => fail agent_invalid(model_error_message(error)),
+        }
         if s.nodes[i].material is .Some(material) {
             if s.find_material(material).is_none() {
                 fail agent_invalid("object '${s.nodes[i].name}' references unknown material '$material'")

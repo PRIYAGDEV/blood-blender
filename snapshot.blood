@@ -50,6 +50,34 @@ struct SnapshotKeyframe {
 }
 
 @derive(std.Json)
+struct SnapshotBone {
+    name: str
+    parent: Option<str> = .None
+    head: SnapshotVec3
+    tail: SnapshotVec3
+}
+
+@derive(std.Json)
+struct SnapshotSkinWeight {
+    vertex: u32
+    bone: str
+    weight: f64
+}
+
+@derive(std.Json)
+struct SnapshotBonePose {
+    name: str
+    rot_deg: SnapshotVec3
+    pos: SnapshotVec3
+}
+
+@derive(std.Json)
+struct SnapshotPoseKeyframe {
+    frame: u64
+    poses: Vec<SnapshotBonePose> = []
+}
+
+@derive(std.Json)
 struct SnapshotNode {
     name: str
     parent: Option<str>
@@ -60,6 +88,9 @@ struct SnapshotNode {
     easing: str = "linear"
     loop_mode: str = "once"
     emission_scale: f64 = 1.0
+    bones: Vec<SnapshotBone> = []
+    skin: Vec<SnapshotSkinWeight> = []
+    pose_keyframes: Vec<SnapshotPoseKeyframe> = []
 }
 
 @derive(std.Json)
@@ -369,6 +400,18 @@ pub fn node_to_json(node: Node) -> str {
         let emission_scale = format_f64(node.emission_scale)
         out.push(",\"emission_scale\":$emission_scale")
     }
+    if !node.bones.is_empty() {
+        out.push(",\"bones\":")
+        out.push(rig_bones_to_json(node.bones))
+    }
+    if !node.skin.is_empty() {
+        out.push(",\"skin\":")
+        out.push(rig_skin_to_json(node.skin))
+    }
+    if !node.pose_keyframes.is_empty() {
+        out.push(",\"pose_keyframes\":")
+        out.push(rig_poses_to_json(node.pose_keyframes))
+    }
     out.push("}")
     out
 }
@@ -459,6 +502,34 @@ fn snapshot_keyframes_from_json(move keys: Vec<SnapshotKeyframe>) -> Vec<Keyfram
     out
 }
 
+fn snapshot_bones_from_json(move bones: Vec<SnapshotBone>) -> Vec<Bone> {
+    let out = Vec.new<Bone>()
+    for bone in move bones {
+        let _ = out.push(Bone { name: bone.name, parent: bone.parent, head: snapshot_vec(bone.head), tail: snapshot_vec(bone.tail) })
+    }
+    out
+}
+
+fn snapshot_skin_from_json(move skin: Vec<SnapshotSkinWeight>) -> Vec<SkinWeight> {
+    let out = Vec.new<SkinWeight>()
+    for influence in move skin {
+        let _ = out.push(SkinWeight { vertex: influence.vertex, bone: influence.bone, weight: influence.weight })
+    }
+    out
+}
+
+fn snapshot_poses_from_json(move keys: Vec<SnapshotPoseKeyframe>) -> Vec<PoseKeyframe> {
+    let out = Vec.new<PoseKeyframe>()
+    for key in move keys {
+        let poses = Vec.new<BonePose>()
+        for pose in move key.poses {
+            let _ = poses.push(BonePose { name: pose.name, rot_deg: snapshot_vec(pose.rot_deg), pos: snapshot_vec(pose.pos) })
+        }
+        let _ = out.push(PoseKeyframe { frame: key.frame, poses })
+    }
+    out
+}
+
 fn snapshot_node_from_json(move n: SnapshotNode) -> Node {
     Node {
         name: n.name
@@ -470,6 +541,9 @@ fn snapshot_node_from_json(move n: SnapshotNode) -> Node {
         easing: n.easing
         loop_mode: n.loop_mode
         emission_scale: n.emission_scale
+        bones: snapshot_bones_from_json(n.bones)
+        skin: snapshot_skin_from_json(n.skin)
+        pose_keyframes: snapshot_poses_from_json(n.pose_keyframes)
     }
 }
 
@@ -689,6 +763,9 @@ pub fn scene_from_json(text: str) -> Scene fails { SceneError } {
     for node in move doc.nodes {
         let converted = snapshot_node_from_json(node)
         validate_snapshot_animation(converted)?
+        rig_validate_node(converted.clone()) catch {
+            _ => fail malformed_snapshot(),
+        }
         s.add(converted)?
     }
     for particle in move doc.particles {

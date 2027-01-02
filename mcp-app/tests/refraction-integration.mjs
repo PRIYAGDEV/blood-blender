@@ -77,7 +77,7 @@ try {
   await call("scene_render", { ...request, out: "opaque.png" });
   assert.ok(!first.equals(readFileSync(join(root, "opaque.png"))));
   const stored = JSON.parse(readFileSync(join(root, "scene.json"), "utf8"));
-  assert.equal(stored.schema_version, 8);
+  assert.equal(stored.schema_version, 9);
   const glass = stored.materials.find((material) => material.name.startsWith("glass"));
   assert.equal(glass.transmission ?? 0, 0);
   assert.equal(glass.ior, 1.33);

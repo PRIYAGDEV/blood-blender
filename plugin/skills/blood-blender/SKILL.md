@@ -12,7 +12,7 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 
 ## Available tools (`ServerName: "blood-blender_studio"`)
 
-### Scene & Batch (Schema v8)
+### Scene & Batch (Schema v9)
 - `open_viewport` — open/refresh the single side-pane studio (`{ dir?, view?, size? }`)
 - `scene_new` — create or reset `scene.json` (`{ dir? }`)
 - `scene_create` — **1-call atomic scene build** (`{ objects?, materials?, lights?, particles?, camera?, settings?, units?, max_tris?, dir? }`)
@@ -33,6 +33,7 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 - `scene_render` — render PNG with `ssaa` (`1|2|4`), `shadows`, perspective/quality controls, and deterministic post-tone-mapping `bloom_threshold` (0..1), `bloom_radius` (0..32), `bloom_intensity` (0..4)
 - `scene_keyframe` — `set`, `list`, or `delete` animation keyframes with easing & loop modes
 - `scene_render_frame` — render deterministic frame `N` of the scene animation and particle ages, with optional bloom threshold/radius/intensity (`{ frame, out?, view?, width?, height?, ssaa?, shadows?, bloom_threshold?, bloom_radius?, bloom_intensity?, dir? }`)
+- `scene_rig` — `set` bones, `skin` vertex weights, `pose` bone keyframes, or `ik` deterministic two-bone IK; supports parented FK and normalized multi-weight skinning
 - `scene_particle` — `set`, `list`, or `delete` a seeded emitter (`kind: point|sphere|box|surface`, `count`, `lifetime`, `velocity`, `gravity`, `size_min`/`size_max`, `materials`, `seed`); particles render as instanced spheres
 
 ### Files & Snapshots

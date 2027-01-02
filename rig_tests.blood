@@ -1,0 +1,138 @@
+namespace blender
+
+fn rig_test_node() -> Node fails { MeshError } {
+    Node {
+        name: "rigged"
+        parent: .None
+        transform: default_transform()
+        mesh: cube(1.0)?
+        material: .None
+    }
+}
+
+fn rig_test_root() -> Bone {
+    Bone { name: "root", parent: .None, head: zero_vec(), tail: Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+}
+
+fn rig_test_weighted_node() -> Node fails { MeshError, ModelError } {
+    let node = rig_test_node()?
+    let node = rig_upsert_bone(mut node, rig_test_root())?
+    for vertex in 0..8u64 {
+        node = rig_upsert_skin(mut node, SkinWeight { vertex: vertex.to_u32(), bone: "root", weight: 1.0 })?
+    }
+    node
+}
+
+fn rig_test_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+test "rig pose sampling interpolates bone transforms" {
+    let node = rig_test_weighted_node()?
+    node = rig_upsert_pose(mut node, 0u64, BonePose { name: "root", rot_deg: zero_vec(), pos: zero_vec() })?
+    node = rig_upsert_pose(mut node, 10u64, BonePose { name: "root", rot_deg: Vec3 { x: 0.0, y: 0.0, z: 90.0 }, pos: zero_vec() })?
+    let poses = rig_sample_poses(node.pose_keyframes, 5u64, "linear", "once") ?? { assert false }
+    assert poses.len() == 1u64
+    assert approx(poses[0].rot_deg.z, 45.0, 0.000001)
+}
+
+test "forward kinematics composes parent and child bone transforms" {
+    let node = rig_test_node()?
+    node.bones.push(rig_test_root())
+    node.bones.push(Bone { name: "child", parent: .Some("root"), head: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, tail: Vec3 { x: 2.0, y: 0.0, z: 0.0 } })
+    let poses = Vec.new<BonePose>()
+    poses.push(BonePose { name: "root", rot_deg: Vec3 { x: 0.0, y: 0.0, z: 90.0 }, pos: zero_vec() })
+    poses.push(BonePose { name: "child", rot_deg: zero_vec(), pos: Vec3 { x: 0.0, y: 1.0, z: 0.0 } })
+    let matrix = rig_matrix_at(node, 1u64, poses, 0u64)?
+    let moved = matrix.transform_point(Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    assert approx(moved.x, -1.0, 0.000001)
+    assert approx(moved.y, 1.0, 0.000001)
+}
+
+test "skinning deforms a temporary posed mesh deterministically" {
+    let node = rig_test_weighted_node()?
+    node = rig_upsert_pose(mut node, 10u64, BonePose { name: "root", rot_deg: Vec3 { x: 0.0, y: 0.0, z: 90.0 }, pos: zero_vec() })?
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(node)?
+    let rest = s.nodes[0].mesh.positions[0]
+    let posed = rig_apply_pose(s.clone(), 10u64)?
+    let repeated = rig_apply_pose(s, 10u64)?
+    let moved = posed.nodes[0].mesh.positions[0]
+    assert approx(moved.x, -rest.y, 0.000001)
+    assert approx(moved.y, rest.x, 0.000001)
+    assert mesh_hash(posed.nodes[0].mesh.clone()) == mesh_hash(repeated.nodes[0].mesh)
+}
+
+test "two bone IK preserves lengths and clamps unreachable targets" {
+    let root = zero_vec()
+    let joint = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    let end = Vec3 { x: 2.0, y: 0.0, z: 0.0 }
+    let target = Vec3 { x: 2.0, y: 1.0, z: 0.0 }
+    let bend = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let solved = rig_ik_two_bone(root, joint, end, target, bend)?
+    let repeated = rig_ik_two_bone(root, joint, end, target, bend)?
+    assert approx(solved.0.sub(root).length(), 1.0, 0.000001)
+    assert approx(solved.1.sub(solved.0).length(), 1.0, 0.000001)
+    assert approx(solved.1.sub(root).length(), 2.0, 0.000001)
+    assert solved.0.x.to_bits() == repeated.0.x.to_bits() && solved.0.y.to_bits() == repeated.0.y.to_bits()
+}
+
+test "rig schema v9 round trip and legacy defaults" {
+    let node = rig_test_weighted_node()?
+    node = rig_upsert_pose(mut node, 3u64, BonePose { name: "root", rot_deg: Vec3 { x: 0.0, y: 0.0, z: 15.0 }, pos: zero_vec() })?
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    s.add(node)?
+    let encoded = scene_to_json(s)
+    assert encoded.contains("\"schema_version\":9")
+    assert encoded.contains("\"bones\":")
+    assert encoded.contains("\"skin\":")
+    assert encoded.contains("\"pose_keyframes\":")
+    let restored = scene_from_json(encoded.clone())?
+    assert restored.nodes[0].bones.len() == 1u64
+    assert restored.nodes[0].skin.len() == 8u64
+    assert restored.nodes[0].pose_keyframes.len() == 1u64
+    assert scene_to_json(restored) == encoded
+    let legacy = scene_from_json("{\"schema_version\":8,\"max_tris\":1000,\"units\":\"m\",\"nodes\":[{\"name\":\"plain\",\"parent\":null,\"transform\":{\"pos\":{\"x\":0,\"y\":0,\"z\":0},\"rot_deg\":{\"x\":0,\"y\":0,\"z\":0},\"scale\":{\"x\":1,\"y\":1,\"z\":1}},\"mesh\":{\"positions\":[],\"normals\":[],\"uvs\":[],\"triangles\":[],\"material_id\":0}}]}")?
+    assert legacy.nodes[0].bones.is_empty()
+    assert legacy.nodes[0].skin.is_empty()
+    assert legacy.nodes[0].pose_keyframes.is_empty()
+}
+
+test "rig RPC mutations pose renders and invalid input rollback" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(rig_test_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"rigged\",\"kind\":\"cube\",\"size\":1}]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let bone = handle_line(rig_test_rpc("2", "rig", "{\"action\":\"set\",\"node\":\"rigged\",\"bone\":\"root\",\"head\":[0,0,0],\"tail\":[1,0,0]}"), ".", DEFAULT_MAX_TRIS)
+        assert bone.contains("\"ok\":true")
+        for vertex in 0..8u64 {
+            let vertex_text = ""
+            std.text.push_u64(mut vertex_text, vertex)
+            let skin = handle_line(rig_test_rpc("3", "rig", "{\"action\":\"skin\",\"node\":\"rigged\",\"bone\":\"root\",\"vertex\":$vertex_text,\"weight\":1}"), ".", DEFAULT_MAX_TRIS)
+            assert skin.contains("\"ok\":true")
+        }
+        let first = handle_line(rig_test_rpc("4", "rig", "{\"action\":\"pose\",\"node\":\"rigged\",\"bone\":\"root\",\"frame\":0,\"rot\":[0,0,0]}"), ".", DEFAULT_MAX_TRIS)
+        assert first.contains("\"ok\":true")
+        let second = handle_line(rig_test_rpc("5", "rig", "{\"action\":\"pose\",\"node\":\"rigged\",\"bone\":\"root\",\"frame\":10,\"rot\":[0,0,90]}"), ".", DEFAULT_MAX_TRIS)
+        assert second.contains("\"ok\":true")
+        let request = rig_test_rpc("6", "render_frame", "{\"frame\":5,\"out\":\"posed.png\",\"view\":\"front\",\"width\":64,\"height\":64,\"ssaa\":1,\"shadows\":false}")
+        let rendered = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert rendered.contains("\"ok\":true")
+        let png = std.sys.Fs.read("posed.png")?
+        let repeated = handle_line(request, ".", DEFAULT_MAX_TRIS)
+        assert repeated.contains("\"ok\":true")
+        assert png == std.sys.Fs.read("posed.png")?
+        let stored = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert stored.schema_version == 9u64
+        assert stored.nodes[0].bones.len() == 1u64
+        assert stored.nodes[0].skin.len() == 8u64
+        assert stored.nodes[0].pose_keyframes.len() == 2u64
+        let before = std.sys.Fs.read_text("scene.json")?
+        let invalid = handle_line(rig_test_rpc("7", "rig", "{\"action\":\"skin\",\"node\":\"rigged\",\"bone\":\"root\",\"vertex\":0,\"weight\":2}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert std.sys.Fs.read_text("scene.json")? == before
+        let ik = handle_line(rig_test_rpc("8", "rig", "{\"action\":\"ik\",\"root\":[0,0,0],\"joint\":[1,0,0],\"end\":[2,0,0],\"target\":[2,1,0],\"bend\":[0,1,0]}"), ".", DEFAULT_MAX_TRIS)
+        assert ik.contains("\"ok\":true")
+        assert ik.contains("\"joint\":")
+        assert ik.contains("\"end\":")
+    }
+}

@@ -197,7 +197,7 @@ pub fn motion_sample_scene(move s: Scene, frame: u64) -> Scene fails { MotionErr
             }
         }
     }
-    s
+    rig_apply_pose(move s, frame)?
 }
 
 pub fn motion_render_png(

@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op import light particle inspect snapshot rollback keyframe render render-frame export serve proof-scene"
+const VERBS: str = "new add op import light particle rig inspect snapshot rollback keyframe render render-frame export serve proof-scene"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -1252,9 +1252,93 @@ fn apply_op(move s: Scene, target: str, op: str, o: Options) -> Scene fails { Sc
         keyframes: node.keyframes.clone()
         easing: node.easing.clone()
         loop_mode: node.loop_mode.clone()
+        bones: node.bones.clone()
+        skin: node.skin.clone()
+        pose_keyframes: node.pose_keyframes.clone()
     }
     s.nodes[index] = replaced
     s
+}
+
+fn rig_vec_json(v: Vec3) -> str {
+    let out = ""
+    push_json_vec3(mut out, v)
+    out
+}
+
+fn run_rig(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 2 {
+        return fail_with(.Usage, "rig needs set, skin, pose or ik", cli.json, "null")
+    }
+    let action = cli.positional[1].clone()
+    if action == "ik" {
+        let result = rig_ik_two_bone(
+            cli.opts.vec3("root", zero3())
+            cli.opts.vec3("joint", Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+            cli.opts.vec3("end", Vec3 { x: 2.0, y: 0.0, z: 0.0 })
+            cli.opts.vec3("target", Vec3 { x: 2.0, y: 1.0, z: 0.0 })
+            cli.opts.vec3("bend", Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+        ) catch {
+            error => return fail_with(.InvalidParams, model_error_message(error), cli.json, "null"),
+        }
+        let joint = rig_vec_json(result.0)
+        let end = rig_vec_json(result.1)
+        return ok_with("{\"joint\":$joint,\"end\":$end}", cli.json, "null")
+    }
+    if action != "set" && action != "skin" && action != "pose" {
+        return fail_with(.Usage, "rig action must be set, skin, pose or ik", cli.json, "null")
+    }
+    let target = if cli.positional.len() > 2 { cli.positional[2].clone() } else { cli.opts.get("node") ?? cli.opts.get("target") ?? "" }
+    if target.is_empty() {
+        return fail_with(.InvalidParams, "rig $action needs a target node", cli.json, "null")
+    }
+    let bone_name = cli.opts.get("bone") ?? ""
+    if bone_name.is_empty() {
+        return fail_with(.InvalidParams, "rig $action needs --bone", cli.json, "null")
+    }
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let index = s.find(target.clone()) ?? {
+        return fail_with(.NotFound, "no object named '$target'", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    let node = s.nodes[index].clone()
+    let updated = if action == "set" {
+        let parent = cli.opts.get("parent")
+        rig_upsert_bone(mut node, Bone {
+            name: bone_name
+            parent: parent
+            head: cli.opts.vec3("head", zero3())
+            tail: cli.opts.vec3("tail", Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+        })?
+    } else if action == "skin" {
+        let vertex = cli.opts.uint("vertex", 0)
+        if vertex > 4294967295u64 {
+            return fail_with(.InvalidParams, "vertex must fit in u32", cli.json, "null")
+        }
+        rig_upsert_skin(mut node, SkinWeight { vertex: vertex.to_u32(), bone: bone_name, weight: cli.opts.num("weight", 1.0) })?
+    } else {
+        let frame = if cli.positional.len() > 3 {
+            std.num.parse_u64(cli.positional[3].trim()) ?? {
+                return fail_with(.InvalidParams, "frame must be a non-negative integer", cli.json, "null")
+            }
+        } else {
+            cli.opts.uint("frame", 0)
+        }
+        rig_upsert_pose(mut node, frame, BonePose {
+            name: bone_name
+            rot_deg: cli.opts.vec3("rot", zero3())
+            pos: cli.opts.vec3("pos", zero3())
+        })?
+    } catch {
+        error => return fail_with(.InvalidParams, model_error_message(error), cli.json, "null"),
+    }
+    s.nodes[index] = updated
+    if !commit_scene_ok(cli.dir, move before_text, s) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    ok_with("{\"updated\":\"${json_escape(target)}\",\"action\":\"$action\"}", cli.json, summary_json(s))
 }
 
 fn render_name_list(names: Vec<str>) -> str {
@@ -1358,6 +1442,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_add(cli)
     } else if verb == "light" {
         run_light(cli)
+    } else if verb == "rig" {
+        run_rig(cli)
     } else if verb == "particle" {
         run_particle(cli)
     } else if verb == "inspect" {
