@@ -972,6 +972,31 @@ server.registerTool(
   },
 );
 
+server.registerTool(
+  "scene_wave",
+  {
+    title: "Deterministic Feature Wave",
+    description: "Set, list, or delete a versioned scene extension. Currently supports fog with density, normalized start/end, anisotropy, and color; additional features use the same atomic CLI/RPC/MCP route.",
+    inputSchema: {
+      feature: z.enum(["fog"]),
+      action: z.enum(["set", "list", "delete"]).default("list"),
+      name: z.string().optional(),
+      data: z.record(z.any()).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ feature, action, name, data, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const params = { feature, action, name: name || feature };
+    if (data !== undefined) params.data = data;
+    const res = await client.call(targetDir, "wave", params);
+    recordActivity(feature, res?.ok ? `${feature} ${action}` : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { lastAction: `${feature} ${action}` });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
 // App-only tools: called by the viewport UI without spending model turns.
 server.registerTool(
   "app_get_state",

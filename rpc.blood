@@ -699,6 +699,9 @@ fn rpc_import_interop(path: str, name: str, format: ImportFormat, dir: str, max_
 
 // Execute one method against the scene in `dir`. Returns the envelope text.
 fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    if method == "wave" {
+        return wave_rpc(params, dir, max_tris)
+    }
     if method == "physics" {
         return rpc_physics(params, dir, max_tris)
     }
@@ -1000,7 +1003,7 @@ pub fn handle_line(line: str, dir: str, max_tris: u64) -> str needs { std.sys.Fs
         return rpc_error(id, RPC_INVALID_REQUEST, "method must be a string")
     }
     let params = request.get_view("params") ?? rpc_null_id()
-    let known = method_name == "new" || method_name == "light" || method_name == "add" || method_name == "op" || method_name == "import" || method_name == "keyframe" || method_name == "keyframe_set" || method_name == "keyframe_list" || method_name == "keyframe_delete" || method_name == "render_frame" || method_name == "render-frame" || method_name == "inspect" || method_name == "export" || method_name == "snapshot" || method_name == "rollback" || method_name == "render" || method_name == "rig" || method_name == "physics" || method_name == "create_scene" || method_name == "scene_patch" || method_name == "scene_diff" || method_name == "auto_layout" || method_name == "undo" || method_name == "redo" || method_name == "history" || method_name == "particle" || method_name == "particle_set" || method_name == "particle_list" || method_name == "particle_delete"
+    let known = method_name == "wave" || method_name == "new" || method_name == "light" || method_name == "add" || method_name == "op" || method_name == "import" || method_name == "keyframe" || method_name == "keyframe_set" || method_name == "keyframe_list" || method_name == "keyframe_delete" || method_name == "render_frame" || method_name == "render-frame" || method_name == "inspect" || method_name == "export" || method_name == "snapshot" || method_name == "rollback" || method_name == "render" || method_name == "rig" || method_name == "physics" || method_name == "create_scene" || method_name == "scene_patch" || method_name == "scene_diff" || method_name == "auto_layout" || method_name == "undo" || method_name == "redo" || method_name == "history" || method_name == "particle" || method_name == "particle_set" || method_name == "particle_list" || method_name == "particle_delete"
     if !known {
         if !has_id {
             return ""

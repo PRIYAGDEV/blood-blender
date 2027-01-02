@@ -153,6 +153,13 @@ pub fn default_scene_settings() -> SceneSettings {
     }
 }
 
+@derive(std.Json)
+pub struct WaveExtension {
+    pub feature: str
+    pub name: str
+    pub data: std.json.Value
+}
+
 pub struct Scene {
     pub nodes: Vec<Node>
     pub max_tris: u64
@@ -165,6 +172,7 @@ pub struct Scene {
     pub particles: Vec<ParticleEmitter> = []
     pub bodies: Vec<RigidBody> = []
     pub cloth: Vec<ClothSim> = []
+    pub extensions: Vec<WaveExtension> = []
 }
 
 pub const SCENE_SCHEMA_VERSION: u64 = 10
@@ -228,6 +236,7 @@ pub fn Scene.new(max_tris: u64) -> Scene {
         particles: Vec.new<ParticleEmitter>()
         bodies: Vec.new<RigidBody>()
         cloth: Vec.new<ClothSim>()
+        extensions: Vec.new<WaveExtension>()
     }
 }
 

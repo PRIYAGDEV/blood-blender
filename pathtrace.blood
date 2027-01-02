@@ -479,6 +479,10 @@ pub fn pathtrace_render_scenes(scenes: Vec<Scene>, weights: Vec<f64>, request: C
         pixels[i * 4 + 3] = 255u8
     }
     let pixels = apply_bloom(move pixels, width, height, options)
+    let extensions = if scenes.is_empty() { Vec.new<WaveExtension>() } else { scenes[0].extensions.clone() }
+    let pixels = wave_postprocess(extensions, move pixels, width, height) catch {
+        error => fail camera_invalid(wave_error_message(error)),
+    }
     image.Image { w: width, h: height, pixels }
 }
 

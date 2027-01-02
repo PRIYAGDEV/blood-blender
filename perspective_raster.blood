@@ -350,6 +350,9 @@ pub fn render_perspective(s: Scene, camera: PerspectiveCamera, width: u32, heigh
         pixels[i * 4 + 3] = 255u8
     }
     let pixels = apply_bloom(move pixels, width, height, options)
+    let pixels = wave_postprocess(s.extensions.clone(), move pixels, width, height) catch {
+        error => fail camera_invalid(wave_error_message(error)),
+    }
     image.Image { w: width, h: height, pixels }
 }
 

@@ -487,6 +487,9 @@ pub fn render_with_options(s: Scene, v: View, width: u32, height: u32, options: 
         pixels[i * 4 + 3] = 255u8
     }
     let pixels = apply_bloom(move pixels, width, height, options)
+    let pixels = wave_postprocess(s.extensions.clone(), move pixels, width, height) catch {
+        _ => fail invalid_input(),
+    }
     image.Image { w: width, h: height, pixels }
 }
 

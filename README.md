@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 424 tests
+   blood test      # 432 tests
    blood build     # produces blender.exe
    ```
 
@@ -71,6 +71,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe render-frame 12 --out frame-12.png --ssaa 2 --dir . --json
 .\blender.exe render-frame 12 --out path-12.png --path_tracing on --path_samples 16 --path_seed 42 --path_bounces 3 --denoise on --motion_blur on --motion_shutter 0.5 --dof_aperture 0.08 --dof_focus_distance 5 --dir . --json
 .\blender.exe particle set sparks --kind surface --target cube1 --count 64 --lifetime 48 --velocity 0,1.2,0 --gravity on --size_min 0.04 --size_max 0.12 --seed 42 --dir . --json
+.\blender.exe wave fog set --name main --density 1.1 --start 0 --end 1.2 --anisotropy 0.35 --color '#8ea9c2' --dir . --json
 .\blender.exe physics body cube1 --mass 2 --velocity 0.8,-1.5,0 --angular_velocity 0,0,35 --gravity on --restitution 0.55 --dir . --json
 .\blender.exe physics cloth cube1 --pinned 0,1,2 --gravity on --damping 0.96 --stiffness 0.65 --dir . --json
 .\blender.exe physics bake cube1 --start 0 --end 48 --dir . --json
@@ -485,6 +486,27 @@ Reproduce the proof render from the checked-in scene:
 .\blender.exe render-frame 6 --out proof.png --width 256 --height 192 --ssaa 1 --shadows on --projection perspective --camera_pos 4,3,6 --look_at 0,0,0 --tone_map aces --exposure 1.2 --ambient_intensity 0.35 --sky_color '#bfd8ff' --ground_color '#253040' --path_tracing on --path_samples 6 --path_seed 42 --path_bounces 3 --denoise on --motion_blur on --motion_shutter 1 --dof_aperture 0.16 --dof_focus_distance 7.2 --bloom_threshold 0.8 --bloom_radius 4 --bloom_intensity 0.15 --dir . --json
 ```
 
+## Deterministic fog and versioned feature extensions
+
+The `wave` route exposes feature-wave capabilities through CLI, JSON-RPC and MCP with the same atomic set/list/delete semantics. Structured records live in the optional scene.json `extensions` array; older scenes have no array and retain their exact render bytes. Each record contains `feature`, `name`, and structured `data`, encoded in insertion order with canonical feature fields.
+
+```powershell
+.\blender.exe wave fog set --name main --density 1.1 --start 0 --end 1.2 --anisotropy 0.35 --color '#8ea9c2' --dir . --json
+.\blender.exe wave fog list --dir . --json
+.\blender.exe wave fog delete --name main --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"wave","params":{"feature":"fog","action":"set","name":"main","data":{"density":1.1,"start":0,"end":1.2,"anisotropy":0.35,"color":"#8ea9c2"}}}' | .\blender.exe serve --dir .
+```
+
+MCP exposes the same operation as `scene_wave` with `{ feature: "fog", action: "set|list|delete", name?, data?, dir? }`. Fog `density` accepts 0..4, `start`/`end` satisfy `0 <= start < end <= 2` in normalized screen radius, `anisotropy` accepts -1..1, and `color` accepts `#rrggbb`. Invalid requests return clean JSON errors without changing scene or history. Zero density is an exact bypass.
+
+**Limit:** this milestone is a deterministic screen-space fog/volumetric approximation applied to RGBA pixels after bloom and before PNG encoding in orthographic, perspective and path-traced renders. It uses normalized radial distance and direction, not a depth-buffered participating-media integrator; it does not claim true light scattering or object-depth occlusion.
+
+### Milestone 10 proof
+
+![Deterministic screen-space fog proof](proof/milestone-10-fog.png)
+
+This 640×420 SSAA 2 perspective ACES render uses one CLI `wave fog set` call. Two fresh CLI/RPC workflows and a same-directory repeat produced byte-identical scene JSON and PNG. PNG SHA-256: `40e754a84425051967e0b802f1944f31d8c1d9f662917a8bacb77658cb0c99d8`; scene SHA-256: `2846938b7a9f1bb46db574315a732db0a3a64af90eb4b4847edb5005096d9166`. The reproducible input is [proof/milestone-10-fog.scene.json](proof/milestone-10-fog.scene.json). Blood checks pass with 432/432 tests; MCP unit tests pass 11/11, and the fog MCP integration verifies extension round trips, deterministic renders and atomic errors.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -497,6 +519,7 @@ Reproduce the proof render from the checked-in scene:
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
 | `physics body\|cloth\|bake <node>` | Configure fixed-step rigid bodies or pinned cloth, or bake a rigid body to linear transform keyframes |
+| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog` with deterministic screen-space density, range, anisotropy and color controls |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
@@ -571,6 +594,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 
 ## Known limitations
 
+- Fog is a normalized screen-space approximation, not depth-buffered participating media with light scattering.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.

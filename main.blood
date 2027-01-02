@@ -14,7 +14,7 @@ namespace blender
 
 pub const SCENE_FILE: str = "scene.json"
 
-const VERBS: str = "new add op import light particle rig physics inspect snapshot rollback keyframe render render-frame export serve proof-scene"
+const VERBS: str = "new add op import light particle rig physics wave inspect snapshot rollback keyframe render render-frame export serve proof-scene"
 
 fn zero3() -> Vec3 {
     Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -796,7 +796,10 @@ pub fn cli_camera_request(cli: Cli, s: Scene, width: u32, height: u32) -> Option
 /// mapping behave identically. A mesh fault is folded into `CameraError` with an
 /// explicit message so callers have exactly one error type to handle.
 pub fn render_camera_png_frame(move s: Scene, request: CameraRequest, width: u32, height: u32, options: RenderOptions, frame: u64) -> Vec<u8> fails { CameraError } {
-    let expanded = particle_render_scene(move s, frame) catch {
+    let prepared = wave_prepare_scene(move s, frame) catch {
+        error => fail camera_invalid(wave_error_message(error)),
+    }
+    let expanded = particle_render_scene(move prepared, frame) catch {
         error => fail camera_invalid(particle_error_message(error)),
     }
     let png: Option<Vec<u8>> = try {
@@ -1616,6 +1619,30 @@ fn run_rollback(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with("{\"restored\":\"$name\"}", cli.json, summary_json(restored))
 }
 
+fn run_wave(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cli.positional.len() < 2 || cli.positional.len() > 3 {
+        return fail_with(.Usage, "wave expects <feature> [set|list|delete] and optional --name/--data or feature options", cli.json, "null")
+    }
+    let feature = cli.positional[1].clone()
+    let action = if cli.positional.len() == 3 { cli.positional[2].clone() } else { "list" }
+    let default_name = if action == "list" { "" } else { feature.clone() }
+    let name = cli.opts.get("name") ?? default_name
+    let data = wave_options_data(cli.opts) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    let s = load_scene(cli.dir, cli.max_tris) catch {
+        _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let before = scene_to_json(s)
+    let outcome = wave_apply(move s, feature, action, name, data) catch {
+        error => return fail_with(wave_error_kind(error), wave_error_message(error), cli.json, "null"),
+    }
+    if outcome.changed && !commit_scene_ok(cli.dir, move before, outcome.scene.clone()) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    ok_with(outcome.result, cli.json, summary_json(outcome.scene))
+}
+
 fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if cli.positional.len() == 0 {
         return fail_with(.Usage, "no verb given. verbs: $VERBS", cli.json, "null")
@@ -1633,6 +1660,8 @@ fn dispatch(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         run_physics(cli)
     } else if verb == "particle" {
         run_particle(cli)
+    } else if verb == "wave" {
+        run_wave(cli)
     } else if verb == "inspect" {
         run_inspect(cli)
     } else if verb == "export" {

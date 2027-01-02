@@ -1,0 +1,336 @@
+namespace blender
+
+@derive(Show) pub enum WaveError {
+    Invalid { message: str },
+    NotFound { message: str },
+    BudgetExceeded { wanted: u64, cap: u64 },
+}
+
+pub struct WaveOutcome {
+    pub scene: Scene
+    pub result: str
+    pub changed: bool
+}
+
+fn wave_invalid(message: str) -> WaveError {
+    WaveError.Invalid { message: message.clone() }
+}
+
+pub fn wave_error_kind(error: WaveError) -> ErrorKind {
+    match error {
+        .Invalid { .. } => .InvalidParams,
+        .NotFound { .. } => .NotFound,
+        .BudgetExceeded { .. } => .BudgetExceeded,
+    }
+}
+
+pub fn wave_error_message(error: WaveError) -> str {
+    match error {
+        .Invalid { message } => message.clone(),
+        .NotFound { message } => message.clone(),
+        .BudgetExceeded { wanted, cap } => "wave budget exceeded: wanted $wanted cap $cap",
+    }
+}
+
+pub fn wave_find(s: Scene, feature: str, name: str) -> Option<u64> {
+    for i in 0..s.extensions.len() {
+        if s.extensions[i].feature == feature && s.extensions[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn wave_upsert(move s: Scene, extension: WaveExtension) -> Scene fails { WaveError } {
+    if extension.feature.is_empty() || extension.name.is_empty() {
+        fail wave_invalid("wave feature and name must not be empty")
+    }
+    if !extension.data.is_object() {
+        fail wave_invalid("wave extension data must be an object")
+    }
+    if wave_find(s, extension.feature.clone(), extension.name.clone()) is .Some(index) {
+        s.extensions[index] = extension.clone()
+    } else {
+        let _ = s.extensions.push(move extension.clone())
+    }
+    s
+}
+
+pub fn wave_number(data: std.json.Value, key: str, fallback: f64) -> f64 fails { WaveError } {
+    if data.get_view(key) is .Some(value) {
+        let number = value.as_f64() ?? {
+            fail wave_invalid("$key must be a number")
+        }
+        if !std.f64.is_finite(number) {
+            fail wave_invalid("$key must be finite")
+        }
+        return number
+    }
+    fallback
+}
+
+pub fn wave_u64(data: std.json.Value, key: str, fallback: u64) -> u64 fails { WaveError } {
+    if data.get_view(key) is .Some(value) {
+        return value.as_u64() ?? {
+            fail wave_invalid("$key must be a non-negative integer")
+        }
+    }
+    fallback
+}
+
+pub fn wave_bool(data: std.json.Value, key: str, fallback: bool) -> bool fails { WaveError } {
+    if data.get_view(key) is .Some(value) {
+        return value.as_bool() ?? {
+            fail wave_invalid("$key must be a boolean")
+        }
+    }
+    fallback
+}
+
+pub fn wave_string(data: std.json.Value, key: str, fallback: str) -> str fails { WaveError } {
+    if data.get_view(key) is .Some(value) {
+        return value.as_str() ?? {
+            fail wave_invalid("$key must be a string")
+        }
+    }
+    fallback.clone()
+}
+
+pub fn wave_vec3(data: std.json.Value, key: str, fallback: Vec3) -> Vec3 fails { WaveError } {
+    if data.get_view(key) is .Some(value) {
+        return agent_vec3(value, fallback, key) catch {
+            error => fail wave_invalid(error.message),
+        }
+    }
+    fallback
+}
+
+pub fn wave_json_value(text: str) -> std.json.Value fails { WaveError } {
+    std.json.decode<std.json.Value>(text) catch {
+        _ => fail wave_invalid("could not encode canonical wave data")
+    }
+}
+
+fn wave_validate_name(name: str) -> () fails { WaveError } {
+    if name.is_empty() {
+        fail wave_invalid("wave name must not be empty")
+    }
+    if !valid_snapshot_name(name) {
+        fail wave_invalid("wave name must contain only letters, digits, dot, underscore or hyphen")
+    }
+}
+
+fn wave_fog_set(move s: Scene, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
+    wave_validate_name(name)?
+    if !data.is_object() {
+        fail wave_invalid("fog data must be an object")
+    }
+    let density = wave_number(data, "density", 0.35)?
+    let start = wave_number(data, "start", 0.15)?
+    let end = wave_number(data, "end", 1.25)?
+    let anisotropy = wave_number(data, "anisotropy", 0.0)?
+    let color = wave_string(data, "color", "#aec9df")?
+    if density < 0.0 || density > 4.0 {
+        fail wave_invalid("fog density must be between 0 and 4")
+    }
+    if start < 0.0 || start > 2.0 || end < 0.0 || end > 2.0 || end <= start {
+        fail wave_invalid("fog start/end must satisfy 0 <= start < end <= 2 in normalized screen radius")
+    }
+    if anisotropy < -1.0 || anisotropy > 1.0 {
+        fail wave_invalid("fog anisotropy must be between -1 and 1")
+    }
+    let color_id = color_to_id(color) catch {
+        _ => fail wave_invalid("fog color must use #rrggbb or rrggbb"),
+    }
+    let canonical_color = id_to_color(color_id)
+    let density_text = format_f64(density)
+    let start_text = format_f64(start)
+    let end_text = format_f64(end)
+    let anisotropy_text = format_f64(anisotropy)
+    let canonical = wave_json_value("{\"density\":$density_text,\"start\":$start_text,\"end\":$end_text,\"anisotropy\":$anisotropy_text,\"color\":\"$canonical_color\"}")?
+    let extension = WaveExtension { feature: "fog", name: name.clone(), data: canonical }
+    let updated = wave_upsert(move s, extension.clone())?
+    WaveOutcome { scene: updated, result: std.json.encode(extension), changed: true }
+}
+
+fn wave_list_json(s: Scene, feature: str, name: str) -> str {
+    let out = "["
+    let first = true
+    for i in 0..s.extensions.len() {
+        let extension = s.extensions[i].clone()
+        if feature != "" && extension.feature != feature {
+            continue
+        }
+        if name != "" && extension.name != name {
+            continue
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(std.json.encode(extension))
+    }
+    out.push("]")
+    out
+}
+
+pub fn wave_apply(move s: Scene, feature: str, action: str, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
+    if action == "list" {
+        let result = wave_list_json(s, feature, name)
+        return WaveOutcome { scene: s, result, changed: false }
+    }
+    if action == "set" {
+        if feature == "fog" {
+            return wave_fog_set(move s, name, data)?
+        }
+        fail wave_invalid("unknown wave feature '$feature'; expected fog")
+    }
+    if action == "delete" {
+        let index = wave_find(s, feature, name) ?? {
+            fail WaveError.NotFound { message: "no $feature extension named '$name'" }
+        }
+        let _ = s.extensions.remove(index) catch {
+            _ => fail WaveError.NotFound { message: "no $feature extension named '$name'" }
+        }
+        let escaped = json_escape(name)
+        return WaveOutcome { scene: s, result: "{\"deleted\":\"$escaped\",\"feature\":\"${json_escape(feature)}\"}", changed: true }
+    }
+    fail wave_invalid("wave action must be set, list or delete")
+}
+
+fn wave_fog(move pixels: Vec<u8>, width: u32, height: u32, data: std.json.Value) -> Vec<u8> fails { WaveError } {
+    let density = wave_number(data, "density", 0.35)?
+    let start = wave_number(data, "start", 0.15)?
+    let end = wave_number(data, "end", 1.25)?
+    let anisotropy = wave_number(data, "anisotropy", 0.0)?
+    let color = wave_string(data, "color", "#aec9df")?
+    if density <= 0.0 || width == 0 || height == 0 {
+        return pixels
+    }
+    let color_id = color_to_id(color) catch {
+        _ => fail wave_invalid("fog color must use #rrggbb")
+    }
+    let rgb = color_id - 16777216u32
+    let fog_r = ((rgb / 65536u32) % 256u32).to_u64()
+    let fog_g = ((rgb / 256u32) % 256u32).to_u64()
+    let fog_b = (rgb % 256u32).to_u64()
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let x_denominator = std.f64.max(1.0, (w - 1).to_f64())
+    let y_denominator = std.f64.max(1.0, (h - 1).to_f64())
+    for y in 0..h {
+        let ny = 2.0 * y.to_f64() / y_denominator - 1.0
+        for x in 0..w {
+            let nx = 2.0 * x.to_f64() / x_denominator - 1.0
+            let radius = std.f64.sqrt(nx * nx + ny * ny)
+            let linear = std.f64.clamp((radius - start) / (end - start), 0.0, 1.0)
+            let directional = std.f64.clamp(1.0 + anisotropy * ny, 0.0, 2.0)
+            let scaled = linear * density * directional
+            let amount = (1024.0 * scaled / (1.0 + scaled) + 0.5).to_u64()
+            let index = (y * w + x) * 4
+            let inverse = 1024u64 - amount
+            pixels[index] = ((pixels[index].to_u64() * inverse + fog_r * amount + 512u64) >> 10).to_u8()
+            pixels[index + 1] = ((pixels[index + 1].to_u64() * inverse + fog_g * amount + 512u64) >> 10).to_u8()
+            pixels[index + 2] = ((pixels[index + 2].to_u64() * inverse + fog_b * amount + 512u64) >> 10).to_u8()
+        }
+    }
+    pixels
+}
+
+pub fn wave_prepare_scene(move s: Scene, frame: u64) -> Scene fails { WaveError } {
+    let _ = frame
+    s
+}
+
+pub fn wave_postprocess(extensions: Vec<WaveExtension>, move pixels: Vec<u8>, width: u32, height: u32) -> Vec<u8> fails { WaveError } {
+    for i in 0..extensions.len() {
+        let extension = extensions[i].clone()
+        if extension.feature == "fog" {
+            pixels = wave_fog(move pixels, width, height, extension.data)?
+        }
+    }
+    pixels
+}
+
+fn wave_cli_value(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed == "true" || trimmed == "on" || trimmed == "yes" {
+        return "true"
+    }
+    if trimmed == "false" || trimmed == "off" || trimmed == "no" {
+        return "false"
+    }
+    if trimmed == "null" {
+        return "null"
+    }
+    let parsed: Option<f64> = try { std.num.parse_f64(trimmed)? }
+    if parsed is .Some(value) {
+        if std.f64.is_finite(value) {
+            return format_f64(value)
+        }
+    }
+    let out = ""
+    push_json_string(mut out, text)
+    out
+}
+
+pub fn wave_options_data(o: Options) -> std.json.Value fails { WaveError } {
+    if o.get("data") is .Some(text) {
+        return std.json.decode<std.json.Value>(text) catch {
+            _ => fail wave_invalid("--data must contain valid JSON")
+        }
+    }
+    let keys = Vec.new<str>()
+    for i in 0..o.keys.len() {
+        let key = o.keys[i].clone()
+        if key == "name" || key == "data" || keys.contains(key) {
+            continue
+        }
+        let _ = keys.push(move key)
+    }
+    let i = 1u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let j = i
+        while j > 0 && keys[j - 1] > key {
+            keys[j] = keys[j - 1].clone()
+            j -= 1
+        }
+        keys[j] = key
+        i += 1
+    }
+    let text = "{"
+    for i in 0..keys.len() {
+        if i > 0 {
+            text.push(",")
+        }
+        push_json_string(mut text, keys[i])
+        text.push(":")
+        let value = o.get(keys[i]) ?? ""
+        text.push(wave_cli_value(value))
+    }
+    text.push("}")
+    wave_json_value(text)?
+}
+
+pub fn wave_rpc(params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    let feature = agent_string_field(params, "feature", "") catch { error => return agent_error_envelope(error) }
+    let action = agent_string_field(params, "action", "list") catch { error => return agent_error_envelope(error) }
+    let default_name = if action == "list" { "" } else { feature.clone() }
+    let name = agent_string_field(params, "name", default_name) catch { error => return agent_error_envelope(error) }
+    let data_text = if params.get_view("data") is .Some(value) { std.json.encode(value) } else { std.json.encode(params) }
+    let data = wave_json_value(data_text) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null"),
+    }
+    let s = load_scene(dir, max_tris) catch {
+        _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+    }
+    let before = scene_to_json(s)
+    let outcome = wave_apply(move s, feature, action, name, data) catch {
+        error => return envelope_err(EnvelopeError { kind: wave_error_kind(error), message: wave_error_message(error) }, "null"),
+    }
+    if outcome.changed && !commit_scene_ok(dir, move before, outcome.scene.clone()) {
+        return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene" }, "null")
+    }
+    envelope_ok(outcome.result, summary_json(outcome.scene))
+}
