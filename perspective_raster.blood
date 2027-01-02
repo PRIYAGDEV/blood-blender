@@ -244,11 +244,14 @@ fn perspective_sample(
     height: u32
 ) -> Vec<u8> fails { MeshError } {
     let pixel_count = width.to_u64() * height.to_u64()
-    let pixels = Vec.filled<u8>(pixel_count * 4, 255u8)
-    for i in 0..pixel_count {
-        pixels[i * 4] = BACKGROUND_R
-        pixels[i * 4 + 1] = BACKGROUND_G
-        pixels[i * 4 + 2] = BACKGROUND_B
+    let clear = options.transparent_background || options.pass != .Combined
+    let pixels = Vec.filled<u8>(pixel_count * 4, if clear { 0u8 } else { 255u8 })
+    if !clear {
+        for i in 0..pixel_count {
+            pixels[i * 4] = BACKGROUND_R
+            pixels[i * 4 + 1] = BACKGROUND_G
+            pixels[i * 4 + 2] = BACKGROUND_B
+        }
     }
     // Perspective depth grows with distance, so the clear value is +infinity.
     let depths = Vec.filled<f64>(pixel_count, std.f64.INFINITY)
@@ -262,7 +265,7 @@ fn perspective_sample(
         }
     }
     for i in 0..s.nodes.len() {
-        if !refractive || resolved_material(s, i).transmission <= 0.0 {
+        if !s.nodes[i].layer_hidden && (!refractive || resolved_material(s, i).transmission <= 0.0) {
             let result = perspective_node(s, i, basis, light, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, move pixels, move depths, mut records, w, h)?
             pixels = result.0
             depths = result.1
@@ -271,7 +274,7 @@ fn perspective_sample(
     if refractive {
         let source = pixels.clone()
         for i in 0..s.nodes.len() {
-            if resolved_material(s, i).transmission > 0.0 {
+            if !s.nodes[i].layer_hidden && resolved_material(s, i).transmission > 0.0 {
                 let result = perspective_node(s, i, basis, light, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, move pixels, move depths, mut records, w, h)?
                 pixels = result.0
                 depths = result.1
@@ -311,8 +314,15 @@ pub fn render_perspective(s: Scene, camera: PerspectiveCamera, width: u32, heigh
     check_perspective(camera)?
     check_dimensions(width, height, options.ssaa)?
     check_render_options(options)?
-    let pixel_count = width.to_u64() * height.to_u64()
     let bounds = scene_bounds(s)?
+    render_perspective_bounded(s, camera, bounds, width, height, options)?
+}
+
+pub fn render_perspective_bounded(s: Scene, camera: PerspectiveCamera, bounds: Aabb, width: u32, height: u32, options: RenderOptions) -> image.Image fails { MeshError, CameraError, ShadingError } {
+    check_perspective(camera)?
+    check_dimensions(width, height, options.ssaa)?
+    check_render_options(options)?
+    let pixel_count = width.to_u64() * height.to_u64()
     let bounds = if bounds.is_valid() { bounds } else { Aabb { min: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, max: Vec3 { x: 0.0, y: 0.0, z: 0.0 } } }
     // Stretch the depth tint across the scene's own depth span, the way the
     // orthographic camera does with its fitted box. Using the clip planes would
@@ -323,12 +333,14 @@ pub fn render_perspective(s: Scene, camera: PerspectiveCamera, width: u32, heigh
     let basis = raw_basis.fit_depth_tint(tint.0, tint.1)
     let light = active_directional_light(s)
     let shadow_map = if options.shadows && light.shadows && light.energy > 0.0 {
-        shadow_map_build(build_shadow_triangles(s)?, light_vector(light), shadow_extent(scene_bounds(s)?))
+        shadow_map_build(build_shadow_triangles(s)?, light_vector(light), shadow_extent(bounds))
     } else {
         shadow_map_empty()
     }
     let shadow_sample = shadow_sample_options(options)
+    let clear = options.transparent_background || options.pass != .Combined
     let sums = Vec.filled<u64>(pixel_count * 3, 0u64)
+    let alpha_sums = Vec.filled<u64>(pixel_count, 0u64)
     let sample_count = options.ssaa.to_u64() * options.ssaa.to_u64()
     for sy in 0..options.ssaa {
         for sx in 0..options.ssaa {
@@ -339,19 +351,41 @@ pub fn render_perspective(s: Scene, camera: PerspectiveCamera, width: u32, heigh
                 sums[i * 3] += sample[i * 4].to_u64()
                 sums[i * 3 + 1] += sample[i * 4 + 1].to_u64()
                 sums[i * 3 + 2] += sample[i * 4 + 2].to_u64()
+                if clear {
+                    alpha_sums[i] += sample[i * 4 + 3].to_u64()
+                }
             }
         }
     }
     let pixels = Vec.filled<u8>(pixel_count * 4, 255u8)
     for i in 0..pixel_count {
-        pixels[i * 4] = ((sums[i * 3] + sample_count / 2) / sample_count).to_u8()
-        pixels[i * 4 + 1] = ((sums[i * 3 + 1] + sample_count / 2) / sample_count).to_u8()
-        pixels[i * 4 + 2] = ((sums[i * 3 + 2] + sample_count / 2) / sample_count).to_u8()
-        pixels[i * 4 + 3] = 255u8
+        if clear {
+            let alpha_sum = alpha_sums[i]
+            if alpha_sum == 0u64 {
+                pixels[i * 4] = 0u8
+                pixels[i * 4 + 1] = 0u8
+                pixels[i * 4 + 2] = 0u8
+                pixels[i * 4 + 3] = 0u8
+            } else {
+                pixels[i * 4] = ((sums[i * 3] * 255u64 + alpha_sum / 2u64) / alpha_sum).to_u8()
+                pixels[i * 4 + 1] = ((sums[i * 3 + 1] * 255u64 + alpha_sum / 2u64) / alpha_sum).to_u8()
+                pixels[i * 4 + 2] = ((sums[i * 3 + 2] * 255u64 + alpha_sum / 2u64) / alpha_sum).to_u8()
+                pixels[i * 4 + 3] = ((alpha_sum + sample_count / 2u64) / sample_count).to_u8()
+            }
+        } else {
+            pixels[i * 4] = ((sums[i * 3] + sample_count / 2) / sample_count).to_u8()
+            pixels[i * 4 + 1] = ((sums[i * 3 + 1] + sample_count / 2) / sample_count).to_u8()
+            pixels[i * 4 + 2] = ((sums[i * 3 + 2] + sample_count / 2) / sample_count).to_u8()
+            pixels[i * 4 + 3] = 255u8
+        }
     }
-    let pixels = apply_bloom(move pixels, width, height, options)
-    let pixels = wave_postprocess(s.extensions.clone(), move pixels, width, height) catch {
-        error => fail camera_invalid(wave_error_message(error)),
+    let pixels = if clear {
+        pixels
+    } else {
+        let bloomed = apply_bloom(move pixels, width, height, options)
+        wave_postprocess(s.extensions.clone(), move bloomed, width, height) catch {
+            error => fail camera_invalid(wave_error_message(error)),
+        }
     }
     image.Image { w: width, h: height, pixels }
 }
@@ -359,5 +393,10 @@ pub fn render_perspective(s: Scene, camera: PerspectiveCamera, width: u32, heigh
 /// Encode a perspective render as PNG.
 pub fn render_perspective_png(s: Scene, camera: PerspectiveCamera, width: u32, height: u32, options: RenderOptions) -> Vec<u8> fails { MeshError, CameraError, ShadingError } {
     let rendered = render_perspective(s, camera, width, height, options)?
+    encode_rendered(rendered)?
+}
+
+pub fn render_perspective_png_bounded(s: Scene, camera: PerspectiveCamera, bounds: Aabb, width: u32, height: u32, options: RenderOptions) -> Vec<u8> fails { MeshError, CameraError, ShadingError } {
+    let rendered = render_perspective_bounded(s, camera, bounds, width, height, options)?
     encode_rendered(rendered)?
 }

@@ -238,6 +238,29 @@ pub fn shade_surface(normal: Vec3, view: Vec3, depth: f64, light: Light, materia
 /// With `legacy_lighting` set it forwards straight to `shade_surface`, so the
 /// two paths can never drift apart on anything else.
 pub fn shade_surface_with_options(normal: Vec3, view: Vec3, depth: f64, light: Light, material: ResolvedMaterial, shadowed: bool, options: RenderOptions) -> (u8, u8, u8) {
+    if options.pass == .Mask {
+        return (255u8, 255u8, 255u8)
+    }
+    if options.pass == .Depth {
+        let value = shading_channel(255.0 * std.f64.clamp(depth, 0.0, 1.0))
+        return (value, value, value)
+    }
+    if options.pass == .Normal {
+        let n = normal.normalized()
+        return (
+            shading_channel(255.0 * (n.x * 0.5 + 0.5)),
+            shading_channel(255.0 * (n.y * 0.5 + 0.5)),
+            shading_channel(255.0 * (n.z * 0.5 + 0.5)),
+        )
+    }
+    if options.pass == .Emission {
+        let emission = shading_emission(material)
+        return (
+            shading_channel(255.0 * std.f64.clamp(material.base.x * emission, 0.0, 1.0)),
+            shading_channel(255.0 * std.f64.clamp(material.base.y * emission, 0.0, 1.0)),
+            shading_channel(255.0 * std.f64.clamp(material.base.z * emission, 0.0, 1.0)),
+        )
+    }
     if options.legacy_lighting {
         return shade_surface(normal, view, depth, light, material, shadowed)
     }

@@ -3,7 +3,7 @@ name: blood-blender
 description: Open the live Blood Blender 3D Studio side-pane viewport and build, inspect, light, animate, import, export, or render deterministic 3D scenes via the blood-blender_studio MCP server. Use when the user invokes /blood-blender or asks to model/preview/inspect 3D scenes in Blood Blender.
 ---
 
-# Blood Blender Studio (v0.11.0)
+# Blood Blender Studio (v0.12.0)
 
 Drive deterministic headless 3D scenes through the `blood-blender_studio` MCP server. Only `open_viewport` opens the side-pane tab — all other scene tools update state quietly without opening extra tabs.
 
@@ -31,6 +31,7 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 ### Inspection, Rendering & Animation
 - `scene_inspect` — AABBs, world AABBs, topology flags (`watertight`/`oriented`/`manifold`), and pairwise AABB overlap warnings
 - `scene_render` — render PNG with `ssaa` (`1|2|4`), `shadows`, perspective/quality controls, deterministic post-tone-mapping `bloom_threshold` (0..1), `bloom_radius` (0..32), `bloom_intensity` (0..4), or opt-in `path_tracing` with `path_samples` (1..32), `path_seed`, `path_bounces` (1..6), `denoise`, and `dof_aperture`/`dof_focus_distance`
+- `scene_render_layers` — one-call named object layers with `combined`/`depth`/`normal`/`emission`/`mask` PNGs and ordered `over`/`add` opacity compositing; accepts `{ data: { layers: [{ name, objects, passes }], composite?: [{ layer, opacity?, mode? }], background? }, out?, width?, height?, ssaa?, shadows?, view?, projection?, dir? }`, preserves full-scene cameras and cross-layer shadows, and is raster-only with a 16M-sample cap
 - `scene_keyframe` — `set`, `list`, or `delete` animation keyframes with easing & loop modes
 - `scene_render_frame` — render deterministic frame `N` of the scene animation, rig poses, physics, and particle ages, with optional bloom and the same path-tracing/DOF controls as `scene_render`, plus `motion_blur` and `motion_shutter` (0..1) for five-tap temporal accumulation; path effects require `path_tracing: true` and total primary work is capped at 4,000,000 samples
 - `scene_rig` — `set` bones, `skin` vertex weights, `pose` bone keyframes, or `ik` deterministic two-bone IK; supports parented FK and normalized multi-weight skinning

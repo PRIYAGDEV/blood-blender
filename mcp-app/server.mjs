@@ -908,6 +908,40 @@ server.registerTool(
 );
 
 server.registerTool(
+  "scene_render_layers",
+  {
+    title: "Render Layers and Passes",
+    description: "Render named object layers to combined, depth, normal, emission, and mask PNGs, then composite them in order with over/add modes and opacity.",
+    inputSchema: {
+      data: z.record(z.any()).describe("{ layers: [{ name, objects, passes }], composite?: [{ layer, opacity?, mode? }], background?: '#rrggbb'|null }"),
+      view: viewSchema,
+      out: z.string().optional().describe("Output prefix; writes <prefix>-<layer>-<pass>.png and <prefix>-composite.png"),
+      width: z.number().int().min(64).max(2048).optional(),
+      height: z.number().int().min(64).max(2048).optional(),
+      ssaa: z.union([z.literal(1), z.literal(2), z.literal(4)]).optional(),
+      shadows: z.boolean().optional(),
+      projection: z.enum(["orthographic", "perspective"]).optional(),
+      dir: dirSchema,
+    },
+    _meta: INLINE_PANE_META,
+  },
+  async ({ data, view, out, width, height, ssaa, shadows, projection, dir }) => {
+    const targetDir = resolve(dir || lastDir || getDefaultDir());
+    const w = width || DEFAULT_SIZE;
+    const h = height || DEFAULT_SIZE;
+    const params = { data, view: view || lastView, width: w, height: h };
+    if (ssaa !== undefined) params.ssaa = ssaa;
+    if (shadows !== undefined) params.shadows = shadows;
+    if (projection !== undefined) params.projection = projection;
+    params.out = toPosixPath(resolve(targetDir, out || "layers"));
+    const res = await client.call(targetDir, "render_layers", params);
+    recordActivity("render_layers", res?.ok ? "Rendered layers and composite" : res?.error?.message || "failed", Boolean(res?.ok));
+    const state = await buildUiState(targetDir, { view, size: Math.min(w, h), lastAction: res?.ok ? "Rendered layers" : "Layer render failed" });
+    return makeToolResult(JSON.stringify(res), state, !res?.ok);
+  },
+);
+
+server.registerTool(
   "scene_snapshot",
   {
     title: "Snapshot Scene",

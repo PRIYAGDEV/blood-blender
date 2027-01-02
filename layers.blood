@@ -1,0 +1,392 @@
+namespace blender
+
+const LAYERS_MAX_LAYERS: u64 = 8
+const LAYERS_MAX_COMPOSITE: u64 = 16
+const LAYERS_MAX_WORK: u64 = 16_000_000
+
+pub struct LayerSpec {
+    pub name: str
+    pub objects: Vec<str>
+    pub passes: Vec<RenderPass>
+}
+
+pub struct LayerCompositeSpec {
+    pub layer: str
+    pub opacity: f64
+    pub mode: str
+}
+
+pub struct LayersConfig {
+    pub layers: Vec<LayerSpec>
+    pub composite: Vec<LayerCompositeSpec>
+    pub background: Option<u32>
+}
+
+pub struct LayerOutput {
+    pub layer: str
+    pub pass: str
+    pub path: str
+    pub bytes: Vec<u8>
+}
+
+pub fn render_pass_name(pass: RenderPass) -> str {
+    match pass {
+        .Combined => "combined",
+        .Depth => "depth",
+        .Normal => "normal",
+        .Emission => "emission",
+        .Mask => "mask",
+    }
+}
+
+fn render_pass_parse(text: str) -> Option<RenderPass> {
+    if text == "combined" || text == "beauty" {
+        return .Some(.Combined)
+    }
+    if text == "depth" {
+        return .Some(.Depth)
+    }
+    if text == "normal" {
+        return .Some(.Normal)
+    }
+    if text == "emission" || text == "emit" {
+        return .Some(.Emission)
+    }
+    if text == "mask" || text == "alpha" {
+        return .Some(.Mask)
+    }
+    .None
+}
+
+fn layers_valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        let alpha = byte >= 65u8 && byte <= 90u8 || byte >= 97u8 && byte <= 122u8
+        let digit = byte >= 48u8 && byte <= 57u8
+        if !alpha && !digit && byte != 45u8 && byte != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn layers_find(layers: Vec<LayerSpec>, name: str) -> Option<u64> {
+    for i in 0..layers.len() {
+        if layers[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn layers_string_array(value: std.json.Value, key: str) -> Vec<str> fails { WaveError } {
+    if !value.is_array() {
+        fail wave_invalid("$key must be an array of strings")
+    }
+    let out = Vec.new<str>()
+    for i in 0..value.len() {
+        let item = value.at_view(i) ?? {
+            fail wave_invalid("$key is missing an item")
+        }
+        let text = item.as_str() ?? {
+            fail wave_invalid("$key must contain only strings")
+        }
+        let _ = out.push(text)
+    }
+    out
+}
+
+pub fn layers_parse(data: std.json.Value) -> LayersConfig fails { WaveError } {
+    if !data.is_object() {
+        fail wave_invalid("render-layers data must be an object")
+    }
+    let raw_layers = data.get_view("layers") ?? {
+        fail wave_invalid("render-layers requires a layers array")
+    }
+    if !raw_layers.is_array() || raw_layers.len() == 0u64 || raw_layers.len() > LAYERS_MAX_LAYERS {
+        fail wave_invalid("render-layers layers must contain between 1 and 8 entries")
+    }
+    let layers = Vec.new<LayerSpec>()
+    for i in 0..raw_layers.len() {
+        let raw = raw_layers.at_view(i) ?? {
+            fail wave_invalid("layer entry is missing")
+        }
+        if !raw.is_object() {
+            fail wave_invalid("each layer must be an object")
+        }
+        let name = wave_string(raw, "name", "")?
+        if !layers_valid_name(name) {
+            fail wave_invalid("layer names must be 1..64 letters, digits, '_' or '-'")
+        }
+        if layers_find(layers, name).is_some() {
+            fail wave_invalid("duplicate layer name '$name'")
+        }
+        let objects = layers_string_array(raw.get_view("objects") ?? std.json.Value.Null, "layer objects")?
+        if objects.is_empty() {
+            fail wave_invalid("layer '$name' needs at least one object")
+        }
+        let unique_objects = Vec.new<str>()
+        for object in objects {
+            if unique_objects.contains(object) {
+                fail wave_invalid("layer '$name' repeats object '$object'")
+            }
+            let _ = unique_objects.push(object.clone())
+        }
+        let raw_passes = raw.get_view("passes") ?? {
+            fail wave_invalid("layer '$name' requires a passes array")
+        }
+        let pass_names = layers_string_array(raw_passes, "layer passes")?
+        if pass_names.is_empty() || pass_names.len() > 5u64 {
+            fail wave_invalid("layer '$name' passes must contain between 1 and 5 entries")
+        }
+        let passes = Vec.new<RenderPass>()
+        for pass_name in pass_names {
+            let pass = render_pass_parse(pass_name) ?? {
+                fail wave_invalid("unknown render pass '$pass_name'; expected combined, depth, normal, emission or mask")
+            }
+            if passes.contains(pass) {
+                fail wave_invalid("layer '$name' repeats pass '$pass_name'")
+            }
+            let _ = passes.push(pass)
+        }
+        let _ = layers.push(LayerSpec { name, objects: unique_objects, passes })
+    }
+    let composite = Vec.new<LayerCompositeSpec>()
+    if data.get_view("composite") is .Some(raw_composite) {
+        if !raw_composite.is_array() || raw_composite.len() > LAYERS_MAX_COMPOSITE {
+            fail wave_invalid("composite must be an array with at most 16 entries")
+        }
+        for i in 0..raw_composite.len() {
+            let raw = raw_composite.at_view(i) ?? {
+                fail wave_invalid("composite entry is missing")
+            }
+            if !raw.is_object() {
+                fail wave_invalid("each composite entry must be an object")
+            }
+            let layer = wave_string(raw, "layer", "")?
+            let opacity = wave_number(raw, "opacity", 1.0)?
+            let mode = wave_string(raw, "mode", "over")?
+            if opacity < 0.0 || opacity > 1.0 {
+                fail wave_invalid("composite opacity must be between 0 and 1")
+            }
+            if mode != "over" && mode != "add" {
+                fail wave_invalid("composite mode must be over or add")
+            }
+            let _ = composite.push(LayerCompositeSpec { layer, opacity, mode })
+        }
+    } else {
+        for layer in layers {
+            let _ = composite.push(LayerCompositeSpec { layer: layer.name.clone(), opacity: 1.0, mode: "over" })
+        }
+    }
+    for entry in composite {
+        let index = layers_find(layers, entry.layer) ?? {
+            fail wave_invalid("composite references unknown layer '${entry.layer}'")
+        }
+        if !layers[index].passes.contains(.Combined) {
+            fail wave_invalid("composited layer '${entry.layer}' must include the combined pass")
+        }
+    }
+    let background: Option<u32> = .None
+    if data.get_view("background") is .Some(value) && !value.is_null() {
+        let text = value.as_str() ?? {
+            fail wave_invalid("background must be #rrggbb or null")
+        }
+        let id = color_to_id(text) catch {
+            _ => fail wave_invalid("background must use #rrggbb")
+        }
+        background = .Some(id)
+    }
+    LayersConfig { layers, composite, background }
+}
+
+pub fn layers_validate_scene(s: Scene, config: LayersConfig) -> () fails { WaveError } {
+    for layer in config.layers {
+        for object in layer.objects {
+            let _ = s.find(object) ?? {
+                fail WaveError.NotFound { message: "layer '${layer.name}' object '$object' was not found" }
+            }
+        }
+    }
+}
+
+fn layers_filter(s: Scene, layer: LayerSpec) -> Scene {
+    let filtered = s.clone()
+    for i in 0..filtered.nodes.len() {
+        filtered.nodes[i].layer_hidden = true
+    }
+    for name in layer.objects {
+        if s.find(name) is .Some(index) {
+            filtered.nodes[index].layer_hidden = false
+        }
+    }
+    for i in 0..filtered.materials.len() {
+        filtered.materials[i].transmission = 0.0
+    }
+    filtered
+}
+
+fn layers_disable_refraction(move s: Scene) -> Scene {
+    for i in 0..s.materials.len() {
+        s.materials[i].transmission = 0.0
+    }
+    s
+}
+
+pub fn layers_composite(config: LayersConfig, outputs: Vec<LayerOutput>, width: u32, height: u32) -> Vec<u8> fails { WaveError } {
+    let pixel_count = width.to_u64() * height.to_u64()
+    let pixels = Vec.filled<u8>(pixel_count * 4u64, 0u8)
+    if config.background is .Some(id) {
+        let color = color_to_vec3(id_to_color(id)) catch {
+            _ => fail wave_invalid("composite background color is invalid")
+        }
+        for i in 0..pixel_count {
+            pixels[i * 4u64] = (std.f64.clamp(color.x, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            pixels[i * 4u64 + 1u64] = (std.f64.clamp(color.y, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            pixels[i * 4u64 + 2u64] = (std.f64.clamp(color.z, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            pixels[i * 4u64 + 3u64] = 255u8
+        }
+    }
+    for entry in config.composite {
+        let found: Option<LayerOutput> = .None
+        for output in outputs {
+            if output.layer == entry.layer && output.pass == "combined" {
+                found = .Some(output.clone())
+            }
+        }
+        let output = found ?? {
+            fail wave_invalid("composited layer '${entry.layer}' has no combined output")
+        }
+        let decoded = image.decode(output.bytes, image.Caps { max_pixels: pixel_count }) catch {
+            _ => fail wave_invalid("could not decode combined layer '${entry.layer}'")
+        }
+        if decoded.w != width || decoded.h != height || decoded.pixels.len() != pixel_count * 4u64 {
+            fail wave_invalid("combined layer '${entry.layer}' has inconsistent dimensions")
+        }
+        let opacity = (entry.opacity * 1024.0 + 0.5).to_u64()
+        for i in 0..pixel_count {
+            let index = i * 4u64
+            let source_alpha = (decoded.pixels[index + 3u64].to_u64() * opacity + 512u64) / 1024u64
+            let destination_alpha = pixels[index + 3u64].to_u64()
+            if entry.mode == "add" {
+                for channel in 0..3u64 {
+                    let added = (decoded.pixels[index + channel].to_u64() * source_alpha + 127u64) / 255u64
+                    pixels[index + channel] = std.f64.min(255.0, pixels[index + channel].to_f64() + added.to_f64()).to_u8()
+                }
+                pixels[index + 3u64] = std.f64.max(destination_alpha.to_f64(), source_alpha.to_f64()).to_u8()
+            } else {
+                let alpha = source_alpha * 255u64 + destination_alpha * (255u64 - source_alpha)
+                if alpha == 0u64 {
+                    pixels[index] = 0u8
+                    pixels[index + 1u64] = 0u8
+                    pixels[index + 2u64] = 0u8
+                    pixels[index + 3u64] = 0u8
+                } else {
+                    for channel in 0..3u64 {
+                        let numerator = decoded.pixels[index + channel].to_u64() * source_alpha * 255u64 + pixels[index + channel].to_u64() * destination_alpha * (255u64 - source_alpha)
+                        pixels[index + channel] = ((numerator + alpha / 2u64) / alpha).to_u8()
+                    }
+                    pixels[index + 3u64] = ((alpha + 127u64) / 255u64).to_u8()
+                }
+            }
+        }
+    }
+    image.png.encode(image.Image { w: width, h: height, pixels }) catch {
+        _ => fail wave_invalid("could not encode composite PNG")
+    }
+}
+
+pub fn layers_render(s: Scene, config: LayersConfig, request: CameraRequest, width: u32, height: u32, options: RenderOptions, prefix: str) -> Vec<LayerOutput> fails { WaveError } {
+    layers_validate_scene(s, config.clone())?
+    if prefix.is_empty() {
+        fail wave_invalid("render-layers out prefix must not be empty")
+    }
+    if width == 0u32 || height == 0u32 || width > 2048u32 || height > 2048u32 || options.ssaa == 0u32 || options.ssaa > 4u32 {
+        fail wave_invalid("render-layers dimensions or ssaa are invalid")
+    }
+    let pass_count = 0u64
+    for layer in config.layers {
+        pass_count += layer.passes.len()
+    }
+    let work = width.to_u64() * height.to_u64() * options.ssaa.to_u64() * options.ssaa.to_u64() * pass_count
+    if work > LAYERS_MAX_WORK {
+        fail wave_invalid("render-layers work exceeds 16000000 samples; reduce dimensions, ssaa or passes")
+    }
+    let bounds = scene_bounds(s) catch {
+        _ => fail wave_invalid("could not compute full-scene bounds for render layers")
+    }
+    let outputs = Vec.new<LayerOutput>()
+    for layer in config.layers {
+        for pass in layer.passes {
+            let pass_name = render_pass_name(pass)
+            let pass_options = options
+            pass_options.pass = pass
+            pass_options.transparent_background = true
+            pass_options.path_tracing = false
+            pass_options.denoise = false
+            pass_options.motion_blur = false
+            pass_options.dof_aperture = 0.0
+            pass_options.bloom_intensity = 0.0
+            let filtered = layers_filter(s, layer.clone())
+            let prepared = wave_prepare_scene(filtered, 0u64) catch {
+                error => fail wave_invalid("could not prepare layer '${layer.name}': ${wave_error_message(error)}")
+            }
+            let expanded = particle_render_scene(prepared, 0u64) catch {
+                error => fail wave_invalid("could not expand particles for layer '${layer.name}': ${particle_error_message(error)}")
+            }
+            let expanded = layers_disable_refraction(expanded)
+            let bytes = match request.projection {
+                .Orthographic => {
+                    let camera = Camera.new(request.view, width, height, bounds)
+                    render_png_with_camera(expanded, camera, bounds, width, height, pass_options) catch {
+                        _ => fail wave_invalid("could not render layer '${layer.name}' pass '$pass_name'")
+                    }
+                }
+                .Perspective => {
+                    render_perspective_png_bounded(expanded, request.camera, bounds, width, height, pass_options) catch {
+                        _ => fail wave_invalid("could not render layer '${layer.name}' pass '$pass_name'")
+                    }
+                }
+            }
+            let path = "${prefix}-${layer.name}-${pass_name}.png"
+            let _ = outputs.push(LayerOutput { layer: layer.name.clone(), pass: pass_name, path, bytes })
+        }
+    }
+    let composite = layers_composite(config, outputs.clone(), width, height)?
+    let _ = outputs.push(LayerOutput { layer: "composite", pass: "composite", path: "${prefix}-composite.png", bytes: composite })
+    outputs
+}
+
+pub fn layers_write(outputs: Vec<LayerOutput>) -> () needs { std.sys.Fs } fails { WaveError } {
+    for output in outputs {
+        make_parent_dirs(output.path) catch {
+            _ => fail wave_invalid("could not create parent directory for '${output.path}'")
+        }
+        std.sys.Fs.write(output.path, output.bytes) catch {
+            _ => fail wave_invalid("could not write '${output.path}'")
+        }
+    }
+}
+
+pub fn layers_result_json(config: LayersConfig, outputs: Vec<LayerOutput>, width: u32, height: u32) -> str {
+    let pass_count = 0u64
+    for layer in config.layers {
+        pass_count += layer.passes.len()
+    }
+    let layer_count = config.layers.len()
+    let out = "{\"width\":$width,\"height\":$height,\"layers\":$layer_count,\"passes\":$pass_count,\"outputs\":["
+    for i in 0..outputs.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let layer = json_escape(outputs[i].layer)
+        let pass = json_escape(outputs[i].pass)
+        let path = json_escape(outputs[i].path)
+        out.push("{\"layer\":\"$layer\",\"pass\":\"$pass\",\"path\":\"$path\"}")
+    }
+    out.push("]}")
+    out
+}

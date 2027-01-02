@@ -27,6 +27,7 @@ pub struct Node {
     pub skin: Vec<SkinWeight> = []
     pub pose_keyframes: Vec<PoseKeyframe> = []
     pub generated: bool = false
+    pub layer_hidden: bool = false
 }
 
 pub struct TextureAsset {
