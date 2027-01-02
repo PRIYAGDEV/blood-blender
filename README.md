@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 569 tests
+   blood test      # 575 tests
    blood build     # produces blender.exe
    ```
 
@@ -956,6 +956,12 @@ This 512×384 fixed-seed path-traced render shows an unchanged orange baseline, 
 
 This 512×384 fixed-seed path-traced render shows copy-location, limit-distance, and track-to constraints evaluated at render time while the stored base transforms remain unchanged. The elongated purple cube makes the track-to rotation visible; the blue copy cube is offset above the orange source, and the green cube is blended halfway toward its distance clamp. Two fresh CLI workflows produced byte-identical scene, history, [OBJ](proof/milestone-31-constraints.obj), and PNG artifacts; repeat rendering and missing-reference atomicity checks passed. Render SHA-256: `5d14233d87dcff0a19d2349d4ae952d389934bfde9adc62c909ab3e69fa86385`; scene SHA-256: `daa2c607f8d4334d6b2ae8c8903411d24e0be5563c4a75b2ef0d8a6ee19b584c`. The reproducible input is [proof/milestone-31-constraints.scene.json](proof/milestone-31-constraints.scene.json), with comparisons in [the verification manifest](proof/milestone-31-verification.json). Blood checks pass with 569/569 tests, and the constraint MCP integration verifies two independent workflows, exact bytes, repeat rendering, dependency-cycle rejection, and atomic missing-reference errors.
 
+### Milestone 32 proof
+
+![Nested collection visibility proof](proof/milestone-32-collections.png)
+
+This 512×384 fixed-seed path-traced proof compares the hidden result above with the [all-visible render](proof/milestone-32-collections-visible.png). The orange object belongs to `root`, the blue object to its nested `child`, and the green object to `other`; hiding `root` inherits through `child` and leaves only the green cube visible. Membership moves remove objects from their previous collection, and rendering never rewrites stored visibility or transforms. Two fresh CLI workflows produced byte-identical scene, history, [OBJ](proof/milestone-32-collections.obj), visible PNG, hidden PNG, and repeat PNG artifacts. Hidden render SHA-256: `ac5974971a48b6406f76720601845854ce328e4da6602f097575b261235f6c07`; visible render SHA-256: `cdc146d84a5945637ebf5c9471ad36428fe39559b5bc99904838f53ea28554a9`; scene SHA-256: `1f4545ea9bc4b43d2abee0b5aff7fe89da94a7426dd436b0a0851a68be283104`. The reproducible input is [proof/milestone-32-collections.scene.json](proof/milestone-32-collections.scene.json), with comparisons in [the verification manifest](proof/milestone-32-verification.json). Blood checks pass with 575/575 tests, and the collection MCP integration verifies two independent workflows, nesting, moves, inherited raster/path visibility, and atomic errors.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -968,7 +974,7 @@ This 512×384 fixed-seed path-traced render shows copy-location, limit-distance,
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
 | `physics body\|cloth\|bake <node>` | Configure fixed-step rigid bodies or pinned cloth, or bake a rigid body to linear transform keyframes |
-| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `constraint`, `fog`, `hair`/`fur`, `ocean`, `geometry`, `shader`, `sculpt`, source-preserving `retopo`, UV `paint`, and image-based `hdri` lighting |
+| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `constraint`, `collection`, `fog`, `hair`/`fur`, `ocean`, `geometry`, `shader`, `sculpt`, source-preserving `retopo`, UV `paint`, and image-based `hdri` lighting |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |

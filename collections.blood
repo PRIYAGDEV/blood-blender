@@ -1,0 +1,257 @@
+namespace blender
+
+pub const COLLECTION_MAX_COUNT: u64 = 64
+pub const COLLECTION_MAX_OBJECTS: u64 = 4096
+pub const COLLECTION_MAX_DEPTH: u64 = 64
+
+pub struct CollectionSpec {
+    pub name: str
+    pub parent: Option<str>
+    pub objects: Vec<str>
+    pub hidden: bool
+}
+
+fn collection_invalid(message: str) -> WaveError {
+    wave_invalid(message)
+}
+
+fn collection_index(specs: Vec<CollectionSpec>, name: str) -> Option<u64> {
+    for i in 0..specs.len() {
+        if specs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn collection_sort(move objects: Vec<str>) -> Vec<str> {
+    let i = 1u64
+    while i < objects.len() {
+        let current = objects[i].clone()
+        let j = i
+        while j > 0 && objects[j - 1u64] > current {
+            objects[j] = objects[j - 1u64].clone()
+            j -= 1u64
+        }
+        objects[j] = current
+        i += 1u64
+    }
+    objects
+}
+
+pub fn collection_parse(name: str, data: std.json.Value) -> CollectionSpec fails { WaveError } {
+    wave_validate_name(name)?
+    if !data.is_object() {
+        fail collection_invalid("collection data must be an object")
+    }
+    let parent: Option<str> = .None
+    if data.get_view("parent") is .Some(value) {
+        if !value.is_null() {
+            let parsed = value.as_str() ?? {
+                fail collection_invalid("collection parent must be a string or null")
+            }
+            if parsed.is_empty() {
+                fail collection_invalid("collection parent must not be empty")
+            }
+            parent = .Some(parsed.clone())
+        }
+    }
+    let objects = Vec.new<str>()
+    if data.get_view("objects") is .Some(value) {
+        if !value.is_array() || value.len() > COLLECTION_MAX_OBJECTS {
+            fail collection_invalid("collection objects must be an array with at most $COLLECTION_MAX_OBJECTS entries")
+        }
+        for i in 0..value.len() {
+            let item = value.at_view(i) ?? {
+                fail collection_invalid("collection object $i is missing")
+            }
+            let object = item.as_str() ?? {
+                fail collection_invalid("collection object $i must be a string")
+            }
+            if object.is_empty() {
+                fail collection_invalid("collection object names must not be empty")
+            }
+            if objects.contains(object) {
+                fail collection_invalid("collection object '$object' is duplicated")
+            }
+            let _ = objects.push(object.clone())
+        }
+    }
+    CollectionSpec {
+        name: name.clone(),
+        parent,
+        objects: collection_sort(move objects),
+        hidden: wave_bool(data, "hidden", false)?,
+    }
+}
+
+pub fn collection_canonical(spec: CollectionSpec) -> std.json.Value fails { WaveError } {
+    let parent = if spec.parent is .Some(value) { "\"${json_escape(value)}\"" } else { "null" }
+    let objects = "["
+    for i in 0..spec.objects.len() {
+        if i > 0u64 {
+            objects.push(",")
+        }
+        objects.push("\"${json_escape(spec.objects[i])}\"")
+    }
+    objects.push("]")
+    let hidden = if spec.hidden { "true" } else { "false" }
+    wave_json_value("{\"parent\":$parent,\"objects\":$objects,\"hidden\":$hidden}")?
+}
+
+fn collections_collect(s: Scene) -> Vec<CollectionSpec> fails { WaveError } {
+    let specs = Vec.new<CollectionSpec>()
+    for i in 0..s.extensions.len() {
+        let extension = s.extensions[i].clone()
+        if extension.feature == "collection" {
+            let _ = specs.push(collection_parse(extension.name, extension.data)?)
+        }
+    }
+    if specs.len() > COLLECTION_MAX_COUNT {
+        fail collection_invalid("scene supports at most $COLLECTION_MAX_COUNT collections")
+    }
+    specs
+}
+
+fn collections_validate(s: Scene, specs: Vec<CollectionSpec>) -> () fails { WaveError } {
+    for i in 0..specs.len() {
+        let spec = specs[i].clone()
+        for j in 0..i {
+            if specs[j].name == spec.name {
+                fail collection_invalid("duplicate collection '${spec.name}'")
+            }
+            for k in 0..spec.objects.len() {
+                if specs[j].objects.contains(spec.objects[k].clone()) {
+                    fail collection_invalid("object '${spec.objects[k]}' belongs to multiple collections; move it explicitly")
+                }
+            }
+        }
+        for j in 0..spec.objects.len() {
+            if s.find(spec.objects[j].clone()).is_none() {
+                fail WaveError.NotFound { message: "collection object '${spec.objects[j]}' was not found" }
+            }
+        }
+        let visited = Vec.new<str>()
+        let _ = visited.push(spec.name.clone())
+        let current = spec.parent.clone()
+        let depth = 0u64
+        while current is .Some(value) {
+            if visited.contains(value) {
+                fail collection_invalid("collection parent cycle involving '${spec.name}'")
+            }
+            if depth >= COLLECTION_MAX_DEPTH {
+                fail collection_invalid("collection nesting exceeds $COLLECTION_MAX_DEPTH levels")
+            }
+            let _ = visited.push(value.clone())
+            let index = collection_index(specs, value.clone()) ?? {
+                fail WaveError.NotFound { message: "collection parent '$value' was not found" }
+            }
+            current = specs[index].parent.clone()
+            depth += 1u64
+        }
+    }
+}
+
+pub fn collection_set(move s: Scene, name: str, data: std.json.Value) -> WaveOutcome fails { WaveError } {
+    let parsed = collection_parse(name.clone(), data.clone())?
+    let specs = collections_collect(s.clone())?
+    let existing = collection_index(specs, name.clone())
+    let spec = if existing is .Some(index) {
+        let current = specs[index].clone()
+        CollectionSpec {
+            name: name.clone(),
+            parent: if data.get_view("parent") is .Some(_) { parsed.parent.clone() } else { current.parent.clone() },
+            objects: if data.get_view("objects") is .Some(_) { parsed.objects.clone() } else { current.objects.clone() },
+            hidden: if data.get_view("hidden") is .Some(_) { parsed.hidden } else { current.hidden },
+        }
+    } else {
+        parsed.clone()
+    }
+    let candidate = specs.clone()
+    if existing is .Some(index) {
+        candidate[index] = spec.clone()
+    } else {
+        let _ = candidate.push(spec.clone())
+    }
+    if data.get_view("objects") is .Some(_) {
+        for i in 0..candidate.len() {
+            if candidate[i].name != name {
+                let retained = Vec.new<str>()
+                for j in 0..candidate[i].objects.len() {
+                    if !spec.objects.contains(candidate[i].objects[j].clone()) {
+                        let _ = retained.push(candidate[i].objects[j].clone())
+                    }
+                }
+                candidate[i].objects = retained
+            }
+        }
+    }
+    collections_validate(s.clone(), candidate.clone())?
+    for i in 0..s.extensions.len() {
+        if s.extensions[i].feature == "collection" {
+            let extension_name = s.extensions[i].name.clone()
+            let index = collection_index(candidate, extension_name) ?? {
+                fail collection_invalid("collection '$extension_name' disappeared during an atomic update")
+            }
+            s.extensions[i].data = collection_canonical(candidate[index].clone())?
+        }
+    }
+    let canonical = collection_canonical(spec)?
+    let extension = WaveExtension { feature: "collection", name: name.clone(), data: canonical }
+    let updated = wave_upsert(move s, extension.clone())?
+    WaveOutcome { scene: updated, result: std.json.encode(extension), changed: true }
+}
+
+pub fn collection_validate_delete(s: Scene, name: str) -> () fails { WaveError } {
+    let specs = collections_collect(s)?
+    if collection_index(specs, name.clone()).is_none() {
+        fail WaveError.NotFound { message: "no collection extension named '$name'" }
+    }
+    for i in 0..specs.len() {
+        if specs[i].parent is .Some(parent) && parent == name {
+            fail collection_invalid("collection '$name' has child '${specs[i].name}'; move or delete the child first")
+        }
+    }
+}
+
+fn collection_effective_hidden(specs: Vec<CollectionSpec>, start: u64) -> bool {
+    let current = start
+    let hidden = specs[current].hidden
+    let depth = 0u64
+    while !hidden && depth <= specs.len() {
+        let parent = specs[current].parent.clone()
+        if parent is .Some(value) {
+            let index = collection_index(specs, value) ?? { return hidden }
+            current = index
+            hidden = specs[current].hidden
+        } else {
+            break
+        }
+        depth += 1u64
+    }
+    hidden
+}
+
+pub fn collections_apply_scene(move s: Scene) -> Scene fails { WaveError } {
+    let specs = collections_collect(s.clone())?
+    if specs.is_empty() {
+        return s
+    }
+    collections_validate(s.clone(), specs.clone())?
+    for i in 0..s.nodes.len() {
+        let member = false
+        let hidden = false
+        for j in 0..specs.len() {
+            if specs[j].objects.contains(s.nodes[i].name.clone()) {
+                member = true
+                if collection_effective_hidden(specs.clone(), j) {
+                    hidden = true
+                }
+            }
+        }
+        if member {
+            s.nodes[i].layer_hidden = hidden
+        }
+    }
+    s
+}

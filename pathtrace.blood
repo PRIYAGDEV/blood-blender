@@ -123,6 +123,9 @@ fn path_vector(matrix: Mat4, value: Vec3) -> Vec3 {
 fn path_triangles(s: Scene) -> Vec<PathTriangle> fails { CameraError } {
     let out = Vec.new<PathTriangle>()
     for node_index in 0..s.nodes.len() {
+        if s.nodes[node_index].layer_hidden {
+            continue
+        }
         let mesh = s.nodes[node_index].mesh.clone()
         mesh.validate_topology() catch {
             _ => fail camera_invalid("path tracing received an invalid mesh")

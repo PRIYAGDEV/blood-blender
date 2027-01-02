@@ -9,7 +9,7 @@ This is a capability audit, not a claim of complete Blender parity. “Partial�
 | Sculpting brushes | Implemented subset: draw, inflate, smooth, flatten, pinch and crease with radius/strength and smoothstep/linear/constant falloff (milestone 29) | Dynamic topology, multiresolution displacement and paint masks remain outside the current kernel |
 | Proportional editing and snapping | Implemented subset: mesh-local weighted TRS deltas, modelling-op post-processing, and deterministic vertex/edge/face/grid snapping (milestone 30) | Add selection masks and world-space/parent-relative target transforms |
 | Object constraints | Implemented subset: deterministic copy/copy-location/copy-rotation/copy-scale, z/-z track-to and limit-distance with offsets, influence, fixed-pass chains, cycle/reference validation and render-time evaluation (milestone 31) | Add per-channel constraint stacks, more track axes/space controls and export-time evaluated transforms |
-| Collections and outliner | Missing | Add nested collections, membership moves, hide/show and compatible persistence |
+| Collections and outliner | Implemented subset: 64 nested versioned collections, canonical single-assignment membership moves, reparenting, inherited runtime hide/show, child-protected delete and schema-v10 extension persistence (milestone 32) | Add multi-collection linking, outliner selection/editing, object-delete membership cleanup and export visibility policy |
 | Shader node graph | Partial: rgb/value/texcoord/noise/mix/math/principled with baked base color | Add texture and fresnel nodes and compile the requested principled inputs to the existing material model |
 | Compositor nodes | Partial: render layers and ordered over/add compositing | Add deterministic blur, glare/bloom, colour balance and alpha-over node operations after render |
 | Geometry nodes lite | Partial: fixed mesh sources and transform/array/join/subdivision/solidify/bevel/decimate ops | Add point/face distribution, instancing and realize-instances operations |
@@ -25,7 +25,7 @@ This is a capability audit, not a claim of complete Blender parity. “Partial�
 1. ~~Complete sculpt brushes and falloff~~ — completed in milestone 29.
 2. ~~Proportional editing and snapping~~ — completed in milestone 30; world-space/parent-relative snapping and selection masks remain open.
 3. ~~Object constraints~~ — completed requested subset in milestone 31; constraint stacks and additional spaces/axes remain open.
-4. Collections and outliner operations.
+4. ~~Collections and outliner operations~~ — completed requested nested subset in milestone 32; multi-linking and deeper outliner editing remain open.
 5. Complete the requested shader-node subset.
 6. Compositor nodes.
 7. Geometry-node instancing and point distribution.

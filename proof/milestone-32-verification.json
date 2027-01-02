@@ -1,0 +1,40 @@
+{
+  "atomic_errors_unchanged": [
+    "cycle",
+    "delete_with_child"
+  ],
+  "collections": {
+    "child": {
+      "effective_hidden": true,
+      "objects": [
+        "b"
+      ],
+      "parent": "root"
+    },
+    "other": {
+      "effective_hidden": false,
+      "objects": [
+        "c"
+      ]
+    },
+    "root": {
+      "hidden": true,
+      "objects": [
+        "a"
+      ]
+    }
+  },
+  "independent_workflows": 2,
+  "repeat_render_equal": true,
+  "sha256": {
+    ".history.json": "3297b604d6306e45da82eebe89f879186f0fb77ad788ff151e36b728d94950e1",
+    "hidden.png": "ac5974971a48b6406f76720601845854ce328e4da6602f097575b261235f6c07",
+    "repeat.png": "ac5974971a48b6406f76720601845854ce328e4da6602f097575b261235f6c07",
+    "scene.json": "1f4545ea9bc4b43d2abee0b5aff7fe89da94a7426dd436b0a0851a68be283104",
+    "scene.obj": "8e9f776224d1d4736139d423eec195996923936ec084c419d30545431d6c5632",
+    "stored.png": "ac5974971a48b6406f76720601845854ce328e4da6602f097575b261235f6c07",
+    "visible.png": "cdc146d84a5945637ebf5c9471ad36428fe39559b5bc99904838f53ea28554a9"
+  },
+  "stored_scene_unchanged_by_render": true,
+  "visible_and_hidden_differ": true
+}
