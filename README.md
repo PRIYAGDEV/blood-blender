@@ -2,7 +2,7 @@
 
 A headless, deterministic 3D modelling and scene kernel written in [Blood](https://github.com/anomalyco/blood) 0.0.28. It is driven entirely by a command line interface and by newline-delimited JSON-RPC 2.0, so an AI agent can build, inspect, render and export scenes without a GUI.
 
-Everything is deterministic: the same commands produce byte-identical JSON, PNG, OBJ, glTF, PLY and STL output. There is no GUI, no FFI and no GPU — rendering uses a pure-CPU software rasterizer and an opt-in fixed-seed path tracer.
+Everything is deterministic: the same commands produce byte-identical JSON, PNG, OBJ, glTF, PLY, STL, ASCII FBX and USDA output. There is no GUI, no FFI and no GPU — rendering uses a pure-CPU software rasterizer and an opt-in fixed-seed path tracer.
 
 Blood itself is pre-alpha with no backward compatibility before 1.0. This project pins compiler version 0.0.28.
 
@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 419 tests
+   blood test      # 424 tests
    blood build     # produces blender.exe
    ```
 
@@ -79,6 +79,11 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe export --out scene.gltf --dir . --json
 .\blender.exe export --out scene.ply --dir . --json
 .\blender.exe export --out scene.stl --dir . --json
+.\blender.exe export --out scene.fbx --format fbx --dir . --json
+.\blender.exe export --out scene.usda --format usda --dir . --json
+.\blender.exe import scene.fbx --name imported-fbx --format fbx --dir . --json
+.\blender.exe import scene.usda --name imported-usd --format usda --dir . --json
+.\blender.exe import mesh.blend --name imported-blend --format blend --dir . --json
 .\blender.exe export --out forced.obj --format ply --dir . --json
 ```
 
@@ -195,7 +200,29 @@ The parser supports `v`, `vt`, `vn` and `f`, including `v/vt/vn`, `v//vn`, polyg
 '{"jsonrpc":"2.0","id":2,"method":"export","params":{"out":"scene.gltf","format":"gltf"}}' | .\blender.exe serve --dir .
 ```
 
-An explicit `--format` (`obj`, `gltf`, `ply` or `stl`) always wins, even when it conflicts with the output extension. Without it, `.gltf`, `.ply` and `.stl` select those formats case-insensitively; `.obj`, unknown extensions and missing extensions default to OBJ for backward compatibility. Export responses include the resolved `format`. Repeating an export from the same scene produces byte-identical OBJ, glTF, PLY and STL files.
+An explicit `--format` (`obj`, `gltf`, `ply`, `stl`, `fbx`, `usd` or `usda`) always wins, even when it conflicts with the output extension. Without it, `.gltf`, `.ply`, `.stl`, `.fbx`, `.usd` and `.usda` select those formats case-insensitively; `.obj`, unknown extensions and missing extensions default to OBJ for backward compatibility. Export responses include the resolved `format`. Repeating an export from the same scene produces byte-identical files.
+
+### ASCII FBX, USDA and BLEND interoperability
+
+`import` detects `.fbx`, `.usd`, `.usda`, and `.blend` extensions; `--format obj|fbx|usd|usda|blend` overrides detection. RPC accepts the same `format` field and MCP exposes it on `scene_import`. Imports are atomic and undoable. A single imported mesh uses the requested name; multiple meshes use `name-mesh` suffixes in file order. `export` accepts `fbx`, `usd`, and `usda`, with `.fbx`, `.usd`, and `.usda` extension detection.
+
+```powershell
+.\blender.exe export --out scene.fbx --format fbx --dir . --json
+.\blender.exe export --out scene.usda --format usda --dir . --json
+.\blender.exe import scene.fbx --name imported --format fbx --dir . --json
+.\blender.exe import scene.usda --name imported --format usda --dir . --json
+.\blender.exe import mesh.blend --name imported --format blend --dir . --json
+```
+
+**FBX ASCII 7.4** writes one `Geometry` and `Model` per scene node plus deterministic connections. Positions and normals are baked into world space; per-vertex normals and UVs are preserved. The importer accepts FBX polygon-end markers and fan-triangulates polygons. **USDA** writes deterministic `def Mesh` records with polygon counts, indices, points, normals, and `primvars:st`; the importer fan-triangulates arbitrary polygon counts. Reimporting and re-exporting blood-blender's own FBX/USDA output produces identical bytes. Materials, animation, rigs, and per-corner UV/normal mappings are not preserved; unsupported mappings are recomputed or zero-filled deterministically. Binary FBX and USDC inputs return explicit `invalid_params` errors asking for ASCII conversion.
+
+**BLEND reading** supports uncompressed, little-endian files with classic DNA `Mesh`/`MVert`/`MLoop`/`MPoly` records. It resolves block pointers, reads mesh-local float32 vertices and polygon loops, recovers mesh names from `ID`, and triangulates polygons. Object transforms, materials, and UV layers are not applied; imported UVs are zero and normals are recomputed. Newer attribute-only meshes, gzip compression, big-endian files, malformed DNA, invalid pointers, and out-of-range indices return clean JSON errors. Safety limits are 256 MiB per file, 10,000,000 metadata/mesh elements, and the existing 200,000-triangle mesh budget.
+
+### Milestone 9 proof
+
+![FBX USDA and BLEND interoperability proof](proof/milestone-9-interop.png)
+
+This 768×512 SSAA 2 perspective ACES render shows a sphere imported from ASCII FBX, another from USDA, and a quad read from an uncompressed DNA `.blend` fixture. Two fresh native CLI workflows and a repeated render produced byte-identical scene JSON, PNG, FBX, and USDA files. PNG SHA-256: `de01aa50dd13f62c7feec3bed08255ca6e625f56ae5302adb1036b9bcdab5ad8`; scene SHA-256: `719e6d7ba5847aa2f21357ec04bad63a51a52ebb0f61f50695f8fe679b10a1c0`. The reproducible inputs are [proof/milestone-9-interop.scene.json](proof/milestone-9-interop.scene.json), [proof/milestone-9-cube.fbx](proof/milestone-9-cube.fbx), [proof/milestone-9-cube.usda](proof/milestone-9-cube.usda), and [proof/milestone-9-quad.blend](proof/milestone-9-quad.blend). FBX SHA-256 is `b190c5ae31054c44e4d24b0c00ca46db2986700436d549abcc2c6459513f2138`; USDA SHA-256 is `96c2c6fb1e51eb496f2cf0e8bec1daec2e5debfc130263ceb7b77cc736768dfb`; BLEND SHA-256 is `8bf8424597e92a2fe14c5af58d9e4fd86023f0c917fcb4c579722e719d488a61`. Blood checks pass with 424/424 tests; MCP unit tests pass 11/11, and the interoperability MCP integration verifies exact round trips and atomic errors.
 
 Animation kernel (`animation.blood`): `sample_keyframes(keys, frame, easing)` samples a keyframe track deterministically — end keys hold outside the track, progress between keys passes through `linear`, `ease_in`, `ease_out`, `ease_in_out` or `smoothstep`, and unknown easings or empty tracks return `.None` instead of guessing. Playback loop modes (`once` clamp, `loop` wrap with period last-first, `pingpong` reflect) map any absolute frame into the track via `looped_frame` / `sample_keyframes_looped`; unknown modes are `.None` too. `sample_material_channels(keys, frame, easing, mode)` samples the optional `metallic`/`roughness`/`alpha` keyframe channels with the same easing and loop mapping, returning `.None` per channel that no key carries. Pure functions only: no clock or randomness, so any frame renders byte-identically on repeat. Group E persists tracks in scene.json and exposes CLI/RPC keyframe commands plus render-frame on top of this kernel.
 
@@ -259,7 +286,7 @@ Rendering expands live particles into temporary 8-segment, 4-ring sphere instanc
 
 ![Deterministic surface particle emitter rendering glowing instanced spheres](proof/milestone-1-particles.png)
 
-This 512×512 SSAA 2 frame uses a 64-particle surface emitter with two materials, seed 42, velocity and gravity at frame 12. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `23dcff05dc2d634199699dce7a988659524ac72e739d7b673d09a439a2c2ff1b`; scene SHA-256: `2a8d6d23dbfbe3cf882355f2fa488f7ea172ab5b3311219b21c3cde21853daf5`. The reproducible input is [proof/milestone-1-particles.scene.json](proof/milestone-1-particles.scene.json). Blood checks pass with 419/419 tests.
+This 512×512 SSAA 2 frame uses a 64-particle surface emitter with two materials, seed 42, velocity and gravity at frame 12. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `23dcff05dc2d634249699dce7a988659524ac72e739d7b673d09a439a2c2ff1b`; scene SHA-256: `2a8d6d23dbfbe3cf882355f2fa488f7ea172ab5b3311219b21c3cde21853daf5`. The reproducible input is [proof/milestone-1-particles.scene.json](proof/milestone-1-particles.scene.json). Blood checks pass with 424/424 tests.
 
 ## Deterministic bloom and glare (schema v6)
 
@@ -281,7 +308,7 @@ The bright pass uses fixed integer luma and channel arithmetic. Horizontal and v
 
 ![Deterministic post-tone-mapping bloom around an emissive sphere](proof/milestone-2-bloom.png)
 
-This 512×512 SSAA 2 ACES render uses threshold 0.55, radius 8 and intensity 2. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `5933582976a297716ecf41de1396ed68d2c497a3f5daa2856c3ecd83d7024ce8`; scene SHA-256: `8de999ba46571e624b82ca3626865d82f1af94c71cd3d513b07bcd581cbb819f`. The reproducible input is [proof/milestone-2-bloom.scene.json](proof/milestone-2-bloom.scene.json). Blood checks pass with 419/419 tests.
+This 512×512 SSAA 2 ACES render uses threshold 0.55, radius 8 and intensity 2. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `5933582976a297716ecf41de1396ed68d2c497a3f5daa2856c3ecd83d7024ce8`; scene SHA-256: `8de999ba46571e624b82ca3626865d82f1af94c71cd3d513b07bcd581cbb819f`. The reproducible input is [proof/milestone-2-bloom.scene.json](proof/milestone-2-bloom.scene.json). Blood checks pass with 424/424 tests.
 
 ## PNG textures and generated UVs (schema v7)
 
@@ -317,7 +344,7 @@ MCP exposes the flat controls on `scene_add` and `scene_op`, and nested mappings
 
 ![Deterministic PNG albedo normal and bump mapping on a cube](proof/milestone-3-textures.png)
 
-This 512×512 SSAA 2 perspective ACES render uses an 8×8 albedo, normal, and bump PNG set with repeat 2×2, normal strength 0.8, and bump strength 0.6. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `9d03a4f0c01c3e0f6a40430923698073e732fe91126f7af38c708f6ece2546c1`; scene SHA-256: `c99e7cceaa1b63d918312224938c997280521a04d0b3c94c2f859125c25e72df`. The reproducible input is [proof/milestone-3-textures.scene.json](proof/milestone-3-textures.scene.json), with its three referenced images beside it in `proof/`. Blood checks pass with 419/419 tests; MCP unit tests pass 11/11, and the texture, particle, and bloom MCP integrations pass.
+This 512×512 SSAA 2 perspective ACES render uses an 8×8 albedo, normal, and bump PNG set with repeat 2×2, normal strength 0.8, and bump strength 0.6. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `9d03a4f0c01c3e0f6a40430923698073e732fe91126f7af38c708f6ece2546c1`; scene SHA-256: `c99e7cceaa1b63d918312224938c997280521a04d0b3c94c2f859125c25e72df`. The reproducible input is [proof/milestone-3-textures.scene.json](proof/milestone-3-textures.scene.json), with its three referenced images beside it in `proof/`. Blood checks pass with 424/424 tests; MCP unit tests pass 11/11, and the texture, particle, and bloom MCP integrations pass.
 
 ## Deterministic screen-space refraction (schema v8)
 
@@ -337,7 +364,7 @@ This is a single-layer screen-space approximation, not recursive ray-traced glas
 
 ![Deterministic screen-space glass refraction over a textured backdrop](proof/milestone-4-refraction.png)
 
-This 512×512 SSAA 2 perspective ACES render places a transmission 0.92, IOR 1.45, thickness 0.9 glass sphere before a PNG-textured backdrop in node order. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `fe2b2c0a4cda8668c16af0b6fed2e8e66a44fa7ad59694d35f41d91118717e65`; scene SHA-256: `4fa0211b236148b5343db83fe3c44dbf4e0957570bcca3731f9efcc934ade087`. The reproducible input is [proof/milestone-4-refraction.scene.json](proof/milestone-4-refraction.scene.json), with its referenced texture images beside it in `proof/`. Blood checks pass with 419/419 tests; MCP unit tests pass 11/11, and the refraction, texture, particle, and bloom MCP integrations pass.
+This 512×512 SSAA 2 perspective ACES render places a transmission 0.92, IOR 1.45, thickness 0.9 glass sphere before a PNG-textured backdrop in node order. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `fe2b2c0a4cda8668c16af0b6fed2e8e66a44fa7ad59694d35f41d91118717e65`; scene SHA-256: `4fa0211b236148b5343db83fe3c44dbf4e0957570bcca3731f9efcc934ade087`. The reproducible input is [proof/milestone-4-refraction.scene.json](proof/milestone-4-refraction.scene.json), with its referenced texture images beside it in `proof/`. Blood checks pass with 424/424 tests; MCP unit tests pass 11/11, and the refraction, texture, particle, and bloom MCP integrations pass.
 
 ## Advanced modelling, curves, text and metaballs
 
@@ -371,7 +398,7 @@ Every generator validates its output and preserves deterministic position, UV, a
 
 ![Advanced modelling primitives and operations](proof/milestone-5-modelling.png)
 
-This 768×512 SSAA 2 perspective ACES scene contains text, a beveled curve, blended metaballs, a solidified shell, smoothing subdivision, decimation, knife, and loop cut geometry. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `250568e0847d31d9fbfb991b2c73faf7d64d6ab6edd97d2add9bc0de022a5cd3`; scene SHA-256: `4542b8a983e6dd8936f268a85318772e50505f69d2451a9a8c94e3e5c7ecd3c4`. The reproducible input is [proof/milestone-5-modelling.scene.json](proof/milestone-5-modelling.scene.json). Blood checks pass with 419/419 tests; MCP unit tests pass 11/11, and the modelling, refraction, texture, particle, and bloom MCP integrations pass.
+This 768×512 SSAA 2 perspective ACES scene contains text, a beveled curve, blended metaballs, a solidified shell, smoothing subdivision, decimation, knife, and loop cut geometry. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `250568e0847d31d9fbfb991b2c73faf7d64d6ab6edd97d2add9bc0de022a5cd3`; scene SHA-256: `4542b8a983e6dd8936f268a85318772e50505f69d2451a9a8c94e3e5c7ecd3c4`. The reproducible input is [proof/milestone-5-modelling.scene.json](proof/milestone-5-modelling.scene.json). Blood checks pass with 424/424 tests; MCP unit tests pass 11/11, and the modelling, refraction, texture, particle, and bloom MCP integrations pass.
 
 ## Skeletal rigging, pose tracks and two-bone IK (schema v9)
 
@@ -395,7 +422,7 @@ The IK action is a deterministic analytic two-bone solver, not a general iterati
 
 ![Rest and posed skeletal meshes](proof/milestone-6-rig.png)
 
-This 768×512 SSAA 2 frame 12 render compares an upright REST mesh with a POSE mesh whose upper vertices are weighted to a parented child bone. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `8ca4ea3c00b51e72ca3378e05e0b9ae587819fea5e00a28d96c1bfbbb5df05b2`; scene SHA-256: `4e179e0be5d2eb94b233c84a592e2e4bb2d3a2cf18c9adf52100c32cb44ba7e3`. The reproducible input is [proof/milestone-6-rig.scene.json](proof/milestone-6-rig.scene.json). Blood checks pass with 419/419 tests; MCP unit tests pass 11/11, and the rig, modelling, refraction, texture, particle, and bloom MCP integrations pass.
+This 768×512 SSAA 2 frame 12 render compares an upright REST mesh with a POSE mesh whose upper vertices are weighted to a parented child bone. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `8ca4ea3c00b51e72ca3378e05e0b9ae587819fea5e00a28d96c1bfbbb5df05b2`; scene SHA-256: `4e179e0be5d2eb94b233c84a592e2e4bb2d3a2cf18c9adf52100c32cb44ba7e3`. The reproducible input is [proof/milestone-6-rig.scene.json](proof/milestone-6-rig.scene.json). Blood checks pass with 424/424 tests; MCP unit tests pass 11/11, and the rig, modelling, refraction, texture, particle, and bloom MCP integrations pass.
 
 ## Deterministic rigid bodies, cloth and bake (schema v10)
 
@@ -418,7 +445,7 @@ Still `render` shows the stored initial state. `render-frame` evaluates transfor
 
 ![Deterministic rigid-body and pinned cloth simulation](proof/milestone-7-physics.png)
 
-This 768×512 SSAA 2 perspective ACES frame 12 render contains a falling, rotating rigid ball and an eight-division cloth sheet pinned along one edge. Two fresh native CLI workflows and a repeated render produced byte-identical scene JSON and PNG. PNG SHA-256: `f4720bf7ff88630244a3ed167d8b18a7c38db374061ce9084d7b03e5603c0599`; scene SHA-256: `e67ac273d680f13009dad1a640a7ed85c0811ffdfc70f39320863a12ee29444d`. The reproducible input is [proof/milestone-7-physics.scene.json](proof/milestone-7-physics.scene.json). Blood checks pass with 419/419 tests; MCP unit tests pass 11/11, and physics plus all six earlier MCP integrations pass. The schema-v9 rig proof also rendered byte-identically under separately built v9 and v10 binaries.
+This 768×512 SSAA 2 perspective ACES frame 12 render contains a falling, rotating rigid ball and an eight-division cloth sheet pinned along one edge. Two fresh native CLI workflows and a repeated render produced byte-identical scene JSON and PNG. PNG SHA-256: `f4720bf7ff88630244a3ed167d8b18a7c38db374061ce9084d7b03e5603c0599`; scene SHA-256: `e67ac273d680f13009dad1a640a7ed85c0811ffdfc70f39320863a12ee29444d`. The reproducible input is [proof/milestone-7-physics.scene.json](proof/milestone-7-physics.scene.json). Blood checks pass with 424/424 tests; MCP unit tests pass 11/11, and physics plus all six earlier MCP integrations pass. The schema-v9 rig proof also rendered byte-identically under separately built v9 and v10 binaries.
 
 ## Fixed-seed path tracing, denoising, motion blur and depth of field
 
@@ -450,7 +477,7 @@ Motion blur evaluates adjacent integer frames and linearly blends transforms and
 
 ![Fixed-seed path tracing with glass motion blur and depth of field](proof/milestone-8-pathtrace.png)
 
-This 256×192 perspective ACES frame 6 render uses six samples, seed 42, three bounces, five temporal taps, shutter 1, aperture 0.16, focus distance 7.2, linear-HDR median denoising, and a checker target behind the glass. Two fresh native CLI workflows and a repeated render produced byte-identical scene JSON and PNG. PNG SHA-256: `a9d871bb314bf103718b48f2b1f828744a7ce0ab7428b1115815a892c1cf6a31`; scene SHA-256: `c9d1afb573349d30e3cbf86575d45fe12987db33e19bc5af37f2d4957585b54e`. The reproducible input is [proof/milestone-8-pathtrace.scene.json](proof/milestone-8-pathtrace.scene.json). Blood checks pass with 419/419 tests; MCP unit tests pass 11/11, and the path-tracing MCP integration passes. A schema-v10 raster proof also rendered byte-identically under separately built pre-path-tracing and path-tracing binaries.
+This 256×192 perspective ACES frame 6 render uses six samples, seed 42, three bounces, five temporal taps, shutter 1, aperture 0.16, focus distance 7.2, linear-HDR median denoising, and a checker target behind the glass. Two fresh native CLI workflows and a repeated render produced byte-identical scene JSON and PNG. PNG SHA-256: `a9d871bb314bf103718b48f2b1f828744a7ce0ab7428b1115815a892c1cf6a31`; scene SHA-256: `c9d1afb573349d30e3cbf86575d45fe12987db33e19bc5af37f2d4957585b54e`. The reproducible input is [proof/milestone-8-pathtrace.scene.json](proof/milestone-8-pathtrace.scene.json). Blood checks pass with 424/424 tests; MCP unit tests pass 11/11, and the path-tracing MCP integration passes. A schema-v10 raster proof also rendered byte-identically under separately built pre-path-tracing and path-tracing binaries.
 
 Reproduce the proof render from the checked-in scene:
 
@@ -465,7 +492,7 @@ Reproduce the proof render from the checked-in scene:
 | `new` | Create an empty scene |
 | `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe`, `torus`, `curve`, `text` or `metaball` (torus takes `--major-radius`/`--minor-radius`, `--segments`, `--rings`), with optional TRS, truecolor, PBR/refractive materials and PNG albedo/normal/bump texture controls |
 | `op <target> <op>` | `transform`, `extrude`, `solidify`, `subdivide`, `subsurface`, `decimate`, `knife`, `loopcut`, `bevel`, `material`, `color` or `boolean`; `material` accepts PBR/refraction and PNG texture options and `boolean` accepts `mode`, `with`, `resolution` |
-| `import <file.obj>` | Import OBJ positions, UVs, normals and polygon faces as one undoable object addition |
+| `import <file>` | Import OBJ, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian BLEND classic mesh data with atomic undoable additions |
 | `light` | Set directional light name, direction, intensity, truecolor and shadows |
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
@@ -476,7 +503,7 @@ Reproduce the proof render from the checked-in scene:
 | `keyframe set\|list\|delete <node> [frame]` | Set, list, or delete per-node transform keys with optional track easing and loop mode; `set` also patches `--metallic`/`--roughness`/`--alpha` material channels (0..1) |
 | `render` | Software-render a view to PNG with camera, SSAA, shadows, tone mapping, deterministic bloom, or opt-in fixed-seed path tracing with denoising and depth of field; default 512×512, SSAA 2 |
 | `render-frame <frame>` | Sample animation tracks, rig poses, physics, and particle ages, then render without mutating scene or history; path mode also supports five-tap motion blur |
-| `export` | Write deterministic OBJ, embedded-buffer glTF 2.0, ASCII PLY or ASCII STL; explicit `--format` wins, then extension |
+| `export` | Write deterministic OBJ, embedded-buffer glTF 2.0, ASCII PLY/STL/FBX/USDA; explicit `--format` wins, then extension |
 | `serve` | JSON-RPC over stdin/stdout |
 
 Global options: `--json`, `--dir DIR`, `--max-tris N`. Operation parameters may be written as bare `key=value`, e.g. `op cube1 transform pos=1,0,0`.
@@ -528,13 +555,13 @@ This 512×512 render was produced headlessly with three RPC calls: `create_scene
 
 ![Directional shadows, metallic and rough materials, smooth specular highlights and an emissive pyramid](artifacts/group-b-lighting.png)
 
-This 512×512 SSAA 2 render uses one `create_scene` call followed by two `render` calls (shadows on and off). It contains five objects, five materials, one directional light, and 1,078 triangles. The lighting PNG SHA-256 is `1ae240928a2e79c6b4800a42f9bed68b06b1a3253af498a3d4c164f7d63d0a89`; the shadows-off comparison is `3586dc8c94da43cb5b5ab284dbb0f0554190c03b198db6a218c843464fff632d`. Two fresh runs produced byte-identical responses, scene JSON, history, and both PNG files.
+This 512×512 SSAA 2 render uses one `create_scene` call followed by two `render` calls (shadows on and off). It contains five objects, five materials, one directional light, and 1,078 triangles. The lighting PNG SHA-256 is `1ae240928a2e79c6b4800a42f9bed68b06b1a3253af498a3d4c164f7d63d0a89`; the shadows-off comparison is `3586dc8c94da43cb5b5ab284dbb0f0554240c03b198db6a218c843464fff632d`. Two fresh runs produced byte-identical responses, scene JSON, history, and both PNG files.
 
 ## Group C render
 
 ![Capsule, closed lathe and deterministic voxel boolean union](artifacts/group-c-geometry.png)
 
-This 512×512 SSAA 2 render uses `create_scene`, one boolean `op`, a `scene_patch` that removes the original operand, and `render`. The final scene has four objects and 2,234 triangles: capsule 576, lathe 256, boolean union 1,419, and ground 2. Capsule, lathe and boolean results all inspect as watertight and manifold with zero boundary edges. PNG SHA-256 is `d06510e0b365e6cca3417df0855a3bb0db6cf2b367e50e833b1765d7093644ea`. Two fresh runs produced byte-identical responses, scene JSON, history, and PNG.
+This 512×512 SSAA 2 render uses `create_scene`, one boolean `op`, a `scene_patch` that removes the original operand, and `render`. The final scene has four objects and 2,234 triangles: capsule 576, lathe 256, boolean union 1,424, and ground 2. Capsule, lathe and boolean results all inspect as watertight and manifold with zero boundary edges. PNG SHA-256 is `d06510e0b365e6cca3417df0855a3bb0db6cf2b367e50e833b1765d7093644ea`. Two fresh runs produced byte-identical responses, scene JSON, history, and PNG.
 
 ## Group E render
 

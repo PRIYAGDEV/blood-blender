@@ -1,0 +1,279 @@
+namespace blender
+
+fn interop_test_scene() -> Scene fails { SceneError, MeshError } {
+    let s = Scene.new(DEFAULT_MAX_TRIS)
+    let transform = default_transform()
+    transform.pos = Vec3 { x: 10.0, y: 2.0, z: -3.0 }
+    s.add(Node { name: "cube", parent: .None, transform: transform, mesh: cube(2.0)?, material: .None })?
+    s
+}
+
+fn interop_world_mesh(s: Scene, index: u64) -> IndexedMesh fails { SceneError } {
+    let mesh = s.nodes[index].mesh.clone()
+    let world = s.world_transform(s.nodes[index].name.clone())?
+    for i in 0..mesh.positions.len() {
+        mesh.positions[i] = world.transform_point(mesh.positions[i])
+        if i < mesh.normals.len() {
+            mesh.normals[i] = interop_world_normal(world, mesh.normals[i])
+        }
+    }
+    mesh
+}
+
+fn interop_rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+fn blend_push_text(move out: Vec<u8>, text: str) -> Vec<u8> {
+    out.push_bytes(std.bytes.of_str(text))
+    out
+}
+
+fn blend_pad4(move out: Vec<u8>) -> Vec<u8> {
+    while out.len() % 4u64 != 0u64 {
+        out.push(0u8)
+    }
+    out
+}
+
+fn blend_block(move out: Vec<u8>, code: str, old: u64, struct_index: u64, count: u64, payload: Vec<u8>) -> Vec<u8> {
+    out = blend_push_text(move out, code)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u64_le(old)
+    out.push_u32_le(struct_index.to_u32())
+    out.push_u32_le(count.to_u32())
+    out.push_bytes(payload.view_of())
+    out
+}
+
+fn blend_fixture_dna() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out = blend_push_text(move out, "SDNA")
+    out = blend_push_text(move out, "NAME")
+    out.push_u32_le(15u32)
+    let names = ["*next", "*prev", "*newid", "*lib", "name[66]", "co[3]", "v", "loopstart", "totloop", "id", "totvert", "totpoly", "*mvert", "*mloop", "*mpoly"]
+    for i in 0..names.len() {
+        out = blend_push_text(move out, names[i])
+        out.push(0u8)
+    }
+    out = blend_pad4(move out)
+    out = blend_push_text(move out, "TYPE")
+    out.push_u32_le(9u32)
+    let types = ["char", "short", "int", "float", "ID", "MVert", "MLoop", "MPoly", "Mesh"]
+    for i in 0..types.len() {
+        out = blend_push_text(move out, types[i])
+        out.push(0u8)
+    }
+    out = blend_pad4(move out)
+    out = blend_push_text(move out, "TLEN")
+    let lengths = [1u16, 2u16, 4u16, 4u16, 104u16, 12u16, 4u16, 8u16, 144u16]
+    for i in 0..lengths.len() {
+        out.push_u16_le(lengths[i])
+    }
+    out = blend_pad4(move out)
+    out = blend_push_text(move out, "STRC")
+    out.push_u32_le(5u32)
+    out.push_u16_le(4u16)
+    out.push_u16_le(5u16)
+    let id_types = [0u16, 0u16, 4u16, 0u16, 0u16]
+    let id_names = [0u16, 1u16, 2u16, 3u16, 4u16]
+    for i in 0..5u64 {
+        out.push_u16_le(id_types[i])
+        out.push_u16_le(id_names[i])
+    }
+    out.push_u16_le(5u16)
+    out.push_u16_le(1u16)
+    out.push_u16_le(3u16)
+    out.push_u16_le(5u16)
+    out.push_u16_le(6u16)
+    out.push_u16_le(1u16)
+    out.push_u16_le(2u16)
+    out.push_u16_le(6u16)
+    out.push_u16_le(7u16)
+    out.push_u16_le(2u16)
+    out.push_u16_le(2u16)
+    out.push_u16_le(7u16)
+    out.push_u16_le(2u16)
+    out.push_u16_le(8u16)
+    out.push_u16_le(8u16)
+    out.push_u16_le(7u16)
+    out.push_u16_le(4u16)
+    out.push_u16_le(9u16)
+    out.push_u16_le(2u16)
+    out.push_u16_le(10u16)
+    out.push_u16_le(2u16)
+    out.push_u16_le(8u16)
+    out.push_u16_le(2u16)
+    out.push_u16_le(11u16)
+    out.push_u16_le(5u16)
+    out.push_u16_le(12u16)
+    out.push_u16_le(6u16)
+    out.push_u16_le(13u16)
+    out.push_u16_le(7u16)
+    out.push_u16_le(14u16)
+    out
+}
+
+fn blend_fixture() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out = blend_push_text(move out, "BLENDER")
+    out.push(45u8)
+    out.push(118u8)
+    out = blend_push_text(move out, "400")
+    let vertices = Vec.new<u8>()
+    let points = [-1.0f64, -1.0f64, 0.0f64, 1.0f64, -1.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, -1.0f64, 1.0f64, 0.0f64]
+    for i in 0..points.len() {
+        vertices.push_u32_le(points[i].to_f32().to_bits())
+    }
+    out = blend_block(move out, "DATA", 4096u64, 1u64, 4u64, vertices)
+    let loops = Vec.new<u8>()
+    loops.push_u32_le(0u32)
+    loops.push_u32_le(1u32)
+    loops.push_u32_le(2u32)
+    loops.push_u32_le(3u32)
+    out = blend_block(move out, "DATA", 8192u64, 2u64, 4u64, loops)
+    let polygon = Vec.new<u8>()
+    polygon.push_u32_le(0u32)
+    polygon.push_u32_le(4u32)
+    out = blend_block(move out, "DATA", 12288u64, 3u64, 1u64, polygon)
+    let mesh = Vec.filled<u8>(144u64, 0u8)
+    mesh[32] = 77u8
+    mesh[33] = 69u8
+    mesh[34] = 113u8
+    mesh[35] = 117u8
+    mesh[36] = 97u8
+    mesh[37] = 100u8
+    mesh[104] = 4u8
+    mesh[108] = 4u8
+    mesh[112] = 1u8
+    mesh[120] = 0u8
+    mesh[121] = 16u8
+    mesh[128] = 0u8
+    mesh[129] = 32u8
+    mesh[136] = 0u8
+    mesh[137] = 48u8
+    out = blend_block(move out, "DATA", 16384u64, 4u64, 1u64, mesh)
+    let dna = blend_fixture_dna()
+    out = blend_block(move out, "DNA1", 0u64, 0u64, 0u64, dna)
+    out = blend_block(move out, "ENDB", 0u64, 0u64, 0u64, Vec.new<u8>())
+    out
+}
+
+test "FBX ASCII export and import round trip world geometry deterministically" {
+    let s = interop_test_scene()?
+    let first = export_scene_fbx(s.clone())?
+    let second = export_scene_fbx(s.clone())?
+    assert first == second
+    assert first.contains("FBXVersion: 7400")
+    assert first.contains("Geometry::cube")
+    let nodes = parse_fbx(first)?
+    assert nodes.len() == 1u64
+    assert nodes[0].name == "cube"
+    let expected = interop_world_mesh(s, 0u64)?
+    assert mesh_hash(nodes[0].mesh.clone()) == mesh_hash(expected)
+    assert parse_fbx(export_scene_fbx(s)?)?[0].name == "cube"
+}
+
+test "USDA export and import round trip geometry and polygon counts" {
+    let s = interop_test_scene()?
+    let first = export_scene_usda(s.clone())?
+    let second = export_scene_usda(s.clone())?
+    assert first == second
+    assert first.starts_with("#usda 1.0")
+    assert first.contains("texCoord2f[] primvars:st")
+    let nodes = parse_usda(first)?
+    assert nodes.len() == 1u64
+    let expected = interop_world_mesh(s, 0u64)?
+    assert mesh_hash(nodes[0].mesh.clone()) == mesh_hash(expected)
+    let quad = "#usda 1.0\ndef Mesh \"quad\" {\n int[] faceVertexCounts = [4]\n int[] faceVertexIndices = [0,1,2,3]\n point3f[] points = [(-1,-1,0),(1,-1,0),(1,1,0),(-1,1,0)]\n}\n"
+    let quad_nodes = parse_usda(quad)?
+    assert quad_nodes[0].mesh.triangles.len() == 2u64
+}
+
+test "BLEND DNA reader extracts classic mesh vertices loops and polygons" {
+    let bytes = blend_fixture()
+    let first = parse_blend(bytes.clone())?
+    let second = parse_blend(bytes)?
+    assert first.len() == 1u64 && second.len() == 1u64
+    assert first[0].name == "quad"
+    assert first[0].mesh.positions.len() == 4u64
+    assert first[0].mesh.triangles.len() == 2u64
+    assert first[0].mesh.positions[0].x == -1.0
+    assert mesh_hash_with_normals(first[0].mesh.clone()) == mesh_hash_with_normals(second[0].mesh.clone())
+}
+
+test "interop format resolution and malformed binary inputs fail cleanly" {
+    assert parse_import_format("x.fbx", .None) is .Some(ImportFormat.Fbx)
+    assert parse_import_format("x.usda", .None) is .Some(ImportFormat.Usd)
+    assert parse_import_format("x.blend", .None) is .Some(ImportFormat.Blend)
+    assert parse_import_format("x.obj", .Some("usd")) is .Some(ImportFormat.Usd)
+    assert parse_import_format("x.obj", .Some("bad")).is_none()
+    assert export_format_for_path("x.fbx", .None) is .Some(ExportFormat.Fbx)
+    assert export_format_for_path("x.usda", .None) is .Some(ExportFormat.Usd)
+    let binary_fbx: Option<Vec<Node>> = try { parse_fbx("not fbx")? }
+    assert binary_fbx.is_none()
+    let binary_usd: Option<Vec<Node>> = try { parse_usda("PXR-USDC")? }
+    assert binary_usd.is_none()
+    let bad_blend: Option<Vec<Node>> = try { parse_blend(Vec.new<u8>())? }
+    assert bad_blend.is_none()
+    let gzip = Vec.new<u8>()
+    gzip.push(31u8)
+    gzip.push(139u8)
+    let compressed: Option<Vec<Node>> = try { parse_blend(gzip)? }
+    assert compressed.is_none()
+    assert blend_array_count("value[0]").is_none()
+    let empty = Scene.new(DEFAULT_MAX_TRIS)
+    empty.add(Node { name: "empty", parent: .None, transform: default_transform(), mesh: IndexedMesh.empty(), material: .None })?
+    let empty_fbx: Option<str> = try { export_scene_fbx(empty.clone())? }
+    assert empty_fbx.is_none()
+    let empty_usd: Option<str> = try { export_scene_usda(empty)? }
+    assert empty_usd.is_none()
+}
+
+test "interop RPC exports imports and rejects invalid input without scene changes" {
+    provide { std.sys.MemFs } {
+        let created = handle_line(interop_rpc("1", "create_scene", "{\"objects\":[{\"name\":\"cube\",\"kind\":\"cube\",\"size\":2}]}"), ".", DEFAULT_MAX_TRIS)
+        assert created.contains("\"ok\":true")
+        let fbx = handle_line(interop_rpc("2", "export", "{\"out\":\"scene.fbx\",\"format\":\"fbx\"}"), ".", DEFAULT_MAX_TRIS)
+        assert fbx.contains("\"ok\":true")
+        let usd = handle_line(interop_rpc("3", "export", "{\"out\":\"scene.usda\",\"format\":\"usda\"}"), ".", DEFAULT_MAX_TRIS)
+        assert usd.contains("\"ok\":true")
+        let fbx_text = std.sys.Fs.read_text("scene.fbx")?
+        let usd_text = std.sys.Fs.read_text("scene.usda")?
+        let cleared = handle_line(interop_rpc("4", "create_scene", "{\"objects\":[]}"), ".", DEFAULT_MAX_TRIS)
+        assert cleared.contains("\"ok\":true")
+        let imported_fbx = handle_line(interop_rpc("5", "import", "{\"path\":\"scene.fbx\",\"name\":\"cube\",\"format\":\"fbx\"}"), ".", DEFAULT_MAX_TRIS)
+        assert imported_fbx.contains("\"ok\":true")
+        let roundtrip_fbx = handle_line(interop_rpc("6", "export", "{\"out\":\"roundtrip.fbx\",\"format\":\"fbx\"}"), ".", DEFAULT_MAX_TRIS)
+        assert roundtrip_fbx.contains("\"ok\":true")
+        assert std.sys.Fs.read_text("roundtrip.fbx")? == fbx_text
+        let cleared_usd = handle_line(interop_rpc("7", "create_scene", "{\"objects\":[]}"), ".", DEFAULT_MAX_TRIS)
+        assert cleared_usd.contains("\"ok\":true")
+        let imported_usd = handle_line(interop_rpc("8", "import", "{\"path\":\"scene.usda\",\"name\":\"cube\",\"format\":\"usda\"}"), ".", DEFAULT_MAX_TRIS)
+        assert imported_usd.contains("\"ok\":true")
+        let roundtrip_usd = handle_line(interop_rpc("9", "export", "{\"out\":\"roundtrip.usda\",\"format\":\"usda\"}"), ".", DEFAULT_MAX_TRIS)
+        assert roundtrip_usd.contains("\"ok\":true")
+        assert std.sys.Fs.read_text("roundtrip.usda")? == usd_text
+        std.sys.Fs.write("quad.blend", blend_fixture())?
+        let imported_blend = handle_line(interop_rpc("10", "import", "{\"path\":\"quad.blend\",\"name\":\"quad\",\"format\":\"blend\"}"), ".", DEFAULT_MAX_TRIS)
+        assert imported_blend.contains("\"ok\":true")
+        let stored = load_scene(".", DEFAULT_MAX_TRIS)?
+        assert stored.find("quad") is .Some(_)
+        let before = std.sys.Fs.read_text("scene.json")?
+        let invalid = handle_line(interop_rpc("11", "import", "{\"path\":\"missing.fbx\",\"format\":\"fbx\"}"), ".", DEFAULT_MAX_TRIS)
+        assert invalid.contains("\"ok\":false")
+        assert std.sys.Fs.read_text("scene.json")? == before
+        std.sys.Fs.write("binary.fbx", std.bytes.of_str("Kaydara FBX Binary"))?
+        let binary_fbx = handle_line(interop_rpc("12", "import", "{\"path\":\"binary.fbx\",\"format\":\"fbx\"}"), ".", DEFAULT_MAX_TRIS)
+        assert binary_fbx.contains("binary FBX is not supported")
+        std.sys.Fs.write("binary.usd", std.bytes.of_str("PXR-USDC"))?
+        let binary_usd = handle_line(interop_rpc("13", "import", "{\"path\":\"binary.usd\",\"format\":\"usd\"}"), ".", DEFAULT_MAX_TRIS)
+        assert binary_usd.contains("binary USDC is not supported")
+        let big_endian = blend_fixture()
+        big_endian[8] = 86u8
+        std.sys.Fs.write("big-endian.blend", big_endian)?
+        let wrong_endian = handle_line(interop_rpc("14", "import", "{\"path\":\"big-endian.blend\",\"format\":\"blend\"}"), ".", DEFAULT_MAX_TRIS)
+        assert wrong_endian.contains("big-endian BLEND is unsupported")
+        assert std.sys.Fs.read_text("scene.json")? == before
+    }
+}

@@ -677,6 +677,26 @@ fn rpc_particle(method: str, params: std.json.Value, dir: str, max_tris: u64) ->
     envelope_ok("{\"emitter\":$encoded}", summary_json(updated))
 }
 
+fn rpc_import_interop(path: str, name: str, format: ImportFormat, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
+    let s = load_scene_ok(dir, max_tris) ?? {
+        return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
+    }
+    let before_text = scene_to_json(s)
+    let updated = import_interop_scene(s, path, name, format) catch {
+        FileFormatError.Invalid { message } => return envelope_err(EnvelopeError { kind: .InvalidParams, message }, "null"),
+        SceneError.DuplicateName { name } => return envelope_err(EnvelopeError { kind: .DuplicateName, message: "an object named '$name' already exists" }, "null"),
+        SceneError.BudgetExceeded { wanted, cap } => return envelope_err(EnvelopeError { kind: .BudgetExceeded, message: "triangle budget exceeded: wanted $wanted cap $cap" }, "null"),
+        SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not import scene" }, "null"),
+        std.sys.IoError { .. } => return envelope_err(EnvelopeError { kind: .Io, message: "could not read '$path'" }, "null"),
+    }
+    if !commit_scene_ok(dir, move before_text, updated) {
+        return envelope_err(EnvelopeError { kind: .Io, message: "could not save scene" }, "null")
+    }
+    let escaped_name = json_escape(name)
+    let escaped_path = json_escape(path)
+    envelope_ok("{\"imported\":\"$escaped_name\",\"path\":\"$escaped_path\"}", summary_json(updated))
+}
+
 // Execute one method against the scene in `dir`. Returns the envelope text.
 fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> str needs { std.sys.Fs } {
     if method == "physics" {
@@ -822,9 +842,22 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
     } else if method == "import" {
         let path = rpc_param_str(params, "path") ?? rpc_param_str(params, "file") ?? ""
         if path.is_empty() {
-            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "import needs an OBJ path" }, "null")
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "import needs a path" }, "null")
         }
         let name = rpc_param_str(params, "name") ?? obj_default_name(path)
+        let explicit: Option<str> = if params.get_view("format") is .Some(value) {
+            Option<str>.Some(value.as_str() ?? {
+                return envelope_err(EnvelopeError { kind: .InvalidParams, message: "import format must be a string" }, "null")
+            })
+        } else {
+            Option<str>.None
+        }
+        let format = parse_import_format(path, explicit) ?? {
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "import format must be obj, fbx, usd, usda or blend" }, "null")
+        }
+        if format != ImportFormat.Obj {
+            return rpc_import_interop(path, name, format, dir, max_tris)
+        }
         let s = load_scene_ok(dir, max_tris) ?? {
             return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")
         }
@@ -853,7 +886,7 @@ fn rpc_execute(method: str, params: std.json.Value, dir: str, max_tris: u64) -> 
             Option<str>.None
         }
         let format = export_format_for_path(out, explicit) ?? {
-            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "format must be obj, gltf, ply or stl" }, "null")
+            return envelope_err(EnvelopeError { kind: .InvalidParams, message: "format must be obj, gltf, ply, stl, fbx or usd/usda" }, "null")
         }
         let s = load_scene(dir, max_tris) catch {
             _ => return envelope_err(EnvelopeError { kind: .InvalidScene, message: "could not load scene" }, "null")

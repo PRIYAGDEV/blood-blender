@@ -545,18 +545,20 @@ server.registerTool(
   "scene_import",
   {
     title: "Import OBJ Mesh",
-    description: "Import a Wavefront OBJ file into the current scene as a named object.",
+    description: "Import OBJ, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian .blend mesh data into the current scene.",
     inputSchema: {
       path: z.string(),
       name: z.string().optional(),
+      format: z.enum(["obj", "fbx", "usd", "usda", "blend"]).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
   },
-  async ({ path, name, dir }) => {
+  async ({ path, name, format, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
     const params = { path: toPosixPath(resolve(targetDir, path)) };
     if (name) params.name = name;
+    if (format) params.format = format;
     const res = await client.call(targetDir, "import", params);
     recordActivity("import", res?.ok ? `Imported ${name || path}` : res?.error?.message || "failed", Boolean(res?.ok));
     const state = await buildUiState(targetDir, { lastAction: res?.ok ? `Imported ${name || path}` : "Import failed" });
@@ -949,17 +951,17 @@ server.registerTool(
   "scene_export",
   {
     title: "Export Scene",
-    description: "Export the current scene as OBJ, glTF, PLY, or STL.",
+    description: "Export the current scene as OBJ, glTF, PLY, STL, ASCII FBX, or ASCII USDA.",
     inputSchema: {
       out: z.string().optional(),
-      format: z.enum(["obj", "gltf", "ply", "stl"]).optional(),
+      format: z.enum(["obj", "gltf", "ply", "stl", "fbx", "usd", "usda"]).optional(),
       dir: dirSchema,
     },
     _meta: INLINE_PANE_META,
   },
   async ({ out, format, dir }) => {
     const targetDir = resolve(dir || lastDir || getDefaultDir());
-    const outFile = out || "out.obj";
+    const outFile = out || (format ? `out.${format}` : "out.obj");
     const outPath = toPosixPath(resolve(targetDir, outFile));
     const params = { out: outPath };
     if (format) params.format = format;

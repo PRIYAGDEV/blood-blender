@@ -38,8 +38,8 @@ Call `open_viewport` (`ServerName: "blood-blender_studio"`, `ToolName: "open_vie
 - `scene_physics` — `body` configures fixed-24-fps semi-implicit Euler point-body ground physics (`mass`, `velocity`, `angular_velocity`, `gravity`, `restitution`, `fixed`); `cloth` configures deterministic Verlet cloth (`pinned`, `gravity`, `damping`, `stiffness`); `bake` writes inclusive `start..end` rigid-body transforms to linear keyframes and removes the live body to prevent double evaluation
 
 ### Files & Snapshots
-- `scene_import` — import Wavefront `.obj` into the scene (`{ path, name?, dir? }`)
-- `scene_export` — export `obj`, `gltf`, `ply`, or `stl` (`{ out?, format?, dir? }`)
+- `scene_import` — import OBJ, ASCII FBX, ASCII USDA/USD, or uncompressed little-endian BLEND classic `MVert`/`MLoop`/`MPoly` meshes (`{ path, name?, format?: obj|fbx|usd|usda|blend, dir? }`); binary FBX/USDC, compressed/big-endian BLEND, and newer attribute-only meshes return clean errors
+- `scene_export` — export `obj`, `gltf`, `ply`, `stl`, `fbx`, or `usd`/`usda` (`{ out?, format?, dir? }`); FBX/USDA are deterministic world-space ASCII geometry with per-vertex normals and UVs
 - `scene_snapshot` / `scene_rollback` — save/list/restore named snapshots
 
 ## Best-practice workflow

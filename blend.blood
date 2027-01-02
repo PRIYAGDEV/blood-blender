@@ -1,0 +1,484 @@
+namespace blender
+
+const BLEND_MAX_FILE: u64 = 268_435_456
+const BLEND_MAX_COUNT: u64 = 10_000_000
+
+struct BlendBlock {
+    code: str
+    old: u64
+    struct_index: u64
+    count: u64
+    offset: u64
+    length: u64
+}
+
+struct BlendField {
+    type_index: u64
+    name_index: u64
+}
+
+struct BlendStruct {
+    type_index: u64
+    fields: Vec<BlendField>
+}
+
+struct BlendDna {
+    names: Vec<str>
+    types: Vec<str>
+    lengths: Vec<u64>
+    structs: Vec<BlendStruct>
+    pointer_size: u64
+}
+
+struct BlendFieldInfo {
+    size: u64
+    alignment: u64
+    type_index: u64
+    name: str
+}
+
+fn blend_invalid(message: str) -> FileFormatError {
+    FileFormatError.Invalid { message: message.clone() }
+}
+
+fn blend_u16(bytes: Vec<u8>, offset: u64, little: bool) -> Option<u64> {
+    let reader = std.bytes.Reader.new(bytes)
+    let _ = reader.skip(offset) ?? { return .None }
+    let value = if little { reader.u16_le() } else { reader.u16_be() } ?? { return .None }
+    .Some(value.to_u64())
+}
+
+fn blend_u32(bytes: Vec<u8>, offset: u64, little: bool) -> Option<u64> {
+    let reader = std.bytes.Reader.new(bytes)
+    let _ = reader.skip(offset) ?? { return .None }
+    let value = if little { reader.u32_le() } else { reader.u32_be() } ?? { return .None }
+    .Some(value.to_u64())
+}
+
+fn blend_pointer(bytes: Vec<u8>, offset: u64, little: bool, pointer_size: u64) -> Option<u64> {
+    if pointer_size == 4u64 {
+        return blend_u32(bytes, offset, little)
+    }
+    let reader = std.bytes.Reader.new(bytes)
+    let _ = reader.skip(offset) ?? { return .None }
+    let value = if little { reader.u64_le() } else { reader.u64_be() } ?? { return .None }
+    .Some(value)
+}
+
+fn blend_float(bytes: Vec<u8>, offset: u64, little: bool) -> Option<f64> {
+    let bits = blend_u32(bytes, offset, little) ?? { return .None }
+    let bits = bits.to_u32()
+    let negative = (bits >> 31u32) != 0u32
+    let exponent = ((bits >> 23u32) & 255u32).to_i64()
+    let fraction = (bits & 8388607u32).to_f64() / 8388608.0
+    let value = if exponent == 255 {
+        if fraction == 0.0 { std.f64.INFINITY } else { std.f64.NAN }
+    } else if exponent == 0 {
+        fraction * std.f64.pow(2.0, -126.0)
+    } else {
+        (1.0 + fraction) * std.f64.pow(2.0, (exponent - 127).to_f64())
+    }
+    .Some(if negative { -value } else { value })
+}
+
+fn blend_cstring(bytes: Vec<u8>, offset: u64) -> Option<(str, u64)> {
+    let end = offset
+    while end < bytes.len() && end - offset < 1024u64 && bytes[end] != 0u8 {
+        end += 1u64
+    }
+    if end >= bytes.len() || bytes[end] != 0u8 {
+        return .None
+    }
+    let text = std.text.from_utf8_lossy(bytes[offset..end].clone())
+    .Some((text, end + 1u64))
+}
+
+fn blend_align4(value: u64) -> u64 {
+    (value + 3u64) & 18446744073709551612u64
+}
+
+fn blend_marker(bytes: Vec<u8>, offset: u64, marker: str) -> bool {
+    if offset + 4u64 > bytes.len() {
+        return false
+    }
+    std.text.from_utf8_lossy(bytes[offset..offset + 4u64].clone()) == marker
+}
+
+fn blend_names(bytes: Vec<u8>, offset: u64, count: u64, little: bool) -> Option<(Vec<str>, u64)> {
+    let names = Vec.new<str>()
+    let current = offset
+    for _ in 0..count {
+        let item = blend_cstring(bytes, current) ?? { return .None }
+        let _ = names.push(item.0)
+        current = item.1
+    }
+    .Some((names, blend_align4(current)))
+}
+
+fn blend_parse_dna(bytes: Vec<u8>, block: BlendBlock, pointer_size: u64, little: bool) -> BlendDna fails { FileFormatError } {
+    let offset = block.offset
+    if !blend_marker(bytes, offset, "SDNA") || !blend_marker(bytes, offset + 4u64, "NAME") {
+        fail blend_invalid("BLEND DNA1 is missing SDNA/NAME headers")
+    }
+    let name_count = blend_u32(bytes, offset + 8u64, little) ?? { fail blend_invalid("BLEND DNA name count is truncated") }
+    if name_count > BLEND_MAX_COUNT {
+        fail blend_invalid("BLEND DNA name count exceeds the safety cap")
+    }
+    let name_result = blend_names(bytes, offset + 12u64, name_count, little) ?? { fail blend_invalid("BLEND DNA names are truncated") }
+    let names = name_result.0
+    let offset = name_result.1
+    if !blend_marker(bytes, offset, "TYPE") {
+        fail blend_invalid("BLEND DNA TYPE section is missing or misaligned")
+    }
+    let type_count = blend_u32(bytes, offset + 4u64, little) ?? { fail blend_invalid("BLEND DNA type count is truncated") }
+    if type_count > BLEND_MAX_COUNT {
+        fail blend_invalid("BLEND DNA type count exceeds the safety cap")
+    }
+    let type_result = blend_names(bytes, offset + 8u64, type_count, little) ?? { fail blend_invalid("BLEND DNA types are truncated") }
+    let types = type_result.0
+    let offset = type_result.1
+    if !blend_marker(bytes, offset, "TLEN") {
+        fail blend_invalid("BLEND DNA TLEN section is missing or misaligned")
+    }
+    let lengths = Vec.new<u64>()
+    let cursor = offset + 4u64
+    for i in 0..type_count {
+        let length = blend_u16(bytes, cursor + i * 2u64, little) ?? { fail blend_invalid("BLEND DNA type lengths are truncated") }
+        let _ = lengths.push(move length)
+    }
+    let offset = blend_align4(cursor + type_count * 2u64)
+    if !blend_marker(bytes, offset, "STRC") {
+        fail blend_invalid("BLEND DNA STRC section is missing or misaligned")
+    }
+    let struct_count = blend_u32(bytes, offset + 4u64, little) ?? { fail blend_invalid("BLEND DNA struct count is truncated") }
+    if struct_count > BLEND_MAX_COUNT {
+        fail blend_invalid("BLEND DNA struct count exceeds the safety cap")
+    }
+    let structs = Vec.new<BlendStruct>()
+    let cursor = offset + 8u64
+    for struct_index in 0..struct_count {
+        let type_index = blend_u16(bytes, cursor, little) ?? { fail blend_invalid("BLEND DNA struct $struct_index is truncated") }
+        let field_count = blend_u16(bytes, cursor + 2u64, little) ?? { fail blend_invalid("BLEND DNA struct $struct_index is truncated") }
+        if type_index >= types.len() || field_count > BLEND_MAX_COUNT {
+            fail blend_invalid("BLEND DNA struct $struct_index has invalid metadata")
+        }
+        let fields = Vec.new<BlendField>()
+        let field_cursor = cursor + 4u64
+        for field_index in 0..field_count {
+            let field_type = blend_u16(bytes, field_cursor + field_index * 4u64, little) ?? { fail blend_invalid("BLEND DNA field $field_index is truncated") }
+            let name_index = blend_u16(bytes, field_cursor + field_index * 4u64 + 2u64, little) ?? { fail blend_invalid("BLEND DNA field $field_index is truncated") }
+            if field_type >= types.len() || name_index >= names.len() {
+                fail blend_invalid("BLEND DNA field $field_index has an invalid type or name")
+            }
+            let _ = fields.push(BlendField { type_index: field_type, name_index: name_index })
+        }
+        let _ = structs.push(BlendStruct { type_index: type_index, fields: fields })
+        cursor = field_cursor + field_count * 4u64
+    }
+    if cursor > block.offset + block.length {
+        fail blend_invalid("BLEND DNA1 payload is truncated")
+    }
+    BlendDna { names: names, types: types, lengths: lengths, structs: structs, pointer_size: pointer_size }
+}
+
+fn blend_array_count(name: str) -> Option<u64> {
+    let count = 1u64
+    let i = 0u64
+    while i < name.len() {
+        if name.byte(i) == 91u8 {
+            let start = i + 1u64
+            let end = start
+            while end < name.len() && name.byte(end) >= 48u8 && name.byte(end) <= 57u8 {
+                end += 1u64
+            }
+            if end == start || end >= name.len() || name.byte(end) != 93u8 {
+                return .None
+            }
+            let value = std.num.parse_u64(name[start..end].clone()) ?? { return .None }
+            if value == 0u64 || value > 1_000_000u64 || count > 1_000_000u64 / value {
+                return .None
+            }
+            count *= value
+            i = end
+        }
+        i += 1u64
+    }
+    .Some(count)
+}
+
+fn blend_base_name(name: str) -> str {
+    if name.starts_with("(") {
+        return ""
+    }
+    let start = if name.starts_with("*") { 1u64 } else { 0u64 }
+    let bracket = name.find("[") ?? name.len()
+    if bracket < start {
+        return ""
+    }
+    name[start..bracket].clone()
+}
+
+fn blend_field_info(dna: BlendDna, field: BlendField) -> Option<BlendFieldInfo> {
+    if field.type_index >= dna.types.len() || field.name_index >= dna.names.len() || field.type_index >= dna.lengths.len() {
+        return .None
+    }
+    let raw_name = dna.names[field.name_index].clone()
+    let array = blend_array_count(raw_name) ?? { return .None }
+    let pointer = raw_name.starts_with("*")
+    let base_length = dna.lengths[field.type_index]
+    let size = if pointer { dna.pointer_size } else { base_length }
+    let alignment = if pointer { dna.pointer_size } else { std.f64.max(base_length.to_f64(), 1.0).to_u64() }
+    let alignment = if alignment > dna.pointer_size { dna.pointer_size } else { alignment }
+    if size == 0u64 || alignment == 0u64 || array > 1_000_000u64 || size > 1_000_000u64 / array {
+        return .None
+    }
+    .Some(BlendFieldInfo { size: size * array, alignment: alignment, type_index: field.type_index, name: blend_base_name(raw_name) })
+}
+
+fn blend_field_offset(dna: BlendDna, struct_index: u64, target: str) -> Option<u64> {
+    if struct_index >= dna.structs.len() {
+        return .None
+    }
+    let offset = 0u64
+    let fields = dna.structs[struct_index].fields
+    for i in 0..fields.len() {
+        let info = blend_field_info(dna, fields[i]) ?? { return .None }
+        let remainder = offset % info.alignment
+        if remainder != 0u64 {
+            offset += info.alignment - remainder
+        }
+        if info.name == target {
+            return .Some(offset)
+        }
+        offset += info.size
+    }
+    .None
+}
+
+fn blend_field_type(dna: BlendDna, struct_index: u64, target: str) -> Option<u64> {
+    if struct_index >= dna.structs.len() {
+        return .None
+    }
+    let fields = dna.structs[struct_index].fields
+    for i in 0..fields.len() {
+        let info = blend_field_info(dna, fields[i]) ?? { return .None }
+        if info.name == target {
+            return .Some(info.type_index)
+        }
+    }
+    .None
+}
+
+fn blend_struct_by_type(dna: BlendDna, type_index: u64) -> Option<u64> {
+    for i in 0..dna.structs.len() {
+        if dna.structs[i].type_index == type_index {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn blend_type_name(dna: BlendDna, struct_index: u64) -> Option<str> {
+    if struct_index >= dna.structs.len() {
+        return .None
+    }
+    let type_index = dna.structs[struct_index].type_index
+    if type_index >= dna.types.len() {
+        return .None
+    }
+    .Some(dna.types[type_index].clone())
+}
+
+fn blend_find_data(blocks: Vec<BlendBlock>, dna: BlendDna, old: u64, type_name: str) -> Option<u64> {
+    if old == 0u64 {
+        return .None
+    }
+    for i in 0..blocks.len() {
+        if blocks[i].code == "DATA" && blocks[i].old == old {
+            let name = blend_type_name(dna, blocks[i].struct_index) ?? { return .None }
+            if name == type_name {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+fn blend_stride(dna: BlendDna, block: BlendBlock) -> Option<u64> {
+    let type_index = dna.structs[block.struct_index].type_index
+    if type_index >= dna.lengths.len() {
+        return .None
+    }
+    let stride = dna.lengths[type_index]
+    if stride == 0u64 { .None } else { .Some(stride) }
+}
+
+fn blend_mesh_name(bytes: Vec<u8>, base: u64, dna: BlendDna, mesh_struct: u64, little: bool, fallback: str) -> str {
+    let id_offset = blend_field_offset(dna, mesh_struct, "id") ?? { return fallback.clone() }
+    let id_type = blend_field_type(dna, mesh_struct, "id") ?? { return fallback.clone() }
+    let id_struct = blend_struct_by_type(dna, id_type) ?? { return fallback.clone() }
+    let name_offset = blend_field_offset(dna, id_struct, "name") ?? { return fallback.clone() }
+    let item = blend_cstring(bytes, base + id_offset + name_offset) ?? { return fallback.clone() }
+    let raw = item.0
+    if raw.len() > 2u64 { raw[2..raw.len()].clone() } else { raw }
+}
+
+fn blend_read_mesh(bytes: Vec<u8>, blocks: Vec<BlendBlock>, dna: BlendDna, block_index: u64, item_index: u64, little: bool) -> Node fails { FileFormatError } {
+    let block = blocks[block_index].clone()
+    let mesh_struct = block.struct_index
+    let mesh_stride = blend_stride(dna, block) ?? { fail blend_invalid("BLEND Mesh has an invalid struct stride") }
+    let base = block.offset + item_index * mesh_stride
+    let vertex_count = blend_u32(bytes, base + (blend_field_offset(dna, mesh_struct, "totvert") ?? { fail blend_invalid("BLEND Mesh has no totvert field") }), little) ?? { fail blend_invalid("BLEND Mesh totvert is truncated") }
+    let loop_count = blend_u32(bytes, base + (blend_field_offset(dna, mesh_struct, "totloop") ?? { fail blend_invalid("BLEND Mesh has no totloop field") }), little) ?? { fail blend_invalid("BLEND Mesh totloop is truncated") }
+    let polygon_count = blend_u32(bytes, base + (blend_field_offset(dna, mesh_struct, "totpoly") ?? { fail blend_invalid("BLEND Mesh has no totpoly field") }), little) ?? { fail blend_invalid("BLEND Mesh totpoly is truncated") }
+    if vertex_count > BLEND_MAX_COUNT || loop_count > BLEND_MAX_COUNT * 3u64 || polygon_count > BLEND_MAX_COUNT {
+        fail blend_invalid("BLEND Mesh counts exceed the safety cap")
+    }
+    let vertex_pointer = blend_pointer(bytes, base + (blend_field_offset(dna, mesh_struct, "mvert") ?? { fail blend_invalid("BLEND Mesh has no classic mvert field; newer attribute-only meshes are unsupported") }), little, dna.pointer_size) ?? { fail blend_invalid("BLEND Mesh mvert pointer is truncated") }
+    let loop_pointer = blend_pointer(bytes, base + (blend_field_offset(dna, mesh_struct, "mloop") ?? { fail blend_invalid("BLEND Mesh has no classic mloop field") }), little, dna.pointer_size) ?? { fail blend_invalid("BLEND Mesh mloop pointer is truncated") }
+    let polygon_pointer = blend_pointer(bytes, base + (blend_field_offset(dna, mesh_struct, "mpoly") ?? { fail blend_invalid("BLEND Mesh has no classic mpoly field") }), little, dna.pointer_size) ?? { fail blend_invalid("BLEND Mesh mpoly pointer is truncated") }
+    let vertex_block_index = blend_find_data(blocks, dna, vertex_pointer, "MVert") ?? { fail blend_invalid("BLEND Mesh mvert pointer does not reference an MVert DATA block") }
+    let loop_block_index = blend_find_data(blocks, dna, loop_pointer, "MLoop") ?? { fail blend_invalid("BLEND Mesh mloop pointer does not reference an MLoop DATA block") }
+    let polygon_block_index = blend_find_data(blocks, dna, polygon_pointer, "MPoly") ?? { fail blend_invalid("BLEND Mesh mpoly pointer does not reference an MPoly DATA block") }
+    let vertex_block = blocks[vertex_block_index].clone()
+    let loop_block = blocks[loop_block_index].clone()
+    let polygon_block = blocks[polygon_block_index].clone()
+    if vertex_block.count < vertex_count || loop_block.count < loop_count || polygon_block.count < polygon_count {
+        fail blend_invalid("BLEND Mesh DATA counts are smaller than its Mesh counts")
+    }
+    let vertex_stride = blend_stride(dna, vertex_block) ?? { fail blend_invalid("BLEND MVert has an invalid stride") }
+    let loop_stride = blend_stride(dna, loop_block) ?? { fail blend_invalid("BLEND MLoop has an invalid stride") }
+    let polygon_stride = blend_stride(dna, polygon_block) ?? { fail blend_invalid("BLEND MPoly has an invalid stride") }
+    if vertex_block.length / vertex_stride < vertex_count || loop_block.length / loop_stride < loop_count || polygon_block.length / polygon_stride < polygon_count {
+        fail blend_invalid("BLEND mesh DATA payload is smaller than its required items")
+    }
+    let co_offset = blend_field_offset(dna, vertex_block.struct_index, "co") ?? { fail blend_invalid("BLEND MVert has no co field") }
+    let loop_vertex_offset = blend_field_offset(dna, loop_block.struct_index, "v") ?? { fail blend_invalid("BLEND MLoop has no v field") }
+    let loop_start_offset = blend_field_offset(dna, polygon_block.struct_index, "loopstart") ?? { fail blend_invalid("BLEND MPoly has no loopstart field") }
+    let loop_total_offset = blend_field_offset(dna, polygon_block.struct_index, "totloop") ?? { fail blend_invalid("BLEND MPoly has no totloop field") }
+    let mesh = IndexedMesh.empty()
+    for vertex in 0..vertex_count {
+        let address = vertex_block.offset + vertex * vertex_stride + co_offset
+        let x = blend_float(bytes, address, little) ?? { fail blend_invalid("BLEND MVert coordinates are truncated") }
+        let y = blend_float(bytes, address + 4u64, little) ?? { fail blend_invalid("BLEND MVert coordinates are truncated") }
+        let z = blend_float(bytes, address + 8u64, little) ?? { fail blend_invalid("BLEND MVert coordinates are truncated") }
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+            fail blend_invalid("BLEND MVert contains non-finite coordinates")
+        }
+        let _ = mesh.positions.push(Vec3 { x: x, y: y, z: z })
+        let _ = mesh.uvs.push(zero_vec())
+    }
+    let loop_vertices = Vec.new<u32>()
+    for loop_index in 0..loop_count {
+        let address = loop_block.offset + loop_index * loop_stride + loop_vertex_offset
+        let vertex = blend_u32(bytes, address, little) ?? { fail blend_invalid("BLEND MLoop indices are truncated") }
+        if vertex >= vertex_count {
+            fail blend_invalid("BLEND MLoop vertex index is out of range")
+        }
+        let _ = loop_vertices.push(move vertex.to_u32())
+    }
+    for polygon in 0..polygon_count {
+        let address = polygon_block.offset + polygon * polygon_stride
+        let start = blend_u32(bytes, address + loop_start_offset, little) ?? { fail blend_invalid("BLEND MPoly loopstart is truncated") }
+        let total = blend_u32(bytes, address + loop_total_offset, little) ?? { fail blend_invalid("BLEND MPoly totloop is truncated") }
+        if total < 3u64 || start + total > loop_count || start + total < start {
+            fail blend_invalid("BLEND MPoly has an invalid loop range")
+        }
+        for corner in 1u64..total - 1u64 {
+            let _ = mesh.triangles.push(Triangle { a: loop_vertices[start], b: loop_vertices[start + corner], c: loop_vertices[start + corner + 1u64] })
+            if mesh.triangles.len() > DEFAULT_MAX_TRIS {
+                fail blend_invalid("BLEND Mesh exceeds the triangle budget")
+            }
+        }
+    }
+    if mesh.triangles.is_empty() {
+        fail blend_invalid("BLEND Mesh contains no polygons")
+    }
+    mesh.recompute_normals()
+    mesh.validate() catch {
+        _ => fail blend_invalid("BLEND Mesh has invalid or degenerate geometry")
+    }
+    let fallback = "mesh-${item_index + 1u64}"
+    let name = blend_mesh_name(bytes, base, dna, mesh_struct, little, fallback)
+    Node { name: name, parent: .None, transform: default_transform(), mesh: mesh, material: .None }
+}
+
+pub fn parse_blend(bytes: Vec<u8>) -> Vec<Node> fails { FileFormatError } {
+    if bytes.len() > BLEND_MAX_FILE {
+        fail blend_invalid("BLEND file exceeds the 256 MiB safety cap")
+    }
+    if bytes.len() < 12u64 || std.text.from_utf8_lossy(bytes[0..7].clone()) != "BLENDER" {
+        if bytes.len() >= 2u64 && bytes[0] == 31u8 && bytes[1] == 139u8 {
+            fail blend_invalid("gzip-compressed BLEND is unsupported; save an uncompressed .blend file")
+        }
+        fail blend_invalid("input is not an uncompressed BLENDER file")
+    }
+    let pointer_size = if bytes[7] == 95u8 { 4u64 } else if bytes[7] == 45u8 { 8u64 } else { fail blend_invalid("BLEND header has an invalid pointer-size marker") }
+    if bytes[8] != 118u8 {
+        fail blend_invalid("big-endian BLEND is unsupported; save a little-endian .blend file")
+    }
+    let little = true
+    let blocks = Vec.new<BlendBlock>()
+    let dna_index: Option<u64> = .None
+    let offset = 12u64
+    let ended = false
+    while offset < bytes.len() {
+        if blocks.len() >= 1_000_000u64 {
+            fail blend_invalid("BLEND contains too many file blocks")
+        }
+        let header = 16u64 + pointer_size
+        if offset + header > bytes.len() {
+            fail blend_invalid("BLEND block header is truncated")
+        }
+        let code = std.text.from_utf8_lossy(bytes[offset..offset + 4u64].clone())
+        let length = blend_u32(bytes, offset + 4u64, little) ?? { fail blend_invalid("BLEND block length is truncated") }
+        let old = blend_pointer(bytes, offset + 8u64, little, pointer_size) ?? { fail blend_invalid("BLEND block pointer is truncated") }
+        let struct_index = blend_u32(bytes, offset + 8u64 + pointer_size, little) ?? { fail blend_invalid("BLEND block struct index is truncated") }
+        let count = blend_u32(bytes, offset + 12u64 + pointer_size, little) ?? { fail blend_invalid("BLEND block item count is truncated") }
+        let payload = offset + header
+        if payload + length < payload || payload + length > bytes.len() {
+            fail blend_invalid("BLEND block payload is truncated")
+        }
+        if code == "ENDB" {
+            ended = true
+            break
+        }
+        if code == "DNA1" {
+            dna_index = .Some(blocks.len())
+        }
+        let _ = blocks.push(BlendBlock { code: code, old: old, struct_index: struct_index, count: count, offset: payload, length: length })
+        offset = payload + length
+    }
+    if !ended {
+        fail blend_invalid("BLEND is missing its ENDB block")
+    }
+    let dna_block_index = dna_index ?? { fail blend_invalid("BLEND is missing its DNA1 metadata block") }
+    let dna_block = blocks[dna_block_index].clone()
+    let dna = blend_parse_dna(bytes, dna_block, pointer_size, little)?
+    let nodes = Vec.new<Node>()
+    for block_index in 0..blocks.len() {
+        let block = blocks[block_index].clone()
+        if block.code != "DATA" {
+            continue
+        }
+        let type_name = blend_type_name(dna, block.struct_index) ?? { fail blend_invalid("BLEND DATA block has an invalid struct index") }
+        if type_name == "Mesh" {
+            let stride = blend_stride(dna, block) ?? { fail blend_invalid("BLEND Mesh has an invalid stride") }
+            if block.count > 0u64 && block.length / stride < block.count {
+                fail blend_invalid("BLEND Mesh DATA payload is smaller than its item count")
+            }
+            for item in 0..block.count {
+                let _ = nodes.push(blend_read_mesh(bytes, blocks, dna, block_index, item, little)?)
+            }
+        }
+    }
+    if nodes.is_empty() {
+        fail blend_invalid("BLEND contains no supported classic Mesh DATA blocks")
+    }
+    nodes
+}
+
+pub fn read_blend_nodes(path: str) -> Vec<Node> needs { std.sys.Fs } fails { std.sys.IoError, FileFormatError } {
+    let bytes = std.sys.Fs.read(path)?
+    parse_blend(bytes)?
+}

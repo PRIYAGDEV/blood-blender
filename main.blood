@@ -578,6 +578,26 @@ fn run_inspect(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     ok_with(report, cli.json, summary_json(s))
 }
 
+fn run_import_interop(cli: Cli, path: str, name: str, format: ImportFormat) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
+        return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
+    }
+    let before_text = scene_to_json(s)
+    let updated = import_interop_scene(s, path, name, format) catch {
+        FileFormatError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
+        SceneError.DuplicateName { name } => return fail_with(.DuplicateName, "an object named '$name' already exists", cli.json, "null"),
+        SceneError.BudgetExceeded { wanted, cap } => return fail_with(.BudgetExceeded, "triangle budget exceeded: wanted $wanted cap $cap", cli.json, "null"),
+        SceneError.NotFound { .. } | SceneError.DepthExceeded { .. } | SceneError.UnsupportedSchema { .. } => return fail_with(.InvalidScene, "could not import scene", cli.json, "null"),
+        std.sys.IoError { .. } => return fail_with(.Io, "could not read '$path'", cli.json, "null"),
+    }
+    if !commit_scene_ok(cli.dir, move before_text, updated) {
+        return fail_with(.Io, "could not save scene", cli.json, "null")
+    }
+    let escaped_name = json_escape(name)
+    let escaped_path = json_escape(path)
+    ok_with("{\"imported\":\"$escaped_name\",\"path\":\"$escaped_path\"}", cli.json, summary_json(updated))
+}
+
 fn run_import(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let path = if cli.positional.len() > 1 {
         cli.positional[1].clone()
@@ -585,9 +605,15 @@ fn run_import(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         cli.opts.get("file") ?? ""
     }
     if path.is_empty() {
-        return fail_with(.Usage, "import needs an OBJ path: import <file.obj> [--name N]", cli.json, "null")
+        return fail_with(.Usage, "import needs a path: import <file> [--name N] [--format obj|fbx|usd|usda|blend]", cli.json, "null")
     }
     let name = cli.opts.get("name") ?? obj_default_name(path)
+    let format = parse_import_format(path, cli.opts.get("format")) ?? {
+        return fail_with(.Usage, "import format must be obj, fbx, usd, usda or blend", cli.json, "null")
+    }
+    if format != ImportFormat.Obj {
+        return run_import_interop(cli, path, name, format)
+    }
     let s = load_scene_ok(cli.dir, cli.max_tris) ?? {
         return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
     }
@@ -611,7 +637,7 @@ fn run_import(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 fn run_export(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let out = cli.opts.get("out") ?? "out.obj"
     let format = export_format_for_path(out, cli.opts.get("format")) ?? {
-        return fail_with(.Usage, "format must be obj, gltf, ply or stl", cli.json, "null")
+        return fail_with(.Usage, "format must be obj, gltf, ply, stl, fbx or usd/usda", cli.json, "null")
     }
     let s = load_scene(cli.dir, cli.max_tris) catch {
         _ => return fail_with(.InvalidScene, "could not load scene", cli.json, "null")
