@@ -84,6 +84,7 @@ pub fn motion_set_keyframe(
     metallic: Option<f64> = .None
     roughness: Option<f64> = .None
     alpha: Option<f64> = .None
+    emission: Option<f64> = .None
 ) -> Scene fails { MotionError } {
     let index = motion_node(s, name) ?? {
         fail motion_missing("no object named '$name'")
@@ -94,6 +95,14 @@ pub fn motion_set_keyframe(
     motion_validate_channel(metallic, "metallic")?
     motion_validate_channel(roughness, "roughness")?
     motion_validate_channel(alpha, "alpha")?
+    // Emission is a multiplier on the material's emission, not a [0, 1]
+    // channel: pulses above 1.0 are the point. It must still be finite and
+    // non-negative, and is capped so a typo cannot overflow shading.
+    if emission is .Some(value) {
+        if !std.f64.is_finite(value) || value < 0.0 || value > 64.0 {
+            fail motion_invalid("keyframe emission must be a finite number between 0 and 64")
+        }
+    }
     let node = s.nodes[index]
     let effective_easing = if easing is .Some(value) { value.clone() } else { node.easing.clone() }
     if parse_easing(effective_easing).is_none() {
@@ -107,6 +116,15 @@ pub fn motion_set_keyframe(
     let merged_metallic = motion_merge_channel(metallic, existing, "metallic")
     let merged_roughness = motion_merge_channel(roughness, existing, "roughness")
     let merged_alpha = motion_merge_channel(alpha, existing, "alpha")
+    // Same patch rule for emission: an omitted value keeps the key's existing
+    // multiplier instead of silently resetting a pulse to 1.0 on re-set.
+    let merged_emission = if emission is .Some(value) {
+        value
+    } else if existing is .Some(key) {
+        key.emission
+    } else {
+        1.0
+    }
     let keys = Vec.new<Keyframe>()
     let inserted = false
     for i in 0..node.keyframes.len() {
@@ -115,13 +133,13 @@ pub fn motion_set_keyframe(
             continue
         }
         if !inserted && current.frame > frame {
-            let _ = keys.push(move Keyframe { frame, transform, metallic: merged_metallic, roughness: merged_roughness, alpha: merged_alpha })
+            let _ = keys.push(move Keyframe { frame, transform, metallic: merged_metallic, roughness: merged_roughness, alpha: merged_alpha, emission: merged_emission })
             inserted = true
         }
         let _ = keys.push(move current)
     }
     if !inserted {
-        let _ = keys.push(move Keyframe { frame, transform, metallic: merged_metallic, roughness: merged_roughness, alpha: merged_alpha })
+        let _ = keys.push(move Keyframe { frame, transform, metallic: merged_metallic, roughness: merged_roughness, alpha: merged_alpha, emission: merged_emission })
     }
     s.nodes[index].keyframes = keys
     s.nodes[index].easing = effective_easing
@@ -176,7 +194,7 @@ pub fn motion_sample_scene(move s: Scene, frame: u64) -> Scene fails { MotionErr
         // Emission pulses alongside the transform. A node whose keys never set
         // an emission multiplier stays at 1.0, so existing animations are
         // unchanged. Sampled before the node is mutated so the borrow ends here.
-        let emission = sample_emission(s.nodes[i].keyframes, frame, s.nodes[i].easing)
+        let emission = sample_emission_looped(s.nodes[i].keyframes, frame, s.nodes[i].easing, s.nodes[i].loop_mode)
         // Material channels ride along too, mapped through the same loop mode
         // as the transform. A channel no key carries stays .None and leaves the
         // material's authored value in force.

@@ -372,3 +372,17 @@ test "material channel sampling rejects empty tracks and unknown names" {
     assert sample_material_channels(keys, 0, "bounce", "once").is_none()
     assert sample_material_channels(keys, 0, "linear", "repeat").is_none()
 }
+
+test "looped emission sampling follows loop pingpong and once" {
+    let keys = Vec.new<Keyframe>()
+    let _ = keys.push(move Keyframe { frame: 0, transform: anim_test_transform(0.0, 0.0, 1.0), emission: 0.0 })
+    let _ = keys.push(move Keyframe { frame: 10, transform: anim_test_transform(10.0, 90.0, 2.0), emission: 2.0 })
+    let _ = keys.push(move Keyframe { frame: 20, transform: anim_test_transform(10.0, 180.0, 2.0), emission: 0.0 })
+    assert sample_emission_looped(keys, 25, "linear", "loop") == .Some(1.0)
+    assert sample_emission_looped(keys, 35, "linear", "pingpong") == .Some(1.0)
+    assert sample_emission_looped(keys, 99, "linear", "once") == .Some(0.0)
+    assert sample_emission_looped(keys, 25, "linear", "loop") == sample_emission_looped(keys, 25, "linear", "loop")
+    assert sample_emission_looped(keys, 5, "linear", "nope").is_none()
+    assert sample_emission_looped(keys, 5, "nope", "loop").is_none()
+    assert sample_emission_looped(Vec.new<Keyframe>(), 5, "linear", "loop").is_none()
+}

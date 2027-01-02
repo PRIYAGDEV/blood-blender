@@ -193,6 +193,89 @@ fn shading_emission(material: ResolvedMaterial) -> f64 {
     }
 }
 
+fn light_contribution(n: Vec3, v: Vec3, l: Vec3, intensity: f64, metallic: f64, roughness: f64) -> (f64, f64) {
+    let diffuse = std.f64.max(n.dot(l), 0.0) * intensity * (1.0 - 0.75 * metallic)
+    let roughness2 = roughness * roughness
+    let power = std.f64.clamp(2.0 / (roughness2 * roughness2) - 2.0, 2.0, 2048.0)
+    let h = l.add(v).normalized()
+    let highlight = std.f64.pow(std.f64.max(n.dot(h), 0.0), power)
+    let specular = highlight * (0.04 + 0.96 * metallic) * (1.0 - 0.75 * roughness) * intensity
+    (diffuse, specular)
+}
+
+/// Shade with the active directional light plus every point/spot/ambient
+/// light in the scene. Point and spot lights attenuate deterministically as
+/// energy / (1 + 0.1 * distance^2); spot lights add a fixed smooth cone
+/// (full inside 30 degrees, zero outside 45 degrees) around their direction.
+/// Ambient lights add flat coloured fill. Invalid lights are skipped, never
+/// guessed. With no extra lights the result is identical to shade_surface.
+pub fn shade_surface_lights(normal: Vec3, view: Vec3, depth: f64, world: Vec3, light: Light, extra_lights: Vec<Light>, material: ResolvedMaterial, shadowed: bool) -> (u8, u8, u8) {
+    let n = normal.normalized()
+    let v = view.normalized()
+    let metallic = std.f64.clamp(material.metallic, 0.0, 1.0)
+    let roughness = std.f64.clamp(material.roughness, 0.03, 1.0)
+    let emission = if std.f64.is_finite(material.emission) {
+        std.f64.max(material.emission, 0.0)
+    } else {
+        0.0
+    }
+    let tint = 1.0 - SHADING_DEPTH_TINT * (1.0 - std.f64.clamp(depth, 0.0, 1.0))
+    let ambient = SHADING_AMBIENT * tint
+    let white = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    let specular_tint = white.scale(1.0 - metallic).add(material.base.scale(metallic))
+    let direct_rgb = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let specular_rgb = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let ambient_rgb = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let main = light_contribution(n, v, light_vector(light), shading_intensity(light, shadowed), metallic, roughness)
+    let main_color = light_color_vec(light)
+    direct_rgb = direct_rgb.add(main_color.scale(main.0))
+    specular_rgb = specular_rgb.add(main_color.scale(main.1))
+    for i in 0..extra_lights.len() {
+        let extra = extra_lights[i]
+        if !std.f64.is_finite(extra.energy) || extra.energy <= 0.0 {
+            continue
+        }
+        let color = light_color_vec(extra)
+        if extra.kind == "ambient" {
+            ambient_rgb = ambient_rgb.add(color.scale(extra.energy))
+            continue
+        }
+        if extra.kind != "point" && extra.kind != "spot" {
+            continue
+        }
+        if !extra.pos.is_finite() || !world.is_finite() {
+            continue
+        }
+        let to_light = extra.pos.sub(world)
+        let distance = to_light.length()
+        if distance < 0.000001 {
+            continue
+        }
+        let cone = 1.0
+        if extra.kind == "spot" {
+            if extra.direction.length() == 0.0 {
+                continue
+            }
+            let cos_angle = world.sub(extra.pos).normalized().dot(extra.direction.normalized())
+            cone = std.f64.clamp((cos_angle - 0.70710678) / (0.96592583 - 0.70710678), 0.0, 1.0)
+            cone = cone * cone * (3.0 - 2.0 * cone)
+            if cone <= 0.0 {
+                continue
+            }
+        }
+        let intensity = extra.energy * cone / (1.0 + 0.1 * distance * distance)
+        let part = light_contribution(n, v, to_light.normalized(), intensity, metallic, roughness)
+        direct_rgb = direct_rgb.add(color.scale(part.0))
+        specular_rgb = specular_rgb.add(color.scale(part.1))
+    }
+    (
+        shading_channel(255.0 * (material.base.x * (ambient + ambient_rgb.x * tint + direct_rgb.x * tint + emission) + specular_tint.x * specular_rgb.x * tint)),
+        shading_channel(255.0 * (material.base.y * (ambient + ambient_rgb.y * tint + direct_rgb.y * tint + emission) + specular_tint.y * specular_rgb.y * tint)),
+        shading_channel(255.0 * (material.base.z * (ambient + ambient_rgb.z * tint + direct_rgb.z * tint + emission) + specular_tint.z * specular_rgb.z * tint)),
+    )
+}
+
+
 /// The exact legacy shade path. `ambient` is a scalar added to every channel
 /// before the base-colour multiply, and no tone mapping is applied afterwards.
 /// Keeping this as its own function is what guarantees byte-identical output for

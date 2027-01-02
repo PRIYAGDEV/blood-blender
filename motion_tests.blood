@@ -476,3 +476,44 @@ test "group-e RPC material keyframe channels round trip and fail cleanly" {
         }
     }
 }
+
+test "motion sampling loops emission with the transform" {
+    let s = Scene.new(1000)
+    let node = motion_test_node("pulsing")?
+    node.loop_mode = "loop"
+    let _ = node.keyframes.push(move Keyframe { frame: 0, transform: animation_test_transform(0.0), emission: 0.0 })
+    let _ = node.keyframes.push(move Keyframe { frame: 10, transform: animation_test_transform(10.0), emission: 2.0 })
+    let _ = node.keyframes.push(move Keyframe { frame: 20, transform: animation_test_transform(10.0), emission: 0.0 })
+    s.add(node)?
+    let wrapped = motion_sample_scene(s.clone(), 25)?
+    assert wrapped.nodes[0].emission_scale == 1.0
+    let again = motion_sample_scene(s, 25)?
+    assert again.nodes[0].emission_scale == wrapped.nodes[0].emission_scale
+    assert again.nodes[0].transform.pos.x == wrapped.nodes[0].transform.pos.x
+}
+
+test "motion set keyframe stores preserves and validates emission" {
+    let s = motion_test_scene()?
+    // Emission is settable through the same call agents use for channels,
+    // and a pulse above 1.0 is allowed.
+    let pulsed = motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None, .None, .None, .None, Option<f64>.Some(2.5))?
+    assert pulsed.nodes[0].keyframes[0].emission == 2.5
+    // Re-setting the frame without --emission keeps the pulse instead of
+    // silently resetting it to 1.0.
+    let moved = motion_set_keyframe(pulsed, "animated", 0, animation_test_transform(3.0), .None, .None)?
+    assert moved.nodes[0].keyframes[0].transform.pos.x == 3.0
+    assert moved.nodes[0].keyframes[0].emission == 2.5
+    // A newly passed value wins.
+    let dimmed = motion_set_keyframe(moved, "animated", 0, animation_test_transform(3.0), .None, .None, .None, .None, .None, Option<f64>.Some(0.0))?
+    assert dimmed.nodes[0].keyframes[0].emission == 0.0
+    // Track JSON carries a non-default multiplier for agent inspection.
+    let track = motion_track_json(motion_set_keyframe(s.clone(), "animated", 4, animation_test_transform(0.0), .None, .None, .None, .None, .None, Option<f64>.Some(2.5))?, "animated")?
+    assert track.contains("\"emission\":2.5")
+    // Negative, over-cap and non-finite values fail cleanly.
+    let negative: Option<Scene> = try { motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None, .None, .None, .None, Option<f64>.Some(-1.0))? }
+    assert negative.is_none()
+    let over_cap: Option<Scene> = try { motion_set_keyframe(s.clone(), "animated", 0, animation_test_transform(0.0), .None, .None, .None, .None, .None, Option<f64>.Some(65.0))? }
+    assert over_cap.is_none()
+    let infinite: Option<Scene> = try { motion_set_keyframe(s, "animated", 0, animation_test_transform(0.0), .None, .None, .None, .None, .None, Option<f64>.Some(std.f64.INFINITY))? }
+    assert infinite.is_none()
+}

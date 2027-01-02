@@ -21,7 +21,7 @@ fn shading_quality_options_on() -> RenderOptions {
 }
 
 fn shading_quality_material(base: Vec3) -> ResolvedMaterial {
-    ResolvedMaterial { base, metallic: 0.0, roughness: 0.8, emission: 0.0 }
+    ResolvedMaterial { base, metallic: 0.0, roughness: 0.8, emission: 0.0, alpha: 1.0 }
 }
 
 fn with_ambient(base: RenderOptions, value: f64) -> RenderOptions {
