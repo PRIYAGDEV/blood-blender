@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 466 tests
+   blood test      # 472 tests
    blood build     # produces blender.exe
    ```
 
@@ -645,6 +645,25 @@ MCP uses `scene_wave` with `feature: "sculpt"`. Strokes use smooth radial fallof
 
 This 640×420 SSAA 2 perspective ACES render compares an inflated and smoothed left sphere with an untouched right sphere. Two fresh CLI/RPC workflows and a repeat render produced byte-identical scene JSON and PNG, with no stroke accumulation. PNG SHA-256: `1cf9ce7afd25caac3ed97ecffe4fbaf053ad4c0c50f76f2a551ae4d672bd9c32`; scene SHA-256: `1dbc5207fa567a782521396bba5cc8d1e6f5678101ce2925fbd02650afd48c74`. The reproducible input is [proof/milestone-15-sculpt.scene.json](proof/milestone-15-sculpt.scene.json). Blood checks pass with 466/466 tests; MCP unit tests pass 11/11, and the sculpt MCP integration verifies affected counts, deterministic renders, unchanged scene bytes and atomic errors.
 
+## Deterministic retopology
+
+`wave retopo set` creates a new source-preserving mesh through the existing deterministic voxel surface remesher, reused as `union(mesh, mesh)`. Controls are `target`, `resolution` (4..64), `smooth` (0..1 Laplacian blend), `ratio` (0.05..1 decimation), optional named `material`, and persistent `offset` for side-by-side inspection. The generated node inherits the source parent, transform, and material unless overridden; source and output triangle counts are stored in the extension for agent inspection.
+
+```powershell
+.\blender.exe wave retopo set --name low --target source --resolution 5 --ratio 0.5 --smooth 0.1 --offset=-2.7,0,0 --dir . --json
+'{"jsonrpc":"2.0","id":1,"method":"wave","params":{"feature":"retopo","action":"set","name":"low","data":{"target":"source","resolution":5,"ratio":0.5,"smooth":0.1,"offset":[-2.7,0,0]}}}' | .\blender.exe serve --dir .
+```
+
+MCP uses `scene_wave` with `feature: "retopo"`. The source remains unchanged, while the generated mesh is runtime-only and regenerated on load/render so source edits and offsets cannot leave stale geometry. Name conflicts, missing targets/materials, invalid ranges, voxel budgets, and decimator limits are atomic JSON errors. Delete removes only the generated node and extension.
+
+**Limit:** this is voxel surface extraction plus smoothing/decimation, not animation-friendly edge-flow quad retopology. The existing decimator rejects voxel outputs above its 4096-triangle cap with a clean error.
+
+### Milestone 16 proof
+
+![Deterministic retopology proof](proof/milestone-16-retopo.png)
+
+This 640×420 SSAA 2 perspective ACES render places a decimated voxel sphere on the left beside its dense source on the right using persistent offset. Two fresh CLI/RPC workflows and a repeat render produced byte-identical compact scene JSON and PNG. PNG SHA-256: `b02fc68e3f439f4d117faead297b1ed344e032a10e96292cf4e1814fc6366924`; scene SHA-256: `aa67c239b492946e309e118e9f21729736cf7a0619020dc22b645720441246e5`. The reproducible input is [proof/milestone-16-retopo.scene.json](proof/milestone-16-retopo.scene.json). Blood checks pass with 472/472 tests; MCP unit tests pass 11/11, and the retopology MCP integration verifies a 224→72 triangle fixture, compact regeneration, deterministic renders and atomic errors.
+
 ## Verbs
 
 | Verb | Purpose |
@@ -657,7 +676,7 @@ This 640×420 SSAA 2 perspective ACES render compares an inflated and smoothed l
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |
 | `rig set\|skin\|pose\|ik` | Edit bones, skin weights and pose keys, or solve deterministic two-bone IK |
 | `physics body\|cloth\|bake <node>` | Configure fixed-step rigid bodies or pinned cloth, or bake a rigid body to linear transform keyframes |
-| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog`, `hair`/`fur`, `ocean`, `geometry`, `shader`, and non-accumulating `sculpt` strokes |
+| `wave <feature> set\|list\|delete [name]` | Atomically configure versioned feature extensions; currently `fog`, `hair`/`fur`, `ocean`, `geometry`, `shader`, `sculpt`, and source-preserving `retopo` |
 | `inspect` | Report bounds, counts, topology flags and overlap warnings |
 | `snapshot <name>` / `snapshot list` | Save or list named scene snapshots |
 | `rollback <name>` | Restore a snapshot |
@@ -738,6 +757,7 @@ This 512×512 SSAA 2 render uses two transform keyframes at frames 0 and 24 with
 - Geometry graphs support a fixed deterministic mesh-op subset, not Blender fields, instances, or node groups.
 - Shader graphs bake fixed UV textures with constant PBR channels, not a dynamic per-ray shader VM or OSL.
 - Sculpt brushes edit existing vertices only, without dynamic topology or multiresolution masks.
+- Retopology is voxel extraction plus smoothing/decimation, not edge-flow quad layout; decimation is capped at 4096 input triangles.
 - Voxel booleans (`boolean.apply` and `op <target> boolean`) remesh at a chosen resolution. They are deterministic and closed for solid operands but not an exact B-rep; cell and triangle budgets can reject dense requests.
 - Scenes are capped at 200,000 triangles by default (`--max-tris` overrides).
 - `BudgetExceeded.wanted` reports the projected triangle count, saturating at `u64` max for extreme subdivision requests.

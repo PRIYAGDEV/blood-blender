@@ -264,7 +264,10 @@ pub fn wave_apply(move s: Scene, feature: str, action: str, name: str, data: std
         if feature == "sculpt" {
             return sculpt_set(move s, name, data)?
         }
-        fail wave_invalid("unknown wave feature '$feature'; expected fog, hair, ocean, geometry, shader or sculpt")
+        if feature == "retopo" {
+            return retopo_set(move s, name, data)?
+        }
+        fail wave_invalid("unknown wave feature '$feature'; expected fog, hair, ocean, geometry, shader, sculpt or retopo")
     }
     if action == "delete" {
         let index = wave_find(s, feature, name) ?? {
@@ -281,6 +284,9 @@ pub fn wave_apply(move s: Scene, feature: str, action: str, name: str, data: std
         }
         if feature == "shader" {
             s = shader_remove(move s, name.clone())?
+        }
+        if feature == "retopo" {
+            s = retopo_remove_node(move s, name.clone())?
         }
         let _ = s.extensions.remove(index) catch {
             _ => fail WaveError.NotFound { message: "no $feature extension named '$name'" }
@@ -345,6 +351,9 @@ pub fn wave_prepare_scene(move s: Scene, frame: u64) -> Scene fails { WaveError 
         }
         if extension.feature == "shader" {
             s = shader_regenerate(move s, extension.name.clone(), extension.data.clone())?
+        }
+        if extension.feature == "retopo" {
+            s = retopo_regenerate(move s, extension.name.clone(), extension.data.clone())?
         }
     }
     s
