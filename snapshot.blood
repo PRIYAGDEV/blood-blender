@@ -63,6 +63,17 @@ struct SnapshotNode {
 }
 
 @derive(std.Json)
+struct SnapshotTexture {
+    image: Option<str> = .None
+    normal_image: Option<str> = .None
+    bump_image: Option<str> = .None
+    repeat: SnapshotVec3
+    offset: SnapshotVec3
+    normal_strength: f64 = 1.0
+    bump_strength: f64 = 1.0
+}
+
+@derive(std.Json)
 struct SnapshotMaterial {
     name: str
     base_color: str
@@ -70,6 +81,7 @@ struct SnapshotMaterial {
     roughness: f64
     emission: f64
     alpha: f64
+    texture: Option<SnapshotTexture> = .None
 }
 
 @derive(std.Json)
@@ -258,7 +270,12 @@ fn push_json_material(move out: str, m: Material) -> str {
     let roughness = format_f64(m.roughness)
     let emission = format_f64(m.emission)
     let alpha = format_f64(m.alpha)
-    out.push(",\"metallic\":$metallic,\"roughness\":$roughness,\"emission\":$emission,\"alpha\":$alpha}")
+    out.push(",\"metallic\":$metallic,\"roughness\":$roughness,\"emission\":$emission,\"alpha\":$alpha")
+    if m.texture is .Some(mapping) {
+        out.push(",\"texture\":")
+        out.push(texture_to_json(mapping))
+    }
+    out.push("}")
     out
 }
 
@@ -441,6 +458,18 @@ fn snapshot_node_from_json(move n: SnapshotNode) -> Node {
     }
 }
 
+fn snapshot_texture_from_json(move texture: SnapshotTexture) -> TextureMapping {
+    let mapping = default_texture_mapping()
+    mapping.image = texture.image
+    mapping.normal_image = texture.normal_image
+    mapping.bump_image = texture.bump_image
+    mapping.repeat = snapshot_vec(texture.repeat)
+    mapping.offset = snapshot_vec(texture.offset)
+    mapping.normal_strength = texture.normal_strength
+    mapping.bump_strength = texture.bump_strength
+    mapping
+}
+
 fn snapshot_material_from_json(move m: SnapshotMaterial) -> Material {
     Material {
         name: m.name
@@ -449,6 +478,11 @@ fn snapshot_material_from_json(move m: SnapshotMaterial) -> Material {
         roughness: m.roughness
         emission: m.emission
         alpha: m.alpha
+        texture: if m.texture is .Some(texture) {
+            .Some(snapshot_texture_from_json(move texture))
+        } else {
+            .None
+        }
     }
 }
 
@@ -620,7 +654,13 @@ pub fn scene_from_json(text: str) -> Scene fails { SceneError } {
         }
     }
     for material in move doc.materials {
-        s.add_material(snapshot_material_from_json(material))?
+        let converted = snapshot_material_from_json(material)
+        if converted.texture is .Some(mapping) {
+            texture_validate_mapping(mapping) catch {
+                _ => fail malformed_snapshot(),
+            }
+        }
+        s.add_material(converted)?
     }
     for light in move doc.lights {
         s.add_light(snapshot_light_from_json(light))?

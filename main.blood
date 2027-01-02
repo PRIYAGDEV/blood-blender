@@ -823,7 +823,10 @@ fn run_render(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     } ?? {
         return fail_with(.Usage, CAMERA_ERROR, cli.json, "null")
     }
-    let png = render_camera_png(s, request, width, height, options) catch {
+    let textured = texture_load_scene(s.clone(), cli.dir) catch {
+        error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+    }
+    let png = render_camera_png(textured, request, width, height, options) catch {
         CameraError.Invalid { message } => return fail_with(.InvalidScene, message, cli.json, "null"),
     }
     make_parent_dirs(out) catch {
@@ -997,7 +1000,10 @@ fn run_render_frame(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     } ?? {
         return fail_with(.Usage, CAMERA_ERROR, cli.json, "null")
     }
-    let png = motion_render_camera_png(s.clone(), frame, request, width, height, options) catch {
+    let textured = texture_load_scene(s.clone(), cli.dir) catch {
+        error => return fail_with(.InvalidScene, texture_error_message(error), cli.json, "null"),
+    }
+    let png = motion_render_camera_png(textured, frame, request, width, height, options) catch {
         MotionError.Invalid { message } => return fail_with(.InvalidParams, message, cli.json, "null"),
         MotionError.NotFound { message } => return fail_with(.NotFound, message, cli.json, "null"),
         MotionError.InvalidCamera { message } => return fail_with(.InvalidParams, message, cli.json, "null"),

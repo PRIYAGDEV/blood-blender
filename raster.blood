@@ -9,6 +9,7 @@ const BACKGROUND_B: u8 = 36u8
 @derive(Copy) struct Vertex {
     p: ScreenPoint
     world: Vec3
+    uv: Vec3
 }
 
 @derive(Copy) pub struct RenderOptions {
@@ -180,6 +181,7 @@ fn raster_triangle(
     camera: Camera
     light: Light
     material: ResolvedMaterial
+    texture: Option<TextureMapping>
     shadow_map: ShadowMap
     shadows: bool
     options: RenderOptions
@@ -214,8 +216,12 @@ fn raster_triangle(
                 let index = y.to_u64() * width + x.to_u64()
                 if depth > depths[index] {
                     let world = a.world.scale(wa).add(b.world.scale(wb)).add(c.world.scale(wc))
+                    let uv = a.uv.scale(wa).add(b.uv.scale(wb)).add(c.uv.scale(wc))
                     let shadowed = shadows && light.shadows && shadow_pcf(shadow_map, world, face, shadow_sample.radius, shadow_sample.normal_offset)
-                    let color = shade_surface_with_options(face, camera.forward, camera.depth_fraction(depth), light, material, shadowed, options)
+                    let normal = texture_fragment_normal(face, TextureVertex { world: a.world, uv: a.uv }, TextureVertex { world: b.world, uv: b.uv }, TextureVertex { world: c.world, uv: c.uv }, texture, uv)
+                    let textured = material
+                    textured.base = texture_base_color(material.base, texture, uv)
+                    let color = shade_surface_with_options(normal, camera.forward, camera.depth_fraction(depth), light, textured, shadowed, options)
                     depths[index] = depth
                     pixels = write_pixel(move pixels, index * 4, color)
                 }
@@ -247,6 +253,7 @@ fn raster_node(
     mesh.validate_topology()?
     let world = world_matrix(s, s.nodes[node_index].name.clone())?
     let material = resolved_material(s, node_index)
+    let texture = resolved_texture(s, node_index)
     let transformed = Vec.with_capacity<Vertex>(mesh.positions.len())
     for i in 0..mesh.positions.len() {
         let point = world.transform_point(mesh.positions[i])
@@ -257,7 +264,8 @@ fn raster_node(
             y: projected.y + offset_y
             depth: projected.depth
         }
-        let _ = transformed.push(move Vertex { p, world: point })
+        let uv = if i < mesh.uvs.len() { mesh.uvs[i] } else { zero_vec() }
+        let _ = transformed.push(move Vertex { p, world: point, uv })
     }
     for i in 0..mesh.triangles.len() {
         let t = mesh.triangles[i]
@@ -270,6 +278,7 @@ fn raster_node(
             camera
             light
             material
+            texture
             shadow_map
             shadows
             options

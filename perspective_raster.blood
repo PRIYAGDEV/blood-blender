@@ -17,6 +17,7 @@ fn perspective_triangle(
     basis: ViewBasis
     light: Light
     material: ResolvedMaterial
+    texture: Option<TextureMapping>
     shadow_map: ShadowMap
     shadows: bool
     options: RenderOptions
@@ -64,6 +65,7 @@ fn perspective_triangle(
                         let sb = (wb / b.p.depth) / wsum
                         let sc = (wc / c.p.depth) / wsum
                         let world = a.world.scale(sa).add(b.world.scale(sb)).add(c.world.scale(sc))
+                        let uv = a.uv.scale(sa).add(b.uv.scale(sb)).add(c.uv.scale(sc))
                         let shadowed = shadows && light.shadows && shadow_pcf(shadow_map, world, face, shadow_sample.radius, shadow_sample.normal_offset)
                         // `shade_surface_with_options` expects the direction TOWARDS
                         // the viewer (it builds the halfway vector as light + view),
@@ -71,7 +73,10 @@ fn perspective_triangle(
                         // points from the eye into the scene, so it must be negated
                         // here or the specular term and the hemisphere fill invert.
                         let view = Vec3 { x: -basis.forward.x, y: -basis.forward.y, z: -basis.forward.z }
-                        let color = shade_surface_with_options(face, view, basis.depth_fraction(depth), light, material, shadowed, options)
+                        let normal = texture_fragment_normal(face, TextureVertex { world: a.world, uv: a.uv }, TextureVertex { world: b.world, uv: b.uv }, TextureVertex { world: c.world, uv: c.uv }, texture, uv)
+                        let textured = material
+                        textured.base = texture_base_color(material.base, texture, uv)
+                        let color = shade_surface_with_options(normal, view, basis.depth_fraction(depth), light, textured, shadowed, options)
                         depths[index] = depth
                         pixels = write_pixel(move pixels, index * 4, color)
                     }
@@ -84,24 +89,84 @@ fn perspective_triangle(
     (pixels, depths)
 }
 
-fn perspective_vertex(p: Vec3, basis: ViewBasis, offset_x: f64, offset_y: f64) -> Vertex {
-    let projected = basis.project(p)
+@derive(Copy) struct ClipVertex {
+    world: Vec3
+    uv: Vec3
+}
+
+fn perspective_vertex(v: ClipVertex, basis: ViewBasis, offset_x: f64, offset_y: f64) -> Vertex {
+    let projected = basis.project(v.world)
     let screen = ScreenPoint {
         x: projected.x + offset_x
         y: projected.y + offset_y
         depth: projected.depth
     }
-    Vertex { p: screen, world: p }
+    Vertex { p: screen, world: v.world, uv: v.uv }
 }
 
-/// Emit a clipped triangle piece (3 vertices in screen space) if it survived.
+fn clip_textured_near(a: ClipVertex, b: ClipVertex, c: ClipVertex, basis: ViewBasis) -> (Vec<ClipVertex>, Vec<ClipVertex>) {
+    let near = basis.near + CLIP_EPSILON
+    let verts = [a, b, c]
+    let depths = [
+        a.world.sub(basis.eye).dot(basis.forward),
+        b.world.sub(basis.eye).dot(basis.forward),
+        c.world.sub(basis.eye).dot(basis.forward),
+    ]
+    let inside = [depths[0] >= near, depths[1] >= near, depths[2] >= near]
+    let in_count = (if inside[0] { 1u64 } else { 0u64 }) + (if inside[1] { 1u64 } else { 0u64 }) + (if inside[2] { 1u64 } else { 0u64 })
+    if in_count == 3 {
+        let first = Vec.new<ClipVertex>()
+        let _ = first.push(a)
+        let _ = first.push(b)
+        let _ = first.push(c)
+        return (first, Vec.new<ClipVertex>())
+    }
+    if in_count == 0 {
+        return (Vec.new<ClipVertex>(), Vec.new<ClipVertex>())
+    }
+    let poly = Vec.with_capacity<ClipVertex>(4)
+    for i in 0..3 {
+        let j = (i + 1u64) % 3
+        if inside[i] {
+            let _ = poly.push(verts[i])
+        }
+        if inside[i] != inside[j] {
+            let t = (near - depths[i]) / (depths[j] - depths[i])
+            let point = ClipVertex {
+                world: verts[i].world.add(verts[j].world.sub(verts[i].world).scale(t)),
+                uv: verts[i].uv.add(verts[j].uv.sub(verts[i].uv).scale(t)),
+            }
+            let _ = poly.push(move point)
+        }
+    }
+    let first = Vec.new<ClipVertex>()
+    let second = Vec.new<ClipVertex>()
+    if poly.len() < 3 {
+        return (first, second)
+    }
+    if poly.len() == 3 {
+        let _ = first.push(poly[0])
+        let _ = first.push(poly[1])
+        let _ = first.push(poly[2])
+        return (first, second)
+    }
+    let _ = first.push(poly[0])
+    let _ = first.push(poly[1])
+    let _ = first.push(poly[2])
+    let _ = second.push(poly[0])
+    let _ = second.push(poly[2])
+    let _ = second.push(poly[3])
+    (first, second)
+}
+
 fn perspective_piece(
     move pixels: Vec<u8>
     move depths: Vec<f64>
-    tri: Vec<Vec3>
+    tri: Vec<ClipVertex>
     basis: ViewBasis
     light: Light
     material: ResolvedMaterial
+    texture: Option<TextureMapping>
     shadow_map: ShadowMap
     shadows: bool
     options: RenderOptions
@@ -117,7 +182,7 @@ fn perspective_piece(
     let a = perspective_vertex(tri[0], basis, offset_x, offset_y)
     let b = perspective_vertex(tri[1], basis, offset_x, offset_y)
     let c = perspective_vertex(tri[2], basis, offset_x, offset_y)
-    perspective_triangle(move pixels, move depths, a, b, c, basis, light, material, shadow_map, shadows, options, shadow_sample, width, height)
+    perspective_triangle(move pixels, move depths, a, b, c, basis, light, material, texture, shadow_map, shadows, options, shadow_sample, width, height)
 }
 
 fn perspective_node(
@@ -140,19 +205,20 @@ fn perspective_node(
     mesh.validate_topology()?
     let world = world_matrix(s, s.nodes[node_index].name.clone())?
     let material = resolved_material(s, node_index)
+    let texture = resolved_texture(s, node_index)
     for i in 0..mesh.triangles.len() {
         let t = mesh.triangles[i]
-        let pa = world.transform_point(mesh.positions[t.a.to_u64()])
-        let pb = world.transform_point(mesh.positions[t.b.to_u64()])
-        let pc = world.transform_point(mesh.positions[t.c.to_u64()])
-        // Near-plane clip first: from here on every vertex has depth >= near,
-        // so the projection below can never divide by a tiny or negative depth
-        // and a triangle crossing the eye cannot wrap across the frame.
-        let pieces = clip_near(pa, pb, pc, basis)
-        let first = perspective_piece(move pixels, move depths, pieces.0, basis, light, material, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
+        let ia = t.a.to_u64()
+        let ib = t.b.to_u64()
+        let ic = t.c.to_u64()
+        let pa = ClipVertex { world: world.transform_point(mesh.positions[ia]), uv: if ia < mesh.uvs.len() { mesh.uvs[ia] } else { zero_vec() } }
+        let pb = ClipVertex { world: world.transform_point(mesh.positions[ib]), uv: if ib < mesh.uvs.len() { mesh.uvs[ib] } else { zero_vec() } }
+        let pc = ClipVertex { world: world.transform_point(mesh.positions[ic]), uv: if ic < mesh.uvs.len() { mesh.uvs[ic] } else { zero_vec() } }
+        let pieces = clip_textured_near(pa, pb, pc, basis)
+        let first = perspective_piece(move pixels, move depths, pieces.0, basis, light, material, texture, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
         pixels = first.0
         depths = first.1
-        let second = perspective_piece(move pixels, move depths, pieces.1, basis, light, material, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
+        let second = perspective_piece(move pixels, move depths, pieces.1, basis, light, material, texture, shadow_map, shadows, options, shadow_sample, offset_x, offset_y, width, height)
         pixels = second.0
         depths = second.1
     }

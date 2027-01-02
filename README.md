@@ -40,7 +40,7 @@ Download `blender.exe` from the [GitHub Releases](https://github.com/PRIYAGDEV/b
    git clone https://github.com/PRIYAGDEV/blood-blender
    cd blood-blender
    blood check
-   blood test      # 374 tests
+   blood test      # 384 tests
    blood build     # produces blender.exe
    ```
 
@@ -61,6 +61,7 @@ Dependencies (currently `image`) resolve automatically from `package.lock`.
 .\blender.exe op cube1 subdivide levels=1 --dir . --json
 .\blender.exe add cube --name metal --color "#cc3333" --metallic 0.9 --roughness 0.16 --emission 0.02 --dir . --json
 .\blender.exe op metal material --roughness 0.3 --emission 0.1 --dir . --json
+.\blender.exe op metal material --texture albedo.png --normal_texture normal.png --bump_texture bump.png --texture_repeat 2,2,1 --texture_offset 0,0,0 --normal_strength 0.8 --bump_strength 0.6 --dir . --json
 .\blender.exe light --name key --direction=-0.5,-1,-0.25 --intensity 1.7 --color "#fff2df" --shadows on --dir . --json
 .\blender.exe inspect --dir . --json
 .\blender.exe render --view iso --out iso.png --ssaa 2 --shadows on --dir . --json
@@ -91,7 +92,7 @@ Missing `--dir` directories and missing parent directories for `--out` are creat
 
 Each `result` is the same envelope the CLI prints. Errors use the standard codes: `-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32602` invalid params. Notifications (no `id`) are executed but not answered.
 
-## Agent batch API (scene schema v6)
+## Agent batch API (scene schema v7)
 
 Group A batch methods, Group B look controls, Group C geometry operations, Group D file formats and Group E motion controls are available over the same newline-delimited JSON-RPC transport. `create_scene` replaces the whole scene in one atomic validated call; no file or history is changed when any object, material, light, camera, parent reference, or budget check fails.
 
@@ -110,9 +111,9 @@ Group A batch methods, Group B look controls, Group C geometry operations, Group
 | `undo` / `redo` | Restore exact prior scene bytes. New mutations clear the redo branch. |
 | `history` | Return current undo/redo counts. |
 
-Undo/redo covers batch calls and existing `new`, `add`, `op`, `import`, `keyframe set`/`delete`, `particle set`/`delete`, `light`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 6`; legacy v1 through v5 documents load with defaults for newer fields, including an empty particle-emitter list and disabled bloom. Future schema versions are rejected with a JSON error.
+Undo/redo covers batch calls and existing `new`, `add`, `op`, `import`, `keyframe set`/`delete`, `particle set`/`delete`, `light`, and `rollback` mutations. History persists at `<dir>/.history.json`, keeps 32 undo states, and works across separate CLI/RPC invocations. Scene JSON now writes `schema_version: 7`; legacy v1 through v6 documents load with defaults for newer fields, including an empty particle-emitter list, disabled bloom, and no image-texture mapping. Future schema versions are rejected with a JSON error.
 
-Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials persist `metallic`, `roughness`, `emission`, and `alpha`; lights persist kind/position/direction/color/energy, and the scene persists its camera. Scene schema remains version 6: legacy scene and light records still load, and a missing light `shadows` field defaults to `true`.
+Material `base_color` and object `color` accept `#rrggbb` or `rrggbb`. Named materials persist `metallic`, `roughness`, `emission`, and `alpha`; lights persist kind/position/direction/color/energy, and the scene persists its camera. Scene schema remains backward compatible at version 7: legacy scene and light records still load, and a missing light `shadows` field defaults to `true`.
 
 ## Lighting, materials and anti-aliasing
 
@@ -195,7 +196,7 @@ Animation kernel (`animation.blood`): `sample_keyframes(keys, frame, easing)` sa
 
 ## Animation and frame rendering
 
-Animation tracks are optional per-node scene fields: `keyframes` contains `{frame, transform}` records, while `easing` and `loop_mode` configure the track. Missing fields default to `[]`, `linear`, and `once`, so legacy scene JSON loads unchanged and animation-free nodes keep their existing encoding. Scene schema remains version 6.
+Animation tracks are optional per-node scene fields: `keyframes` contains `{frame, transform}` records, while `easing` and `loop_mode` configure the track. Missing fields default to `[]`, `linear`, and `once`, so legacy scene JSON loads unchanged and animation-free nodes keep their existing encoding. Scene schema remains backward compatible at version 7.
 
 A keyframe may also carry optional `metallic`, `roughness` and `alpha` values (each 0..1) alongside `transform` and the `emission` multiplier. A channel a key does not carry leaves the material's authored value in force, so scenes without material keys render byte-identically to before. Sampling interpolates each channel across the keys that carry it, with the track easing and the same `once`/`loop`/`pingpong` frame mapping as transform sampling (`sample_material_channels`); a channel no key carries samples as absent. Posed overrides are per-node and never edit the shared material. Metallic and roughness feed the existing shading path; alpha is carried through to the resolved material for the renderer (pixel-level transparency blending is separate future work).
 
@@ -253,7 +254,7 @@ Rendering expands live particles into temporary 8-segment, 4-ring sphere instanc
 
 ![Deterministic surface particle emitter rendering glowing instanced spheres](proof/milestone-1-particles.png)
 
-This 512×512 SSAA 2 frame uses a 64-particle surface emitter with two materials, seed 42, velocity and gravity at frame 12. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `23dcff05dc2d634139699dce7a988659524ac72e739d7b673d09a439a2c2ff1b`; scene SHA-256: `2a8d6d23dbfbe3cf882355f2fa488f7ea172ab5b3311219b21c3cde21853daf5`. The reproducible input is [proof/milestone-1-particles.scene.json](proof/milestone-1-particles.scene.json). Blood checks pass with 374/374 tests.
+This 512×512 SSAA 2 frame uses a 64-particle surface emitter with two materials, seed 42, velocity and gravity at frame 12. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `23dcff05dc2d634139699dce7a988659524ac72e739d7b673d09a439a2c2ff1b`; scene SHA-256: `2a8d6d23dbfbe3cf882355f2fa488f7ea172ab5b3311219b21c3cde21853daf5`. The reproducible input is [proof/milestone-1-particles.scene.json](proof/milestone-1-particles.scene.json). Blood checks pass with 384/384 tests.
 
 ## Deterministic bloom and glare (schema v6)
 
@@ -275,15 +276,51 @@ The bright pass uses fixed integer luma and channel arithmetic. Horizontal and v
 
 ![Deterministic post-tone-mapping bloom around an emissive sphere](proof/milestone-2-bloom.png)
 
-This 512×512 SSAA 2 ACES render uses threshold 0.55, radius 8 and intensity 2. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `5933582976a297716ecf41de1396ed68d2c497a3f5daa2856c3ecd83d7024ce8`; scene SHA-256: `8de999ba46571e624b82ca3626865d82f1af94c71cd3d513b07bcd581cbb819f`. The reproducible input is [proof/milestone-2-bloom.scene.json](proof/milestone-2-bloom.scene.json). Blood checks pass with 374/374 tests.
+This 512×512 SSAA 2 ACES render uses threshold 0.55, radius 8 and intensity 2. Two fresh native workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `5933582976a297716ecf41de1396ed68d2c497a3f5daa2856c3ecd83d7024ce8`; scene SHA-256: `8de999ba46571e624b82ca3626865d82f1af94c71cd3d513b07bcd581cbb819f`. The reproducible input is [proof/milestone-2-bloom.scene.json](proof/milestone-2-bloom.scene.json). Blood checks pass with 384/384 tests.
+
+## PNG textures and generated UVs (schema v7)
+
+Every primitive already carries deterministic UVs, and OBJ import/export preserves them. Schema v7 adds named-material image mappings for albedo, tangent-space normal maps, and height/bump maps. Image paths are resolved relative to the scene directory; absolute paths are also accepted. PNGs are decoded once per render into runtime RGBA buffers, capped at 16,000,000 pixels. Runtime pixels are never written to `scene.json`, so moving a scene requires moving its referenced images with it.
+
+```powershell
+.\blender.exe add cube --name textured --size 2 --color '#ffffff' --texture albedo.png --normal_texture normal.png --bump_texture bump.png --texture_repeat 2,2,1 --texture_offset 0,0,0 --normal_strength 0.8 --bump_strength 0.6 --dir . --json
+.\blender.exe op textured material --texture_offset 0.25,0.125,0 --dir . --json
+.\blender.exe render --projection perspective --camera_pos 4,3,4 --look_at 0,0,0 --out textured.png --dir . --json
+```
+
+RPC `add`/`op` accepts the same flat fields. `create_scene` and `scene_patch` accept a nested material mapping:
+
+```json
+{
+  "name": "textured",
+  "base_color": "#ffffff",
+  "texture": {
+    "image": "albedo.png",
+    "normal_image": "normal.png",
+    "bump_image": "bump.png",
+    "repeat": [2, 2, 1],
+    "offset": [0, 0, 0],
+    "normal_strength": 0.8,
+    "bump_strength": 0.6
+  }
+}
+```
+
+MCP exposes the flat controls on `scene_add` and `scene_op`, and nested mappings through `scene_create` and `scene_patch`. `texture`, `normal_texture`, and `bump_texture` accept `null` to clear an individual path; nested `texture: null` clears the whole mapping. Repeat X/Y must be non-zero, offsets must be finite, and normal/bump strengths are in `0..4`. Sampling is deterministic nearest-neighbor with wrapped repeat/offset. Albedo multiplies the material base color. Normal maps use a UV-derived tangent basis; bump maps use fixed adjacent-texel height derivatives. Both projections interpolate UVs, including perspective-correct interpolation and UV-aware near-plane clipping. Missing files, non-PNG input, malformed PNGs, and invalid mapping values return actionable JSON errors without crashing.
+
+### Milestone 3 proof
+
+![Deterministic PNG albedo normal and bump mapping on a cube](proof/milestone-3-textures.png)
+
+This 512×512 SSAA 2 perspective ACES render uses an 8×8 albedo, normal, and bump PNG set with repeat 2×2, normal strength 0.8, and bump strength 0.6. Two fresh native CLI workflows produced byte-identical scene JSON and PNG. PNG SHA-256: `9d03a4f0c01c3e0f6a40430923698073e732fe91126f7af38c708f6ece2546c1`; scene SHA-256: `c99e7cceaa1b63d918312224938c997280521a04d0b3c94c2f859125c25e72df`. The reproducible input is [proof/milestone-3-textures.scene.json](proof/milestone-3-textures.scene.json), with its three referenced images beside it in `proof/`. Blood checks pass with 384/384 tests; MCP unit tests pass 11/11, and the texture, particle, and bloom MCP integrations pass.
 
 ## Verbs
 
 | Verb | Purpose |
 |---|---|
 | `new` | Create an empty scene |
-| `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe` or `torus` (torus takes `--major-radius`/`--minor-radius`, `--segments`, `--rings`), with optional TRS, truecolor, metallic, roughness and emission |
-| `op <target> <op>` | `transform`, `extrude`, `subdivide`, `bevel`, `material`, `color` or `boolean`; `material` accepts PBR options and `boolean` accepts `mode`, `with`, `resolution` |
+| `add <kind>` | Add a `cube`, `sphere`, `cylinder`, `cone`, `pyramid`, `plane`, `capsule`, `lathe` or `torus` (torus takes `--major-radius`/`--minor-radius`, `--segments`, `--rings`), with optional TRS, truecolor, PBR and PNG albedo/normal/bump texture controls |
+| `op <target> <op>` | `transform`, `extrude`, `subdivide`, `bevel`, `material`, `color` or `boolean`; `material` accepts PBR and PNG texture options and `boolean` accepts `mode`, `with`, `resolution` |
 | `import <file.obj>` | Import OBJ positions, UVs, normals and polygon faces as one undoable object addition |
 | `light` | Set directional light name, direction, intensity, truecolor and shadows |
 | `particle set\|list\|delete [name]` | Set, list or delete deterministic point/sphere/box/surface particle emitters |

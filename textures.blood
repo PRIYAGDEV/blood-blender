@@ -1,0 +1,299 @@
+namespace blender
+
+pub const TEXTURE_MAX_PIXELS: u64 = 16000000
+
+@derive(Show) pub enum TextureError {
+    Invalid { message: str },
+}
+
+fn texture_invalid(message: str) -> TextureError {
+    TextureError.Invalid { message: message.clone() }
+}
+
+pub fn texture_error_message(error: TextureError) -> str {
+    match error {
+        .Invalid { message } => message.clone(),
+    }
+}
+
+pub fn empty_texture_asset() -> TextureAsset {
+    TextureAsset {
+        width: 0
+        height: 0
+        pixels: Vec.new<u8>()
+    }
+}
+
+pub fn default_texture_mapping() -> TextureMapping {
+    TextureMapping {
+        image: .None
+        normal_image: .None
+        bump_image: .None
+        repeat: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        offset: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        normal_strength: 1.0
+        bump_strength: 1.0
+        base_asset: empty_texture_asset()
+        normal_asset: empty_texture_asset()
+        bump_asset: empty_texture_asset()
+    }
+}
+
+pub fn texture_validate_mapping(mapping: TextureMapping) -> () fails { TextureError } {
+    if !mapping.repeat.is_finite() || !mapping.offset.is_finite() {
+        fail texture_invalid("texture repeat and offset must be finite")
+    }
+    if mapping.repeat.x == 0.0 || mapping.repeat.y == 0.0 {
+        fail texture_invalid("texture repeat x and y must be non-zero")
+    }
+    if !std.f64.is_finite(mapping.normal_strength) || mapping.normal_strength < 0.0 || mapping.normal_strength > 4.0 {
+        fail texture_invalid("normal_strength must be between 0 and 4")
+    }
+    if !std.f64.is_finite(mapping.bump_strength) || mapping.bump_strength < 0.0 || mapping.bump_strength > 4.0 {
+        fail texture_invalid("bump_strength must be between 0 and 4")
+    }
+    if mapping.image is .Some(path) && path.is_empty() {
+        fail texture_invalid("texture image path must not be empty")
+    }
+    if mapping.normal_image is .Some(path) && path.is_empty() {
+        fail texture_invalid("normal image path must not be empty")
+    }
+    if mapping.bump_image is .Some(path) && path.is_empty() {
+        fail texture_invalid("bump image path must not be empty")
+    }
+}
+
+fn texture_resolve_path(dir: str, path: str) -> str {
+    if path.starts_with("/") || path.starts_with("\\") || (path.len() > 1 && path.byte(1) == 58u8) {
+        return path.clone()
+    }
+    std.path.join(dir, path)
+}
+
+fn texture_png_signature(bytes: Vec<u8>) -> bool {
+    bytes.len() >= 8 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8 && bytes[4] == 13u8 && bytes[5] == 10u8 && bytes[6] == 26u8 && bytes[7] == 10u8
+}
+
+pub fn texture_load_asset(dir: str, path: str) -> TextureAsset needs { std.sys.Fs } fails { TextureError } {
+    let full_path = texture_resolve_path(dir, path)
+    let bytes = std.sys.Fs.read(full_path) catch {
+        _ => fail texture_invalid("could not read texture '$path'")
+    }
+    if !texture_png_signature(bytes) {
+        fail texture_invalid("texture '$path' is not a PNG file")
+    }
+    let decoded = image.decode(bytes, image.Caps { max_pixels: TEXTURE_MAX_PIXELS }) catch {
+        _ => fail texture_invalid("texture '$path' is not a valid supported PNG")
+    }
+    let width = decoded.w
+    let height = decoded.h
+    let expected = width.to_u64() * height.to_u64() * 4
+    if width == 0 || height == 0 || decoded.pixels.len() != expected {
+        fail texture_invalid("texture '$path' decoded to an invalid RGBA buffer")
+    }
+    TextureAsset {
+        width
+        height
+        pixels: decoded.pixels
+    }
+}
+
+pub fn texture_load_scene(move s: Scene, dir: str) -> Scene needs { std.sys.Fs } fails { TextureError } {
+    for i in 0..s.materials.len() {
+        if s.materials[i].texture is .Some(existing) {
+            let mapping = existing.clone()
+            texture_validate_mapping(mapping)?
+            if mapping.image is .Some(path) && mapping.base_asset.width == 0 {
+                mapping.base_asset = texture_load_asset(dir, path)?
+            }
+            if mapping.normal_image is .Some(path) && mapping.normal_asset.width == 0 {
+                mapping.normal_asset = texture_load_asset(dir, path)?
+            }
+            if mapping.bump_image is .Some(path) && mapping.bump_asset.width == 0 {
+                mapping.bump_asset = texture_load_asset(dir, path)?
+            }
+            s.materials[i].texture = .Some(mapping)
+        }
+    }
+    s
+}
+
+pub fn resolved_texture(s: Scene, node_index: u64) -> Option<TextureMapping> {
+    if node_index >= s.nodes.len() {
+        return .None
+    }
+    if s.nodes[node_index].material is .Some(name) {
+        if s.find_material(name) is .Some(index) {
+            return s.materials[index].texture.clone()
+        }
+    }
+    .None
+}
+
+fn texture_wrap(value: f64) -> f64 {
+    value - std.f64.floor(value)
+}
+
+pub fn texture_sample(asset: TextureAsset, mapping: TextureMapping, uv: Vec3) -> Vec3 {
+    if asset.width == 0 || asset.height == 0 {
+        return Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    let u = texture_wrap(uv.x * mapping.repeat.x + mapping.offset.x)
+    let v = texture_wrap(uv.y * mapping.repeat.y + mapping.offset.y)
+    let width = asset.width.to_u64()
+    let height = asset.height.to_u64()
+    let x = std.num.clamp((u * width.to_f64()).to_u64(), 0u64, width - 1)
+    let bottom_y = std.num.clamp((v * height.to_f64()).to_u64(), 0u64, height - 1)
+    let y = height - 1 - bottom_y
+    let index = (y * width + x) * 4
+    Vec3 {
+        x: asset.pixels[index].to_f64() / 255.0
+        y: asset.pixels[index + 1].to_f64() / 255.0
+        z: asset.pixels[index + 2].to_f64() / 255.0
+    }
+}
+
+pub fn texture_base_color(base: Vec3, texture: Option<TextureMapping>, uv: Vec3) -> Vec3 {
+    if texture is .Some(mapping) {
+        if mapping.image is .Some(_) && mapping.base_asset.width > 0 && mapping.base_asset.height > 0 {
+            let sampled = texture_sample(mapping.base_asset, mapping, uv)
+            return Vec3 {
+                x: base.x * sampled.x
+                y: base.y * sampled.y
+                z: base.z * sampled.z
+            }
+        }
+    }
+    base
+}
+
+@derive(Copy) pub struct TextureVertex {
+    pub world: Vec3
+    pub uv: Vec3
+}
+
+fn texture_basis(face: Vec3, a: TextureVertex, b: TextureVertex, c: TextureVertex) -> (Vec3, Vec3) {
+    let edge1 = b.world.sub(a.world)
+    let edge2 = c.world.sub(a.world)
+    let du1 = b.uv.x - a.uv.x
+    let dv1 = b.uv.y - a.uv.y
+    let du2 = c.uv.x - a.uv.x
+    let dv2 = c.uv.y - a.uv.y
+    let determinant = du1 * dv2 - du2 * dv1
+    if std.f64.abs(determinant) > 1e-12 {
+        let tangent = edge1.scale(dv2).sub(edge2.scale(dv1)).scale(1.0 / determinant).normalized()
+        let bitangent = face.cross(tangent).normalized()
+        return (tangent, bitangent)
+    }
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let tangent = if face.cross(up).length() > 1e-12 {
+        face.cross(up).normalized()
+    } else {
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    }
+    (tangent, face.cross(tangent).normalized())
+}
+
+fn texture_height(asset: TextureAsset, mapping: TextureMapping, uv: Vec3) -> f64 {
+    let sampled = texture_sample(asset, mapping, uv)
+    (sampled.x + sampled.y + sampled.z) / 3.0
+}
+
+pub fn texture_fragment_normal(face: Vec3, a: TextureVertex, b: TextureVertex, c: TextureVertex, texture: Option<TextureMapping>, uv: Vec3) -> Vec3 {
+    if texture is .None {
+        return face
+    }
+    let mapping = texture ?? default_texture_mapping()
+    let basis = texture_basis(face, a, b, c)
+    let tangent = basis.0
+    let bitangent = basis.1
+    let normal = if mapping.normal_image is .Some(_) && mapping.normal_asset.width > 0 && mapping.normal_asset.height > 0 {
+        let sampled = texture_sample(mapping.normal_asset, mapping, uv)
+        let x = (sampled.x * 2.0 - 1.0) * mapping.normal_strength
+        let y = (sampled.y * 2.0 - 1.0) * mapping.normal_strength
+        let z = sampled.z * 2.0 - 1.0
+        tangent.scale(x).add(bitangent.scale(y)).add(face.scale(z)).normalized()
+    } else {
+        face
+    }
+    if mapping.bump_image is .Some(_) && mapping.bump_asset.width > 0 && mapping.bump_asset.height > 0 && mapping.bump_strength > 0.0 {
+        let du = 0.5 / mapping.bump_asset.width.to_f64()
+        let dv = 0.5 / mapping.bump_asset.height.to_f64()
+        let left = texture_height(mapping.bump_asset, mapping, Vec3 { x: uv.x - du, y: uv.y, z: 0.0 })
+        let right = texture_height(mapping.bump_asset, mapping, Vec3 { x: uv.x + du, y: uv.y, z: 0.0 })
+        let down = texture_height(mapping.bump_asset, mapping, Vec3 { x: uv.x, y: uv.y - dv, z: 0.0 })
+        let up = texture_height(mapping.bump_asset, mapping, Vec3 { x: uv.x, y: uv.y + dv, z: 0.0 })
+        let dx = (right - left) * mapping.bump_strength
+        let dy = (up - down) * mapping.bump_strength
+        return normal.sub(tangent.scale(dx)).sub(bitangent.scale(dy)).normalized()
+    }
+    normal
+}
+
+pub fn texture_to_json(mapping: TextureMapping) -> str {
+    let out = "{"
+    out.push("\"image\":")
+    if mapping.image is .Some(path) {
+        push_json_string(mut out, path)
+    } else {
+        out.push("null")
+    }
+    out.push(",\"normal_image\":")
+    if mapping.normal_image is .Some(path) {
+        push_json_string(mut out, path)
+    } else {
+        out.push("null")
+    }
+    out.push(",\"bump_image\":")
+    if mapping.bump_image is .Some(path) {
+        push_json_string(mut out, path)
+    } else {
+        out.push("null")
+    }
+    out.push(",\"repeat\":")
+    push_json_vec3(mut out, mapping.repeat)
+    out.push(",\"offset\":")
+    push_json_vec3(mut out, mapping.offset)
+    let normal_strength = format_f64(mapping.normal_strength)
+    let bump_strength = format_f64(mapping.bump_strength)
+    out.push(",\"normal_strength\":$normal_strength,\"bump_strength\":$bump_strength}")
+    out
+}
+
+fn agent_texture_path(value: std.json.Value, key: str, fallback: Option<str>) -> Option<str> fails { AgentError } {
+    if value.get_view(key) is .Some(raw) {
+        if raw.is_null() {
+            return .None
+        }
+        return .Some(agent_string_value(raw, key)?)
+    }
+    fallback.clone()
+}
+
+pub fn agent_texture_field(value: std.json.Value, base: Option<TextureMapping>) -> Option<TextureMapping> fails { AgentError } {
+    let raw = value.get_view("texture") ?? {
+        return base.clone()
+    }
+    if raw.is_null() {
+        return .None
+    }
+    let mapping = base.clone() ?? default_texture_mapping()
+    if !raw.is_object() {
+        mapping.image = .Some(agent_string_value(raw, "texture")?)
+        texture_validate_mapping(mapping) catch {
+            TextureError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
+        }
+        return .Some(mapping)
+    }
+    mapping.image = agent_texture_path(raw, "image", mapping.image)?
+    mapping.normal_image = agent_texture_path(raw, "normal_image", mapping.normal_image)?
+    mapping.bump_image = agent_texture_path(raw, "bump_image", mapping.bump_image)?
+    mapping.repeat = agent_vec3_field(raw, "repeat", mapping.repeat)?
+    mapping.offset = agent_vec3_field(raw, "offset", mapping.offset)?
+    mapping.normal_strength = agent_number_field(raw, "normal_strength", mapping.normal_strength)?
+    mapping.bump_strength = agent_number_field(raw, "bump_strength", mapping.bump_strength)?
+    texture_validate_mapping(mapping) catch {
+        TextureError.Invalid { message } => fail AgentError { kind: .InvalidParams, message },
+    }
+    .Some(mapping)
+}
